@@ -171,6 +171,7 @@ class ExecutionRound(TenantModelMixin):
         self.status = 'running'
         self.started_at = timezone.now()
         self.save(update_fields=['status', 'started_at', 'updated_at'])
+        self._sync_project_snapshot()
 
     def complete(self, summary=''):
         """Mark the round as completed."""
@@ -179,6 +180,7 @@ class ExecutionRound(TenantModelMixin):
         self.completed_at = timezone.now()
         self.summary = summary
         self.save(update_fields=['status', 'completed_at', 'summary', 'updated_at'])
+        self._sync_project_snapshot()
         if not was_terminal:
             self._queue_status_sms('已交付')
 
@@ -189,6 +191,7 @@ class ExecutionRound(TenantModelMixin):
         self.completed_at = timezone.now()
         self.error_message = error_message
         self.save(update_fields=['status', 'completed_at', 'error_message', 'updated_at'])
+        self._sync_project_snapshot()
         if not was_terminal:
             self._queue_status_sms('执行失败')
 
@@ -197,20 +200,67 @@ class ExecutionRound(TenantModelMixin):
         self.status = 'cancelled'
         self.completed_at = timezone.now()
         self.save(update_fields=['status', 'completed_at', 'updated_at'])
+        self._sync_project_snapshot()
 
-    def mark_waiting_user(self):
+    def mark_waiting_user(self, gate: dict | None = None):
         """Mark the round as waiting for a user decision (P3 user-gate).
 
         Set when an agent invokes the ``request_confirmation`` MCP tool and
         the orchestrator detects the blocked task.  Billing continues while
         the round waits; a periodic sweeper fails it out if the user never
         replies (see ``orchestration.tasks.check_stale_executions``).
+
+        Args:
+            gate (`dict | None`, optional):
+                Confirmation-request metadata (``question`` / ``agent_id`` /
+                ``task_id`` / ``request_id``). Persisted under
+                ``ecs_context['user_gate']`` so a page reload can re-hydrate
+                the confirmation card (the SSE event alone is ephemeral).
         """
         was_waiting = self.status == 'waiting_user'
         self.status = 'waiting_user'
-        self.save(update_fields=['status', 'updated_at'])
+        update_fields = ['status', 'updated_at']
+        if gate:
+            ctx = dict(self.ecs_context or {})
+            ctx['user_gate'] = {
+                'question': str(gate.get('question', ''))[:2000],
+                'agent_id': str(gate.get('agent_id', ''))[:100],
+                'task_id': str(gate.get('task_id', ''))[:100],
+                'request_id': str(gate.get('request_id', ''))[:100],
+                'requested_at': timezone.now().isoformat(),
+            }
+            self.ecs_context = ctx
+            update_fields.append('ecs_context')
+        self.save(update_fields=update_fields)
+        self._sync_project_snapshot()
         if not was_waiting:
             self._queue_status_sms('等待您确认')
+
+    def _sync_project_snapshot(self):
+        """Mirror this round's status into ``Project.execution_snapshot``.
+
+        The project list serializer reads ``execution_snapshot`` straight
+        from the DB, and before this hook only the delivery pipeline ever
+        wrote it — so list-level states (waiting_user badges in particular)
+        were invisible. Merge-updates the ``status`` / ``round_number`` keys
+        and preserves everything else. Best-effort: never raises.
+        """
+        try:
+            from api.models import Project
+            project = Project.objects.filter(id=self.project_id).first()
+            if project is None:
+                return
+            snapshot = dict(project.execution_snapshot or {})
+            snapshot['status'] = self.status
+            snapshot['round_number'] = self.round_number
+            Project.objects.filter(id=self.project_id).update(
+                execution_snapshot=snapshot,
+            )
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception(
+                'execution_snapshot sync failed for round=%s', self.id,
+            )
 
     def _queue_status_sms(self, status_text):
         """Best-effort SMS notify on state transitions (P3 offline notify).
@@ -237,7 +287,13 @@ class ExecutionRound(TenantModelMixin):
         by the orchestrator forwarding the reply to the sidecar.
         """
         self.status = 'running'
-        self.save(update_fields=['status', 'updated_at'])
+        update_fields = ['status', 'updated_at']
+        ctx = dict(self.ecs_context or {})
+        if ctx.pop('user_gate', None) is not None:
+            self.ecs_context = ctx
+            update_fields.append('ecs_context')
+        self.save(update_fields=update_fields)
+        self._sync_project_snapshot()
 
     def update_stats(self, tokens=0, cost=0, llm_calls=0):
         """Update aggregated stats."""

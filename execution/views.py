@@ -1994,7 +1994,12 @@ class MarkWaitingUserView(APIView):
                 {'status': 'ignored', 'reason': round_obj.status},
             )
 
-        round_obj.mark_waiting_user()
+        round_obj.mark_waiting_user(gate={
+            'question': request.data.get('question', ''),
+            'agent_id': request.data.get('agent_id', ''),
+            'task_id': request.data.get('task_id', ''),
+            'request_id': request.data.get('request_id', ''),
+        })
         logger.info(
             "[MarkWaitingUser] Round %s -> waiting_user (agent=%s, req=%s)",
             pk, request.data.get('agent_id', ''),

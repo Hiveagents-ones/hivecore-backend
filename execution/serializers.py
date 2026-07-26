@@ -70,6 +70,7 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
     total_cost_usd = serializers.SerializerMethodField()
     total_llm_calls = serializers.SerializerMethodField()
     acceptance_report_url = serializers.SerializerMethodField()
+    user_gate = serializers.SerializerMethodField()
 
     class Meta:
         model = ExecutionRound
@@ -79,6 +80,7 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
             'project_name',
             'round_number',
             'status',
+            'user_gate',
             'started_at',
             'completed_at',
             'duration_seconds',
@@ -110,6 +112,18 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
             'created_at',
             'updated_at',
         ]
+
+    def get_user_gate(self, obj) -> dict | None:
+        """Return the pending confirmation request for waiting_user rounds.
+
+        Reads ``ecs_context['user_gate']`` (written by
+        ``ExecutionRound.mark_waiting_user``) so the frontend can
+        re-hydrate the confirmation card after a page reload; cleared on
+        resume, and suppressed here for non-waiting rounds.
+        """
+        if obj.status != 'waiting_user':
+            return None
+        return (obj.ecs_context or {}).get('user_gate') or None
 
     def get_acceptance_report_url(self, obj) -> str | None:
         """Get acceptance report CDN URL.

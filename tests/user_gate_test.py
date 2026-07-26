@@ -421,3 +421,71 @@ def test_resolve_confirmation_no_active_task():
         now=lambda: 0.0, sleep=_no_sleep,
     ))
     assert out.startswith("error:")
+
+
+# ---------------------------------------------------------------------------
+# Gate hydration + project snapshot sync (browser-test gap fixes)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.django_db
+def test_mark_waiting_user_persists_gate_and_serializer_exposes_it():
+    _, _, er = _make_round("gate-hydrate")
+    er.mark_waiting_user(gate={
+        "question": "要采用方案 A 吗?",
+        "agent_id": "builder-1",
+        "task_id": "t-9",
+        "request_id": "req-abc",
+    })
+    er.refresh_from_db()
+    stored = er.ecs_context["user_gate"]
+    assert stored["question"] == "要采用方案 A 吗?"
+    assert stored["request_id"] == "req-abc"
+    assert stored["requested_at"]
+
+    from execution.serializers import ExecutionRoundDetailSerializer
+    data = ExecutionRoundDetailSerializer(er).data
+    assert data["user_gate"]["question"] == "要采用方案 A 吗?"
+
+
+@pytest.mark.django_db
+def test_resume_clears_gate_and_serializer_hides_it():
+    _, _, er = _make_round("gate-clear")
+    er.mark_waiting_user(gate={"question": "q", "request_id": "r"})
+    er.resume_from_waiting()
+    er.refresh_from_db()
+    assert "user_gate" not in (er.ecs_context or {})
+
+    from execution.serializers import ExecutionRoundDetailSerializer
+    assert ExecutionRoundDetailSerializer(er).data["user_gate"] is None
+
+
+@pytest.mark.django_db
+def test_snapshot_sync_on_waiting_and_terminal():
+    from api.models import Project
+    _, _, er = _make_round("gate-snap")
+    er.mark_waiting_user()
+    snap = Project.objects.get(id=er.project_id).execution_snapshot
+    assert snap["status"] == "waiting_user"
+    assert snap["round_number"] == er.round_number
+
+    er.resume_from_waiting()
+    assert Project.objects.get(
+        id=er.project_id).execution_snapshot["status"] == "running"
+
+    er.complete(summary="ok")
+    assert Project.objects.get(
+        id=er.project_id).execution_snapshot["status"] == "completed"
+
+
+@pytest.mark.django_db
+def test_snapshot_sync_preserves_delivery_keys():
+    from api.models import Project
+    _, _, er = _make_round("gate-snap-merge")
+    Project.objects.filter(id=er.project_id).update(
+        execution_snapshot={"deployed_url": "https://x", "score": 0.97},
+    )
+    er.mark_waiting_user()
+    snap = Project.objects.get(id=er.project_id).execution_snapshot
+    assert snap["deployed_url"] == "https://x"
+    assert snap["score"] == 0.97
+    assert snap["status"] == "waiting_user"
