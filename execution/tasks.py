@@ -1598,3 +1598,47 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
     return result
 
 
+
+
+@shared_task(
+    name='execution.send_round_status_sms',
+    bind=True,
+    max_retries=2,
+    default_retry_delay=30,
+)
+def send_round_status_sms(self, user_id: int, status_text: str) -> bool:
+    """Send a project-status SMS to ``user_id`` (best-effort, async).
+
+    Queued by :func:`observability.sms_notify.queue_round_status_sms`
+    from ``ExecutionRound`` state transitions (waiting_user / completed /
+    failed). Retries twice on unexpected errors; a missing user or an
+    SDK-level rejection is final (no retry).
+
+    Args:
+        user_id (`int`):
+            PK of the recipient ``auth.User``.
+        status_text (`str`):
+            Status phrase for template variable ``{2}``.
+
+    Returns:
+        `bool`:
+            Whether Tencent acknowledged the send.
+    """
+    from django.contrib.auth.models import User
+    from observability.sms_notify import send_project_status_sms
+
+    try:
+        user = User.objects.filter(id=user_id).first()
+        if user is None:
+            logger.warning(
+                f"[sms-notify] user {user_id} vanished; drop SMS "
+                f"(status={status_text})"
+            )
+            return False
+        return send_project_status_sms(user, status_text)
+    except Exception as exc:
+        logger.exception(
+            f"[sms-notify] task error for user={user_id} "
+            f"status={status_text}"
+        )
+        raise self.retry(exc=exc)

@@ -174,17 +174,23 @@ class ExecutionRound(TenantModelMixin):
 
     def complete(self, summary=''):
         """Mark the round as completed."""
+        was_terminal = self.status in ('completed', 'failed', 'cancelled')
         self.status = 'completed'
         self.completed_at = timezone.now()
         self.summary = summary
         self.save(update_fields=['status', 'completed_at', 'summary', 'updated_at'])
+        if not was_terminal:
+            self._queue_status_sms('已交付')
 
     def fail(self, error_message):
         """Mark the round as failed."""
+        was_terminal = self.status in ('completed', 'failed', 'cancelled')
         self.status = 'failed'
         self.completed_at = timezone.now()
         self.error_message = error_message
         self.save(update_fields=['status', 'completed_at', 'error_message', 'updated_at'])
+        if not was_terminal:
+            self._queue_status_sms('执行失败')
 
     def cancel(self):
         """Mark the round as cancelled."""
@@ -200,8 +206,28 @@ class ExecutionRound(TenantModelMixin):
         the round waits; a periodic sweeper fails it out if the user never
         replies (see ``orchestration.tasks.check_stale_executions``).
         """
+        was_waiting = self.status == 'waiting_user'
         self.status = 'waiting_user'
         self.save(update_fields=['status', 'updated_at'])
+        if not was_waiting:
+            self._queue_status_sms('等待您确认')
+
+    def _queue_status_sms(self, status_text):
+        """Best-effort SMS notify on state transitions (P3 offline notify).
+
+        Never raises — notification failure must not break the round
+        state machine. Delivery is delegated to
+        :func:`observability.sms_notify.queue_round_status_sms`, which
+        no-ops when Tencent SMS is not configured (tests/dev).
+        """
+        try:
+            from observability.sms_notify import queue_round_status_sms
+            queue_round_status_sms(self, status_text)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception(
+                'status SMS queue failed for round=%s', self.id,
+            )
 
     def resume_from_waiting(self):
         """Resume a waiting_user round back to running after a user reply.

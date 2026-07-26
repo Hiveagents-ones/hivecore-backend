@@ -709,6 +709,12 @@ TENCENT_SMS_TEMPLATE_ID = (
     _tencent_sms_secret.get('template_id')
     or os.environ.get('TENCENT_SMS_TEMPLATE_ID', '')
 )
+# 项目进度通知模板(已审核生效): [ONES]用户{1},您好!您的项目「项目名称」
+# 当前状态:{2},请登录平台查看详情。 变量: {1}=用户昵称 {2}=状态短语
+TENCENT_SMS_NOTIFY_TEMPLATE_ID = (
+    _tencent_sms_secret.get('notify_template_id')
+    or os.environ.get('TENCENT_SMS_NOTIFY_TEMPLATE_ID', '2611089')
+)
 TENCENT_SMS_SECRET_ID = (
     _tencent_sms_secret.get('secret_id')
     or os.environ.get('TENCENT_SMS_SECRET_ID', '')
