@@ -808,6 +808,11 @@ async def _execute_a2a_async(
                 # team_members needed by multi-container builder
                 # to determine agent sidecar count and roles.
                 "team_members": _collect_team_members(project),
+                # v126 T11 rollback kill-switch, per-round reachable
+                # (the container reads config["disable_plan_critique"]).
+                "disable_plan_critique": bool(
+                    options.get("disable_plan_critique", False)
+                ),
             }
         else:
             # Legacy mode: Celery builds the graph
