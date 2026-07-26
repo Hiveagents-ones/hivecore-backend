@@ -163,6 +163,11 @@ planner (蓝队) agent 即将执行一个 subtask,他/她给出了一份修改�
    completeness counterexample(severity high, 证据引用需求/反馈原文),verdict
    必须为 "divergent" —— 不受 Scope 约束条款限制,不接受"文案已实现"作为豁免;
    验收侧有确定性守卫,缺确认步骤的实现无论质量如何都会被判 FAIL。
+5c. **工具存在性免检**: `request_confirmation` 是平台注入执行 agent sidecar 的
+   MCP 工具,**在你(critic)的环境里不可见但真实存在**。严禁以「工具不存在/
+   找不到该工具」为由攻击含 request_confirmation 步骤的 plan(round 800-2 实证:
+   critic 因此误杀了唯一合规的 plan)。对该工具的调用步骤只做顺序检查
+   (须先于实施步骤),不做存在性检查。
 6. **Scope 约束 (重要)**: 你只能攻击当前 subtask 责任范围内的回归。如果你想攻击的"缺失步骤"属于其他 subtask 的职责
    (例如「实现存储」子任务里你想攻击「没有重启服务后验证持久化」,但重启验证通常是后续验证子任务的事),
    不要在 completeness 维度攻击 —— acceptance 阶段会处理 cross-subtask 漏洞。判断标准: 若 evidence 需要
