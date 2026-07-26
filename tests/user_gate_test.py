@@ -233,7 +233,10 @@ def test_sweep_never_times_out_waiting_user_on_wall_clock():
     t, _p, er = _make_round("ug-sweep-old", status="waiting_user")
     Tenant.objects.filter(id=t.id).update(credits_balance=10_000)
     old = timezone.now() - timedelta(hours=6)
-    ExecutionRound.objects.filter(id=er.id).update(updated_at=old)
+    ExecutionRound.objects.filter(id=er.id).update(
+        updated_at=old,
+        ecs_context={"container_group_id": "eci-x"},
+    )
 
     result = check_stale_executions()
 
@@ -255,7 +258,10 @@ def test_sweep_bills_dwell_time_between_passes():
     # Simulate a checkpoint written by a sweep half an hour ago.
     past = (timezone.now() - timedelta(minutes=30)).isoformat()
     ExecutionRound.objects.filter(id=er.id).update(
-        ecs_context={"user_gate_billing": {"billed_until": past}},
+        ecs_context={
+            "container_group_id": "eci-x",
+            "container_billing": {"billed_until": past},
+        },
     )
 
     check_stale_executions()
@@ -268,8 +274,58 @@ def test_sweep_bills_dwell_time_between_passes():
     assert er.status == "waiting_user"
     from django.utils.dateparse import parse_datetime
     new_cp = parse_datetime(
-        er.ecs_context["user_gate_billing"]["billed_until"])
+        er.ecs_context["container_billing"]["billed_until"])
     assert new_cp > parse_datetime(past)
+
+
+@pytest.mark.django_db
+def test_sweep_bills_running_rounds_with_same_logic():
+    """Running rounds are billed identically — one dwell logic for both."""
+    from datetime import timedelta
+    from django.utils import timezone
+    from tenants.models import Tenant
+    from orchestration.tasks import check_stale_executions
+
+    t, _p, er = _make_round("ug-sweep-run", status="running")
+    Tenant.objects.filter(id=t.id).update(credits_balance=10_000)
+    past = (timezone.now() - timedelta(minutes=30)).isoformat()
+    marker = timezone.now() - timedelta(minutes=7)
+    ExecutionRound.objects.filter(id=er.id).update(
+        started_at=timezone.now(),  # keep clear of the 10-min stale sweep
+        updated_at=marker,
+        ecs_context={
+            "container_group_id": "eci-x",
+            "container_billing": {"billed_until": past},
+        },
+    )
+
+    check_stale_executions()
+
+    t.refresh_from_db()
+    assert t.credits_balance < 10_000
+    er.refresh_from_db()
+    # Still running — overdraft termination never applies to running rounds.
+    assert er.status == "running"
+    # Billing checkpoint writes must NOT refresh updated_at (stale-round
+    # recovery in execution.tasks depends on it going stale).
+    assert abs((er.updated_at - marker).total_seconds()) < 2
+
+
+@pytest.mark.django_db
+def test_sweep_skips_rounds_without_container():
+    """Queued/containerless rounds cost nothing and are never billed."""
+    from tenants.models import Tenant
+    from orchestration.tasks import check_stale_executions
+
+    t, _p, er = _make_round("ug-sweep-noeci", status="waiting_user")
+    Tenant.objects.filter(id=t.id).update(credits_balance=100)
+
+    check_stale_executions()
+
+    t.refresh_from_db()
+    assert t.credits_balance == 100
+    er.refresh_from_db()
+    assert not (er.ecs_context or {}).get("container_billing")
 
 
 @pytest.mark.django_db
@@ -284,7 +340,10 @@ def test_sweep_fails_waiting_user_only_on_overdraft():
     Tenant.objects.filter(id=t.id).update(credits_balance=1)
     past = (timezone.now() - timedelta(hours=2)).isoformat()
     ExecutionRound.objects.filter(id=er.id).update(
-        ecs_context={"user_gate_billing": {"billed_until": past}},
+        ecs_context={
+            "container_group_id": "eci-x",
+            "container_billing": {"billed_until": past},
+        },
     )
 
     result = check_stale_executions()
@@ -297,20 +356,24 @@ def test_sweep_fails_waiting_user_only_on_overdraft():
 
 @pytest.mark.django_db
 def test_sweep_first_pass_anchors_checkpoint_without_charge():
-    """A gate with no requested_at and no checkpoint only anchors billing."""
+    """First pass after the container appears only anchors billing."""
     from tenants.models import Tenant
     from orchestration.tasks import check_stale_executions
 
     t, _p, er = _make_round("ug-sweep-anchor", status="waiting_user")
     Tenant.objects.filter(id=t.id).update(credits_balance=100)
+    ExecutionRound.objects.filter(id=er.id).update(
+        ecs_context={"container_group_id": "eci-x"},
+    )
 
     check_stale_executions()
 
     t.refresh_from_db()
     assert t.credits_balance == 100
     er.refresh_from_db()
-    assert er.ecs_context["user_gate_billing"]["billed_until"]
+    assert er.ecs_context["container_billing"]["billed_until"]
     assert er.status == "waiting_user"
+
 
 
 # ---------------------------------------------------------------------------

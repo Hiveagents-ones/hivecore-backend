@@ -553,41 +553,49 @@ def check_stale_executions() -> dict:
             "[OrphanSweep] Resolved %d orphaned rounds", orphaned,
         )
 
-    # ── User-gate waiting billing + overdraft sweep (P3) ──────────
-    # Product decision (2026-07-27): waiting on a user confirmation is
-    # the user's paid time — there is NO wall-clock timeout. Each sweep
-    # bills the ECI dwell time since the last sweep at
-    # settings.WAITING_USER_CNY_PER_HOUR, and only once the tenant's
-    # credits balance has gone NEGATIVE (overdraft) does the round get
-    # failed out. The container-side MCP tool timeout is set far above
-    # any realistic wait so the backend owns termination.
+    # ── Container dwell billing + overdraft sweep ──────────────────
+    # Product decision (2026-07-27): container time is billed with ONE
+    # logic for running and waiting_user alike — from ECI creation
+    # (ecs_context.container_group_id present) to round termination,
+    # each sweep bills the dwell since the last checkpoint at
+    # settings.CONTAINER_CNY_PER_HOUR. Waiting has NO wall-clock limit.
+    # Termination policy is the only asymmetry: a WAITING round whose
+    # tenant balance has gone negative is failed out (nothing is lost —
+    # continuation can resume it after a top-up), while a RUNNING round
+    # is never killed mid-flight (the launch-time balance gate blocks
+    # the next round instead). The container-side MCP tool timeout is
+    # set far above any realistic wait so the backend owns termination.
     from decimal import Decimal
     from django.conf import settings as _settings
     from django.utils.dateparse import parse_datetime
 
     rate_cny_per_hour = Decimal(
-        str(getattr(_settings, "WAITING_USER_CNY_PER_HOUR", "2.0"))
+        str(getattr(_settings, "CONTAINER_CNY_PER_HOUR", "2.0"))
     )
     now_ts = timezone.now()
-    gate_timed_out = 0  # kept in the result dict: now counts overdrafts
+    gate_timed_out = 0  # kept in the result dict: counts overdraft fails
     for execution_round in ExecutionRound.objects.filter(
-        status="waiting_user",
+        status__in=("running", "waiting_user"),
     ).select_related("project", "tenant"):
         tenant = execution_round.tenant
         if tenant is None:
             continue
 
-        # Incremental dwell billing. The period starts at the later of
-        # the gate request and the last billed checkpoint; the first
-        # sweep after entering waiting_user anchors the checkpoint
-        # without charging (sub-sweep dwell is charged next pass).
+        # Bill only while a container actually exists — queued rounds
+        # (no ECI yet) cost the platform nothing and are not charged.
         ctx = dict(execution_round.ecs_context or {})
-        billing = dict(ctx.get("user_gate_billing") or {})
+        if not ctx.get("container_group_id"):
+            continue
+
+        # Incremental dwell billing. The first sweep after the container
+        # appears anchors the checkpoint without charging (sub-sweep
+        # dwell is charged next pass); afterwards each pass charges the
+        # gap since the last checkpoint, continuously across the
+        # running ⇄ waiting_user transitions.
+        billing = dict(ctx.get("container_billing") or {})
         period_start = None
         if billing.get("billed_until"):
             period_start = parse_datetime(billing["billed_until"])
-        elif (ctx.get("user_gate") or {}).get("requested_at"):
-            period_start = parse_datetime(ctx["user_gate"]["requested_at"])
 
         if period_start is not None and period_start < now_ts:
             hours = Decimal(
@@ -602,22 +610,31 @@ def check_stale_executions() -> dict:
                         amount=amount,
                         execution_round=execution_round,
                         description=(
-                            f"user-gate 等待时长计费 "
-                            f"{int(hours * 60)} 分钟 @¥{rate_cny_per_hour}/h"
+                            f"容器时长计费 {int(hours * 60)} 分钟 "
+                            f"@¥{rate_cny_per_hour}/h "
+                            f"({execution_round.status})"
                         ),
                     )
                 except Exception:
                     logger.exception(
-                        "[UserGateSweep] dwell billing failed for round %s",
+                        "[DwellBilling] failed for round %s",
                         execution_round.id,
                     )
 
         billing["billed_until"] = now_ts.isoformat()
-        ctx["user_gate_billing"] = billing
+        ctx["container_billing"] = billing
         execution_round.ecs_context = ctx
-        execution_round.save(update_fields=["ecs_context", "updated_at"])
+        # QuerySet.update bypasses auto_now: the billing checkpoint must
+        # NOT refresh updated_at, or the stale-round recovery task
+        # (execution.tasks: updated_at < 2*max_age) never fires and a
+        # dead-container round would be billed forever.
+        ExecutionRound.objects.filter(id=execution_round.id).update(
+            ecs_context=ctx,
+        )
 
-        # Overdraft check — the only termination condition.
+        # Overdraft termination applies to WAITING rounds only.
+        if execution_round.status != "waiting_user":
+            continue
         tenant.refresh_from_db(fields=["credits_balance"])
         if tenant.credits_balance < 0:
             logger.warning(
