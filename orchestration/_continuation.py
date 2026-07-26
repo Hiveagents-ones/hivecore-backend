@@ -115,15 +115,47 @@ def build_continuation_payload(project_id: str) -> dict | None:
     return payload
 
 
+# Root-level files that mark a single-repo layout. Mere root-level
+# debris (screenshots, reports) must NOT trigger single-repo detection
+# — round 48/323 shipped multi-repo code plus two root-level
+# ``ux-verify-*.png`` and the old any-root-file heuristic wrongly
+# dropped the whole ``frontend/`` repo from the baseline.
+_ROOT_SOURCE_MARKERS = {
+    "package.json", "package-lock.json", "index.html",
+    "requirements.txt", "pyproject.toml", "tsconfig.json",
+    "go.mod", "Cargo.toml",
+}
+_ROOT_SOURCE_PREFIXES = (
+    "src/", "vite.config.", "next.config.", "nuxt.config.",
+    "webpack.config.",
+)
+
+
+def _looks_single_repo(paths: list[str]) -> bool:
+    """True when the delivery layout is a single repo rooted at ``/``."""
+    for p in paths:
+        if not p:
+            continue
+        if "/" not in p and (
+            p in _ROOT_SOURCE_MARKERS
+            or p.startswith(("vite.config.", "next.config.",
+                             "nuxt.config.", "webpack.config."))
+        ):
+            return True
+        if p.startswith("src/"):
+            return True
+    return False
+
+
 def select_fallback_artifacts(rows: list[dict]) -> list[dict[str, str]]:
     """Filter artifact rows down to the restorable source baseline.
 
-    Single-repo deliveries always contain root-level files
-    (``package.json``, ``index.html``, ...). In that layout a
+    Single-repo deliveries carry root-level source markers
+    (``package.json``, ``index.html``, ``src/``...). In that layout a
     ``frontend/`` prefix can only be the built dist re-uploaded with
     ``path_prefix="frontend/"`` — excluded from the source baseline.
-    Multi-repo deliveries have no root-level files, so the prefix is a
-    real repo directory and is kept.
+    Multi-repo deliveries have no root-level source (only debris like
+    screenshots), so the prefix is a real repo directory and is kept.
 
     Args:
         rows (`list[dict]`):
@@ -134,7 +166,7 @@ def select_fallback_artifacts(rows: list[dict]) -> list[dict[str, str]]:
             Items with ``path`` and ``s3_key``.
     """
     paths = [r.get("file_path") or "" for r in rows]
-    has_root_files = any(p and "/" not in p for p in paths)
+    has_root_files = _looks_single_repo(paths)
 
     artifacts: list[dict[str, str]] = []
     for row in rows:

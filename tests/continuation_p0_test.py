@@ -304,6 +304,39 @@ def test_payload_fallback_keeps_multi_repo_frontend():
 
 
 @pytest.mark.django_db
+def test_payload_multi_repo_with_root_debris_keeps_frontend():
+    """Regression: round 48/323 — multi-repo delivery plus root-level
+    screenshot debris must NOT be mistaken for single-repo (which
+    would drop the whole frontend/ repo from the baseline)."""
+    from api.models import Project
+    from execution.models import ExecutionArtifact
+    from tenants.models import Tenant
+
+    t = Tenant.objects.create(name="t", slug="cont-t5")
+    p = Project.objects.create(name="p", tenant=t)
+    er = _mk_round(t, p, 1, status="completed")
+    for path, key in [
+        ("backend/package.json", "k1"),
+        ("backend/src/index.ts", "k2"),
+        ("frontend/src/App.tsx", "k3"),
+        ("frontend/package.json", "k4"),
+        ("ux-verify-homepage.png", "k5"),       # root debris
+        ("reports/acceptance_report.md", "k6"),
+    ]:
+        ExecutionArtifact.objects.create(
+            tenant=t, execution_round=er, file_path=path,
+            file_name=path.rsplit("/", 1)[-1], s3_key=key, content="",
+        )
+
+    payload = build_continuation_payload(str(p.id))
+    assert payload is not None
+    got = {a["path"] for a in payload["artifacts"]}
+    assert "frontend/src/App.tsx" in got
+    assert "frontend/package.json" in got
+    assert "backend/src/index.ts" in got
+
+
+@pytest.mark.django_db
 def test_payload_picks_latest_completed_round():
     from api.models import Project
     from tenants.models import Tenant
