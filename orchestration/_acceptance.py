@@ -4723,6 +4723,27 @@ const {{ chromium }} = require('playwright');
         Raises:
             asyncio.TimeoutError: If validation times out.
         """
+        # ── P1: document artifact → content review only ──────────
+        # Document deliveries (plans, reports, decks) have no server
+        # to probe and no UI to drive; the api/ux phases would only
+        # add noise. The document review report feeds the same
+        # per-requirement scorer downstream (_score_via_tool_call).
+        if (self.config.get("artifact_type") or "") == "document":
+            self.sse.on_agent_status(
+                self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
+                message="文档类交付：开始内容审查验收...",
+                phase="acceptance_prep",
+                inner_round=self.current_inner_round,
+            )
+            doc_report = await self._run_document_validation(
+                cli_config, file_list, artifact_desc,
+                requirements_block, prep_summary,
+            )
+            self._ux_report_raw = ""
+            self._api_report_raw = ""
+            self._diagnosis_report_raw = ""
+            return doc_report
+
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="开始多阶段验收验证（代码审查 + API测试 + UX验证）...",
@@ -4968,6 +4989,108 @@ const {{ chromium }} = require('playwright');
             sse_node=self._ACCEPT_NODE,
             sse_agent=self._ACCEPT_AGENT,
             sse_phase="acceptance_code",
+            sse_inner_round=self.current_inner_round,
+        )
+        self._code_validation_usage = result.usage
+        return result.text
+
+    # ------------------------------------------------------------------
+    # Sub-validation: Document content review (P1)
+    # ------------------------------------------------------------------
+
+    async def _run_document_validation(
+        self,
+        cli_config: dict,
+        file_list: str,
+        artifact_desc: str,
+        requirements_block: str,
+        prep_summary: str,
+    ) -> str:
+        """Content review for document-type deliveries (no curl/Playwright).
+
+        Read-only review of plans/reports/decks: per-requirement
+        coverage, structure quality, factual spot-checks (via metaso
+        search when mounted) and cross-file consistency. The report
+        text feeds the standard per-requirement scorer downstream.
+
+        Returns:
+            Document review report text.
+        """
+        self.sse.on_agent_status(
+            self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
+            message="文档审查：内容覆盖、事实核查与一致性...",
+            phase="acceptance_doc",
+            inner_round=self.current_inner_round,
+        )
+
+        prompt = (
+            "你是一名资深的专业文档评审专家。你的任务是 **只读评审** "
+            "本项目交付的文档内容（方案/报告/计划/BP 等）。\n\n"
+            "## 绝对规则\n\n"
+            "⚠️ 工作区是 **只读的**（OS级强制）。\n"
+            "- **只允许使用**: Read、Grep、Glob 工具，以及（若可用）"
+            "`mcp__mcp-metaso__metaso_search` / `mcp__mcp-metaso__metaso_reader` "
+            "联网搜索工具\n"
+            "- **严禁使用**: Bash、Write、Edit\n"
+            "- 如果发现问题，报告它们 — 不要修复\n\n"
+            f"## 原始需求\n\n{self.requirement}\n\n"
+        )
+        if artifact_desc:
+            prompt += f"## 项目类型\n\n{artifact_desc}\n\n"
+        prompt += (
+            f"## 待验证需求\n\n{requirements_block}\n\n"
+            f"## 项目文件列表\n\n{file_list}\n\n"
+            + self._build_reference_context()
+            + "## 评审要点\n\n"
+            "### 1. 逐需求内容覆盖\n"
+            "- 对每条待验证需求，找到对应文档章节并评估是否实质性覆盖\n"
+            "- 空洞的套话、占位符、\"待补充\"段落按未覆盖处理\n\n"
+            "### 2. 结构与专业性\n"
+            "- 文档结构是否完整（该类型文档的行业惯例章节是否齐全）\n"
+            "- 论证是否有数据/依据支撑，还是纯主观断言\n\n"
+            "### 3. 事实核查（抽查）\n"
+            "- 抽取文档中 3-8 个关键事实性陈述（数字、市场规模、"
+            "政策、竞品信息）\n"
+            "- 若搜索工具可用，逐条联网核查并标注来源与结论"
+            "（属实/存疑/错误）\n"
+            "- 若搜索工具不可用，明确写明\"未联网核查\"，"
+            "**严禁编造核查结论**\n\n"
+            "### 4. 跨文件一致性\n"
+            "- 同一数字/口径在不同文件（如 BP 与财务表）中是否一致\n"
+            "- 结论与数据是否自洽\n\n"
+            "## 输出\n\n"
+            "用 **中文（简体中文）** 输出详细评审报告，按需求逐条给出"
+            "覆盖情况与问题清单，再给出事实核查结果、一致性问题与"
+            "改进建议。技术术语可保留英文。\n\n"
+            "## 评分锚定（重要）\n\n"
+            "对**每条需求**，在其小节末尾必须输出一行明确结论：\n"
+            "`结论: 覆盖率 XX% | 通过/部分通过/未通过 | 一句话依据`\n\n"
+            "严重度标定：\n"
+            "- **未通过** 仅限：要求的内容模块缺失/空洞占位，或关键数字"
+            "被核实为错误\n"
+            "- 数据来源未标注、缺少引用日期、格式改进空间等属于"
+            "**改进建议**，合计扣分不超过 20%，不构成'未通过'\n"
+            "- 禁止在结论与评分矛盾的表述（如'通过评审'却在问题清单"
+            "使用'高优先级问题'字样描述改进项——改进项一律标注"
+            "'[改进建议]' 前缀）\n"
+        )
+
+        from claude_runner import ClaudeRunner
+        runner = ClaudeRunner(sse=self.sse)
+        mcp_json = self._build_cli_mcp_config(phase="doc-validation")
+        result = await runner.run(
+            prompt,
+            cwd=self.workspace.repo_dir,
+            model=cli_config.get("model", ""),
+            max_turns=30, idle_timeout=300,
+            mcp_config=mcp_json,
+            api_key=cli_config.get("anthropic_api_key", ""),
+            base_url=cli_config.get("anthropic_base_url", ""),
+            phase="doc-validation",
+            disable_thinking=cli_config.get("disable_thinking", False),
+            sse_node=self._ACCEPT_NODE,
+            sse_agent=self._ACCEPT_AGENT,
+            sse_phase="acceptance_doc",
             sse_inner_round=self.current_inner_round,
         )
         self._code_validation_usage = result.usage
@@ -6667,6 +6790,24 @@ const {{ chromium }} = require('playwright');
                         "workspace-relative file path that the fix will "
                         "touch.  No empty arrays.\n"
                     )
+                    # P1: document deliveries need a crisp pass rule —
+                    # per-req score is binary (100 if passed else 0),
+                    # so an ambiguous "has issues" report must not
+                    # coin-flip the verdict.
+                    if (self.config.get("artifact_type") or "") == "document":
+                        chunk_prompt += (
+                            "\n## 文档类交付判定规则（P1）\n"
+                            "本项目为文档类交付（document）。对每条需求：\n"
+                            "- passed=true 当且仅当：报告中该需求结论为"
+                            "'通过'，或覆盖率 ≥80% 且不存在'内容模块缺失"
+                            "/关键数字被证实错误'\n"
+                            "- 数据来源未标注、缺引用日期、格式与措辞建议等"
+                            "改进项 **不构成 failed**\n"
+                            "- 严禁仅因报告含问题清单就判 failed —— 只有"
+                            "模块缺失或数字错误才是 failed\n"
+                            "- failing 需求的 owner 统一填 'contract'，"
+                            "affected_files 填对应文档路径\n"
+                        )
                     # v115-3c: CRITICAL directive forbidding sub-id format
                     # (per-chunk: only reference this chunk's ids)
                     chunk_prompt += (
@@ -8366,8 +8507,22 @@ const {{ chromium }} = require('playwright');
         is_fe_only = AcceptanceValidator._is_frontend_only_project(
             acceptance.get("per_requirement", {}),
         )
+        # P1: document deliveries legitimately never run ux/api — the
+        # per-requirement content review is the primary signal. Keyed
+        # on artifact_type (not owner heuristics: document owners
+        # aren't in the enum).
+        is_doc_only = (self.config.get("artifact_type") or "") == "document"
 
-        if not have_ux:
+        if is_doc_only:
+            # The scoring LLM sometimes emits ux/api components even
+            # though those phases never ran for a document artifact —
+            # fabricated numbers. Neutralize them so the weighted
+            # formulas, the api re-anchor and the ux pass-gate can't
+            # act on hallucinations; content review is the only signal.
+            have_ux = False
+            has_api_score = False
+            overall = req_avg
+        elif not have_ux:
             # No usable UX score. Sub-cases:
             if is_fe_only and not ux_ran:
                 # Pure frontend project + UX phase never ran (no backend
@@ -8844,6 +8999,15 @@ const {{ chromium }} = require('playwright');
         )
         if failed_reqs:
             existing_recs = acceptance.get("recommendations", [])
+            # Shape defense: scoring LLM occasionally returns
+            # recommendations as a bare string (same family as the
+            # chunk-result-not-a-list crash).
+            if isinstance(existing_recs, str):
+                existing_recs = (
+                    [existing_recs] if existing_recs.strip() else []
+                )
+            elif not isinstance(existing_recs, list):
+                existing_recs = []
             acceptance["recommendations"] = (
                 failed_reqs + existing_recs
             )
