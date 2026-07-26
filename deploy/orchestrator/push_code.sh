@@ -98,6 +98,8 @@ if [ -n "$AGENT_SRC" ]; then
     cp -r "$AGENT_SRC/peer_comm"     "$TMP_DIR/agent/"
     cp -r "$AGENT_SRC/mcp_manager"   "$TMP_DIR/agent/"
     cp -r "$AGENT_SRC/reflection"    "$TMP_DIR/agent/"
+    # user-gate MCP server (P3) — silent skip on older deploy repos
+    [ -d "$AGENT_SRC/user_gate" ] && cp -r "$AGENT_SRC/user_gate" "$TMP_DIR/agent/"
     cp    "$AGENT_SRC/claude_runner.py" "$TMP_DIR/agent/"
     [ -f "$AGENT_SRC/a2a_serve.py" ] && cp "$AGENT_SRC/a2a_serve.py" "$TMP_DIR/agent/"
     # Agent start.sh (contains CODE_BUNDLE_URL hot update + sidecar support)
