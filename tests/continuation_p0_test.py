@@ -13,10 +13,53 @@ from orchestration._continuation import (
     build_continuation_notes,
     build_continuation_payload,
     build_repos_tarball,
+    offload_continuation_payload,
+    resolve_continuation_payload,
     restore_artifact_files,
     restore_repos_tarball,
     write_notes_to_repos,
 )
+
+
+# ---------------------------------------------------------------------------
+# Payload offload (HTTP 414 guard)
+# ---------------------------------------------------------------------------
+
+
+def test_offload_and_resolve_roundtrip(monkeypatch):
+    import backend.cloud_storage as cs
+
+    stored = {}
+    monkeypatch.setattr(
+        cs, "upload_object",
+        lambda key, body, content_type="": stored.__setitem__(
+            key, body.encode() if isinstance(body, str) else body
+        ) or True,
+    )
+    full = {
+        "source_round_id": "r-1", "source_round_number": 3,
+        "repos_s3_key": "", "acceptance_map": {"score": 0.9},
+        "artifacts": [{"path": f"f{i}.py", "s3_key": f"k{i}"}
+                      for i in range(300)],
+    }
+    slim = offload_continuation_payload(full, "new-round-id")
+    assert slim["payload_s3_key"] == (
+        "orchestrator-configs/new-round-id/continuation.json"
+    )
+    assert "artifacts" not in slim
+    assert len(str(slim)) < 300
+
+    resolved = resolve_continuation_payload(slim, download=stored.get)
+    assert resolved == full
+
+
+def test_resolve_passthrough_and_failure():
+    full = {"source_round_id": "x", "artifacts": []}
+    assert resolve_continuation_payload(full) == full
+    slim = {"payload_s3_key": "missing/key.json"}
+    assert resolve_continuation_payload(
+        slim, download=lambda k: None
+    ) is None
 
 
 # ---------------------------------------------------------------------------

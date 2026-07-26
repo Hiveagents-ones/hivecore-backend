@@ -885,7 +885,16 @@ async def _execute_a2a_async(
             )
             _continuation = None
         if _continuation:
-            container_config["continuation"] = _continuation
+            # Offload the (potentially huge) payload to OSS — a fat
+            # config blows the ECI create request past the gateway URI
+            # limit (HTTP 414 with 240-artifact payloads).
+            from orchestration._continuation import (
+                offload_continuation_payload,
+            )
+
+            container_config["continuation"] = offload_continuation_payload(
+                _continuation, execution_round_id,
+            )
             logger.info(
                 "Continuation enabled from round %s (round_number=%s)",
                 _continuation.get("source_round_id"),

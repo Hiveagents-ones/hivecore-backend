@@ -115,6 +115,91 @@ def build_continuation_payload(project_id: str) -> dict | None:
     return payload
 
 
+def offload_continuation_payload(
+    payload: dict,
+    execution_round_id: str,
+) -> dict:
+    """Park the full payload on OSS; return a slim config pointer.
+
+    A continuation payload can be large (hundreds of artifact rows +
+    a verbose acceptance_map). Embedding it in the container config
+    blows the ECI CreateContainerGroup request past the gateway's URI
+    limit (observed: 240-artifact payload → 94KB config → HTTP 414).
+    The full payload is therefore always uploaded to
+    ``orchestrator-configs/{round}/continuation.json`` and the config
+    carries only a pointer; the container downloads it during
+    :func:`ContainerOrchestrator._restore_continuation`.
+
+    Args:
+        payload (`dict`):
+            Full payload from :func:`build_continuation_payload`.
+        execution_round_id (`str`):
+            The NEW round's id (used as the OSS key prefix).
+
+    Returns:
+        `dict`:
+            Slim pointer payload on success; the original payload as
+            a degraded fallback when the upload fails (small payloads
+            still fit — large ones will surface loudly at launch).
+    """
+    import json as _json
+
+    from backend.cloud_storage import upload_object
+
+    key = f"orchestrator-configs/{execution_round_id}/continuation.json"
+    body = _json.dumps(payload, ensure_ascii=False)
+    if upload_object(key, body, "application/json"):
+        return {
+            "payload_s3_key": key,
+            "source_round_id": payload.get("source_round_id", ""),
+            "source_round_number": payload.get("source_round_number"),
+        }
+    logger.warning(
+        "[continuation] payload offload upload failed — embedding "
+        "inline (%d bytes)", len(body),
+    )
+    return payload
+
+
+def resolve_continuation_payload(
+    continuation: dict,
+    download: Callable[[str], bytes | None] | None = None,
+) -> dict | None:
+    """Container side: inflate a slim pointer back to the full payload.
+
+    Args:
+        continuation (`dict`):
+            Either the full payload or a slim pointer carrying
+            ``payload_s3_key``.
+        download (`Callable | None`, optional):
+            Injectable downloader for tests.
+
+    Returns:
+        `dict | None`:
+            The full payload, or ``None`` when the pointed object
+            cannot be fetched/parsed.
+    """
+    import json as _json
+
+    key = continuation.get("payload_s3_key") or ""
+    if not key:
+        return continuation
+
+    dl = download or download_bytes
+    data = dl(key)
+    if not data:
+        logger.warning(
+            "[continuation] payload download failed: %s", key[:120],
+        )
+        return None
+    try:
+        full = _json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        logger.warning("[continuation] payload parse failed: %s", exc)
+        return None
+    return full if isinstance(full, dict) else None
+
+
 # Root-level files that mark a single-repo layout. Mere root-level
 # debris (screenshots, reports) must NOT trigger single-repo detection
 # — round 48/323 shipped multi-repo code plus two root-level

@@ -12433,6 +12433,14 @@ class ContainerOrchestrator:
 
         from orchestration import _continuation as cmod
 
+        # Slim config pointer → inflate from OSS (HTTP 414 guard).
+        continuation = cmod.resolve_continuation_payload(continuation)
+        if not continuation:
+            logger.warning(
+                "[continuation] payload unresolvable — greenfield round"
+            )
+            return
+
         restored = False
         try:
             repos_s3_key = continuation.get("repos_s3_key") or ""
