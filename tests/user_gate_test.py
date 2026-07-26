@@ -223,37 +223,93 @@ def test_mark_waiting_user_ignores_terminal_round():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.django_db
-def test_sweep_fails_waiting_user_past_45min():
+def test_sweep_never_times_out_waiting_user_on_wall_clock():
+    """No wall-clock threshold: a positive-balance tenant may wait forever."""
     from datetime import timedelta
     from django.utils import timezone
+    from tenants.models import Tenant
     from orchestration.tasks import check_stale_executions
 
-    _t, _p, er = _make_round("ug-sweep-old", status="waiting_user")
-    old = timezone.now() - timedelta(minutes=46)
-    # .update() bypasses auto_now so updated_at sticks at the stale value.
+    t, _p, er = _make_round("ug-sweep-old", status="waiting_user")
+    Tenant.objects.filter(id=t.id).update(credits_balance=10_000)
+    old = timezone.now() - timedelta(hours=6)
     ExecutionRound.objects.filter(id=er.id).update(updated_at=old)
+
+    result = check_stale_executions()
+
+    er.refresh_from_db()
+    assert er.status == "waiting_user"
+    assert result["gate_timed_out"] == 0
+
+
+@pytest.mark.django_db
+def test_sweep_bills_dwell_time_between_passes():
+    """Second sweep charges the dwell since the first sweep's checkpoint."""
+    from datetime import timedelta
+    from django.utils import timezone
+    from tenants.models import Tenant
+    from orchestration.tasks import check_stale_executions
+
+    t, _p, er = _make_round("ug-sweep-bill", status="waiting_user")
+    Tenant.objects.filter(id=t.id).update(credits_balance=10_000)
+    # Simulate a checkpoint written by a sweep half an hour ago.
+    past = (timezone.now() - timedelta(minutes=30)).isoformat()
+    ExecutionRound.objects.filter(id=er.id).update(
+        ecs_context={"user_gate_billing": {"billed_until": past}},
+    )
+
+    check_stale_executions()
+
+    t.refresh_from_db()
+    # 30 min @ ¥2/h = ¥1 = 10 credits (1 CNY == 10 credits).
+    assert t.credits_balance < 10_000
+    assert t.credits_balance >= 10_000 - 15
+    er.refresh_from_db()
+    assert er.status == "waiting_user"
+    from django.utils.dateparse import parse_datetime
+    new_cp = parse_datetime(
+        er.ecs_context["user_gate_billing"]["billed_until"])
+    assert new_cp > parse_datetime(past)
+
+
+@pytest.mark.django_db
+def test_sweep_fails_waiting_user_only_on_overdraft():
+    from datetime import timedelta
+    from django.utils import timezone
+    from tenants.models import Tenant
+    from orchestration.tasks import check_stale_executions
+
+    t, _p, er = _make_round("ug-sweep-od", status="waiting_user")
+    # Balance so low the dwell charge pushes it negative.
+    Tenant.objects.filter(id=t.id).update(credits_balance=1)
+    past = (timezone.now() - timedelta(hours=2)).isoformat()
+    ExecutionRound.objects.filter(id=er.id).update(
+        ecs_context={"user_gate_billing": {"billed_until": past}},
+    )
 
     result = check_stale_executions()
 
     assert result["gate_timed_out"] >= 1
     er.refresh_from_db()
     assert er.status == "failed"
-    assert "User-gate timeout" in er.error_message
+    assert "余额已透支" in er.error_message
 
 
 @pytest.mark.django_db
-def test_sweep_leaves_recent_waiting_user_untouched():
-    from datetime import timedelta
-    from django.utils import timezone
+def test_sweep_first_pass_anchors_checkpoint_without_charge():
+    """A gate with no requested_at and no checkpoint only anchors billing."""
+    from tenants.models import Tenant
     from orchestration.tasks import check_stale_executions
 
-    _t, _p, er = _make_round("ug-sweep-new", status="waiting_user")
-    recent = timezone.now() - timedelta(minutes=44)
-    ExecutionRound.objects.filter(id=er.id).update(updated_at=recent)
+    t, _p, er = _make_round("ug-sweep-anchor", status="waiting_user")
+    Tenant.objects.filter(id=t.id).update(credits_balance=100)
 
     check_stale_executions()
 
+    t.refresh_from_db()
+    assert t.credits_balance == 100
     er.refresh_from_db()
+    assert er.ecs_context["user_gate_billing"]["billed_until"]
     assert er.status == "waiting_user"
 
 

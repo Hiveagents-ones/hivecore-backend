@@ -553,40 +553,86 @@ def check_stale_executions() -> dict:
             "[OrphanSweep] Resolved %d orphaned rounds", orphaned,
         )
 
-    # ── User-gate timeout sweep (P3) ───────────────────────────
-    # A round parked in waiting_user for >45 min means the user never
-    # answered the agent's request_confirmation. The container-side
-    # user-gate MCP tool times out at 30 min and lets the agent proceed,
-    # so a round still in waiting_user well past that is stuck (reply
-    # never published, or the round detached). Give it the same treatment
-    # as a stuck round: mark it failed so the project isn't wedged.
-    gate_cutoff = timezone.now() - timedelta(minutes=45)
-    gate_rounds = ExecutionRound.objects.filter(
-        status="waiting_user",
-        updated_at__lt=gate_cutoff,
-    ).select_related("project")
+    # ── User-gate waiting billing + overdraft sweep (P3) ──────────
+    # Product decision (2026-07-27): waiting on a user confirmation is
+    # the user's paid time — there is NO wall-clock timeout. Each sweep
+    # bills the ECI dwell time since the last sweep at
+    # settings.WAITING_USER_CNY_PER_HOUR, and only once the tenant's
+    # credits balance has gone NEGATIVE (overdraft) does the round get
+    # failed out. The container-side MCP tool timeout is set far above
+    # any realistic wait so the backend owns termination.
+    from decimal import Decimal
+    from django.conf import settings as _settings
+    from django.utils.dateparse import parse_datetime
 
-    gate_timed_out = 0
-    for execution_round in gate_rounds:
-        logger.warning(
-            "[UserGateSweep] Round %s waiting_user >45m (since %s) — "
-            "marking failed (user never replied)",
-            execution_round.id, execution_round.updated_at.isoformat(),
-        )
-        execution_round.status = "failed"
-        execution_round.error_message = (
-            "User-gate timeout: round waited >45m for a user confirmation "
-            "that never arrived (request_confirmation)."
-        )
-        execution_round.completed_at = timezone.now()
-        execution_round.save(update_fields=[
-            "status", "error_message", "completed_at", "updated_at",
-        ])
-        gate_timed_out += 1
+    rate_cny_per_hour = Decimal(
+        str(getattr(_settings, "WAITING_USER_CNY_PER_HOUR", "2.0"))
+    )
+    now_ts = timezone.now()
+    gate_timed_out = 0  # kept in the result dict: now counts overdrafts
+    for execution_round in ExecutionRound.objects.filter(
+        status="waiting_user",
+    ).select_related("project", "tenant"):
+        tenant = execution_round.tenant
+        if tenant is None:
+            continue
+
+        # Incremental dwell billing. The period starts at the later of
+        # the gate request and the last billed checkpoint; the first
+        # sweep after entering waiting_user anchors the checkpoint
+        # without charging (sub-sweep dwell is charged next pass).
+        ctx = dict(execution_round.ecs_context or {})
+        billing = dict(ctx.get("user_gate_billing") or {})
+        period_start = None
+        if billing.get("billed_until"):
+            period_start = parse_datetime(billing["billed_until"])
+        elif (ctx.get("user_gate") or {}).get("requested_at"):
+            period_start = parse_datetime(ctx["user_gate"]["requested_at"])
+
+        if period_start is not None and period_start < now_ts:
+            hours = Decimal(
+                str((now_ts - period_start).total_seconds())
+            ) / Decimal("3600")
+            amount = (hours * rate_cny_per_hour).quantize(Decimal("0.0001"))
+            if amount > 0:
+                try:
+                    from tenants.wallet import deduct_for_usage
+                    deduct_for_usage(
+                        tenant=tenant,
+                        amount=amount,
+                        execution_round=execution_round,
+                        description=(
+                            f"user-gate 等待时长计费 "
+                            f"{int(hours * 60)} 分钟 @¥{rate_cny_per_hour}/h"
+                        ),
+                    )
+                except Exception:
+                    logger.exception(
+                        "[UserGateSweep] dwell billing failed for round %s",
+                        execution_round.id,
+                    )
+
+        billing["billed_until"] = now_ts.isoformat()
+        ctx["user_gate_billing"] = billing
+        execution_round.ecs_context = ctx
+        execution_round.save(update_fields=["ecs_context", "updated_at"])
+
+        # Overdraft check — the only termination condition.
+        tenant.refresh_from_db(fields=["credits_balance"])
+        if tenant.credits_balance < 0:
+            logger.warning(
+                "[UserGateSweep] Round %s waiting_user with overdrawn "
+                "balance (%s credits) — failing out",
+                execution_round.id, tenant.credits_balance,
+            )
+            execution_round.fail(
+                "等待确认期间余额已透支,本轮终止。充值后可通过继续迭代恢复项目。"
+            )
+            gate_timed_out += 1
 
     if gate_timed_out:
         logger.info(
-            "[UserGateSweep] Failed %d timed-out waiting_user rounds",
+            "[UserGateSweep] Failed %d overdrawn waiting_user rounds",
             gate_timed_out,
         )
 

@@ -715,6 +715,11 @@ TENCENT_SMS_NOTIFY_TEMPLATE_ID = (
     _tencent_sms_secret.get('notify_template_id')
     or os.environ.get('TENCENT_SMS_NOTIFY_TEMPLATE_ID', '2611089')
 )
+
+# waiting_user 等待期按容器时长计费的费率(元/小时)。ECI 4c16g 按量约
+# ¥1.66/h,默认含少量 margin。等待没有时间上限——只有钱包扣成负数
+# (透支)时 sweeper 才终止本轮(产品决策 2026-07-27)。
+WAITING_USER_CNY_PER_HOUR = os.environ.get('WAITING_USER_CNY_PER_HOUR', '2.0')
 TENCENT_SMS_SECRET_ID = (
     _tencent_sms_secret.get('secret_id')
     or os.environ.get('TENCENT_SMS_SECRET_ID', '')
