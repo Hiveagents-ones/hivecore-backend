@@ -553,10 +553,48 @@ def check_stale_executions() -> dict:
             "[OrphanSweep] Resolved %d orphaned rounds", orphaned,
         )
 
+    # ── User-gate timeout sweep (P3) ───────────────────────────
+    # A round parked in waiting_user for >45 min means the user never
+    # answered the agent's request_confirmation. The container-side
+    # user-gate MCP tool times out at 30 min and lets the agent proceed,
+    # so a round still in waiting_user well past that is stuck (reply
+    # never published, or the round detached). Give it the same treatment
+    # as a stuck round: mark it failed so the project isn't wedged.
+    gate_cutoff = timezone.now() - timedelta(minutes=45)
+    gate_rounds = ExecutionRound.objects.filter(
+        status="waiting_user",
+        updated_at__lt=gate_cutoff,
+    ).select_related("project")
+
+    gate_timed_out = 0
+    for execution_round in gate_rounds:
+        logger.warning(
+            "[UserGateSweep] Round %s waiting_user >45m (since %s) — "
+            "marking failed (user never replied)",
+            execution_round.id, execution_round.updated_at.isoformat(),
+        )
+        execution_round.status = "failed"
+        execution_round.error_message = (
+            "User-gate timeout: round waited >45m for a user confirmation "
+            "that never arrived (request_confirmation)."
+        )
+        execution_round.completed_at = timezone.now()
+        execution_round.save(update_fields=[
+            "status", "error_message", "completed_at", "updated_at",
+        ])
+        gate_timed_out += 1
+
+    if gate_timed_out:
+        logger.info(
+            "[UserGateSweep] Failed %d timed-out waiting_user rounds",
+            gate_timed_out,
+        )
+
     return {
         "resolved": resolved,
         "checked": len(stale_rounds),
         "orphaned": orphaned,
+        "gate_timed_out": gate_timed_out,
     }
 
 

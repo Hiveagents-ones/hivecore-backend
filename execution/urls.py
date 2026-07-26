@@ -16,6 +16,7 @@ from .views import (
     InfoGatherCallbackView,
     OrchestratorCallbackView,
     ExecutionTopologyView,
+    MarkWaitingUserView,
 )
 from .preview_views import (
     PreviewStatusView,
@@ -38,6 +39,8 @@ urlpatterns = [
     path('active/', ActiveExecutionsView.as_view(), name='execution-active'),
     # Topology endpoint for monitoring flow diagram
     path('rounds/<uuid:pk>/topology/', ExecutionTopologyView.as_view(), name='execution-topology'),
+    # Internal callback: orchestrator marks a round waiting for user input (P3)
+    path('rounds/<uuid:pk>/mark-waiting-user/', MarkWaitingUserView.as_view(), name='mark-waiting-user'),
     # Internal callback for async tool execution
     path('tool-callback/', ToolCallbackView.as_view(), name='tool-callback'),
     # Internal callback for ECS container ready notification

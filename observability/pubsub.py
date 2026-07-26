@@ -46,6 +46,9 @@ ExecutionEventType = Literal[
     'requirement_changed',  # Requirement CRUD during execution
     'aa_proposal',          # AA proposal for requirement changes
     'aa_chat_token',        # AA streaming chat token
+    'agent_user_gate_request',  # Agent asked the user to confirm (P3 user-gate)
+    'user_gate_reply',          # User's answer, published back to the round
+    'user_gate_resolved',       # Reply forwarded to the agent; gate closed
 ]
 
 

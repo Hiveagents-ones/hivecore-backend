@@ -592,6 +592,53 @@ class SSEBridge:
             project_id=self.project_id,
         )
 
+    def on_user_gate_request(
+        self,
+        question: str,
+        agent_id: str,
+        task_id: str,
+        request_id: str,
+    ) -> None:
+        """Emit agent_user_gate_request — an agent is waiting on the user.
+
+        Args:
+            question: The yes/no question surfaced to the user.
+            agent_id: Agent that raised the confirmation.
+            task_id: The blocked task's board id.
+            request_id: Unique id of this confirmation request.
+        """
+        self._publish(
+            "agent_user_gate_request",
+            {
+                "execution_round_id": self.execution_round_id,
+                "question": question[:2000],
+                "agent_id": agent_id,
+                "agent_name": self._resolve_name(agent_id),
+                "task_id": task_id,
+                "request_id": request_id,
+            },
+        )
+
+    def on_user_gate_resolved(
+        self,
+        request_id: str,
+        answer: str,
+    ) -> None:
+        """Emit user_gate_resolved — the user's reply reached the agent.
+
+        Args:
+            request_id: Unique id of the resolved confirmation request.
+            answer: The user's decision text forwarded to the agent.
+        """
+        self._publish(
+            "user_gate_resolved",
+            {
+                "execution_round_id": self.execution_round_id,
+                "request_id": request_id,
+                "answer": answer,
+            },
+        )
+
 
 def _guess_language(file_path: str) -> str:
     """Guess programming language from file extension."""

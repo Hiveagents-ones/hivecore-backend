@@ -301,6 +301,44 @@ class HiveCoreAPIClient:
         """
         return await self._get(f"/api/v1/projects/{project_id}/")
 
+    async def mark_round_waiting_user(
+        self,
+        round_id: str,
+        *,
+        agent_id: str = "",
+        task_id: str = "",
+        request_id: str = "",
+        question: str = "",
+    ) -> None:
+        """Mark an execution round as ``waiting_user`` (P3 user-gate).
+
+        Called by the ContainerOrchestrator's user-gate scanner when an
+        agent task blocks on ``request_confirmation``. Best-effort: failures
+        are logged, never raised, so the scan loop keeps running.
+
+        Args:
+            round_id: Execution round UUID.
+            agent_id: Agent that raised the confirmation.
+            task_id: The blocked task's board id.
+            request_id: Unique id of this confirmation request.
+            question: The question surfaced to the user (audit only).
+        """
+        try:
+            await self._post(
+                f"/api/v1/execution/rounds/{round_id}/mark-waiting-user/",
+                {
+                    "agent_id": agent_id,
+                    "task_id": task_id,
+                    "request_id": request_id,
+                    "question": question,
+                },
+            )
+        except Exception:
+            logger.warning(
+                "Failed to mark round %s waiting_user", round_id,
+                exc_info=True,
+            )
+
     async def get_project_context(self, project_id: str | int) -> dict:
         """Fetch project context (used for agent prompts).
 

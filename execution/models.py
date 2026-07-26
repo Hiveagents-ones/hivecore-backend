@@ -20,6 +20,7 @@ class ExecutionRound(TenantModelMixin):
     STATUS_CHOICES = [
         ('pending', 'Pending'),
         ('running', 'Running'),
+        ('waiting_user', 'Waiting for User'),
         ('completed', 'Completed'),
         ('failed', 'Failed'),
         ('cancelled', 'Cancelled'),
@@ -190,6 +191,27 @@ class ExecutionRound(TenantModelMixin):
         self.status = 'cancelled'
         self.completed_at = timezone.now()
         self.save(update_fields=['status', 'completed_at', 'updated_at'])
+
+    def mark_waiting_user(self):
+        """Mark the round as waiting for a user decision (P3 user-gate).
+
+        Set when an agent invokes the ``request_confirmation`` MCP tool and
+        the orchestrator detects the blocked task.  Billing continues while
+        the round waits; a periodic sweeper fails it out if the user never
+        replies (see ``orchestration.tasks.check_stale_executions``).
+        """
+        self.status = 'waiting_user'
+        self.save(update_fields=['status', 'updated_at'])
+
+    def resume_from_waiting(self):
+        """Resume a waiting_user round back to running after a user reply.
+
+        Called by the ``user_gate_reply`` action once the answer has been
+        published to the execution channel; the agent's board loop is woken
+        by the orchestrator forwarding the reply to the sidecar.
+        """
+        self.status = 'running'
+        self.save(update_fields=['status', 'updated_at'])
 
     def update_stats(self, tokens=0, cost=0, llm_calls=0):
         """Update aggregated stats."""

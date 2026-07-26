@@ -4081,6 +4081,35 @@ class ContainerSSEBridge:
             "target_agent_id": target_agent_id,
         })
 
+    def on_user_gate_request(
+        self,
+        question: str,
+        agent_id: str,
+        task_id: str,
+        request_id: str,
+    ) -> None:
+        """Emit agent_user_gate_request — an agent is waiting on the user."""
+        self._publish("agent_user_gate_request", {
+            "execution_round_id": self.execution_round_id,
+            "question": question[:2000],
+            "agent_id": agent_id,
+            "agent_name": self._resolve_name(agent_id),
+            "task_id": task_id,
+            "request_id": request_id,
+        })
+
+    def on_user_gate_resolved(
+        self,
+        request_id: str,
+        answer: str,
+    ) -> None:
+        """Emit user_gate_resolved — the user's reply reached the agent."""
+        self._publish("user_gate_resolved", {
+            "execution_round_id": self.execution_round_id,
+            "request_id": request_id,
+            "answer": answer,
+        })
+
 
 def _guess_language(file_path: str) -> str:
     """Guess programming language from file extension."""
@@ -8077,6 +8106,7 @@ class ContainerOrchestrator:
         self,
         agent_cfg: dict,
         peers: dict[str, dict],
+        self_a2a_url: str = "",
     ) -> str:
         """Build per-agent MCP config JSON for ``--mcp-config``.
 
@@ -8085,9 +8115,22 @@ class ContainerOrchestrator:
            (e.g. mcp-metaso configured in start.sh)
         2. **Manifest MCP servers** from agent's profile (role-specific tools)
         3. **peer-comm** MCP server for A2A inter-agent communication
+        4. **reflection** / **playwright** / **user-gate** built-in servers
 
         Additional MCP servers can be pushed dynamically by the MCP Agent
         via the ``PATCH /agent/mcp-config`` hot-reload endpoint.
+
+        Args:
+            agent_cfg (`dict`):
+                Per-agent config (carries ``agent_id``, manifest MCP, ...).
+            peers (`dict[str, dict]`):
+                Team-peer map (excludes self) for peer-comm.
+            self_a2a_url (`str`, optional):
+                The agent's OWN A2A base URL (e.g. ``http://127.0.0.1:48001``).
+                Used to derive ``A2A_PORT`` for the user-gate server so it can
+                reach this agent's own task board. When blank, the user-gate
+                server falls back to the ``A2A_PORT`` inherited from the
+                sidecar container env (default 48001, see start.sh).
 
         Returns:
             JSON string for Claude CLI ``--mcp-config`` flag, or empty string.
@@ -8147,6 +8190,23 @@ class ContainerOrchestrator:
             "env": {
                 "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
             },
+        }
+
+        # 6. user-gate MCP server — human-in-the-loop confirmation.
+        # ``request_confirmation`` blocks the agent's current task and waits
+        # for a user reply, polling this agent's OWN task board. It needs
+        # A2A_PORT to reach ``http://127.0.0.1:{port}/taskboard``.
+        user_gate_env = {"AGENT_ID": agent_id}
+        _a2a_port = ""
+        if self_a2a_url:
+            # self_a2a_url is "http://127.0.0.1:{port}"; take the trailing port.
+            _a2a_port = self_a2a_url.rsplit(":", 1)[-1].strip("/")
+        if _a2a_port.isdigit():
+            user_gate_env["A2A_PORT"] = _a2a_port
+        servers["user-gate"] = {
+            "command": "python3",
+            "args": ["-m", "user_gate.server"],
+            "env": user_gate_env,
         }
 
         if not servers:
@@ -13340,6 +13400,7 @@ class ContainerOrchestrator:
             cfg.setdefault("agent_id", aid)
             agent_mcp_json = self._build_agent_mcp_config(
                 cfg, peers,
+                self_a2a_url=agent_port_map.get(aid, {}).get("url", ""),
             )
 
             # Build enriched system prompt with identity context
@@ -14159,6 +14220,16 @@ class ContainerOrchestrator:
             else:
                 self._watcher_ctx = None
 
+            # Start user-gate watchers (P3 human-in-the-loop). The scanner
+            # detects request_confirmation blocks and marks the round
+            # waiting_user; the reply watcher forwards answers to the sidecar.
+            usergate_scan_task = asyncio.create_task(
+                self._user_gate_scan_loop()
+            )
+            usergate_reply_task = asyncio.create_task(
+                self._user_gate_watcher()
+            )
+
             # Start AA chat loop (PokeBall) concurrently
             aa_chat_task: asyncio.Task | None = None
             if self.config.get("conversation_id"):
@@ -14310,6 +14381,12 @@ class ContainerOrchestrator:
 
             # --- Cancel background tasks ---
             hint_task.cancel()
+            for _ug_task in (usergate_scan_task, usergate_reply_task):
+                _ug_task.cancel()
+                try:
+                    await _ug_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             if aa_chat_task is not None:
                 aa_chat_task.cancel()
                 try:
@@ -15077,6 +15154,202 @@ class ContainerOrchestrator:
                 client.close()
             except Exception:
                 pass
+
+    async def _user_gate_scan_loop(self) -> None:
+        """Scan agent task boards for blocked user-gate confirmations (P3).
+
+        Runs concurrently with board execution.  Every few seconds it polls
+        each live agent's board — the whole board via ``GET /taskboard``,
+        never the single-task path (405 landmine) — for tasks an agent
+        blocked via ``request_confirmation`` (``blocked`` status carrying
+        ``metadata.user_gate_question``).  For each newly seen request it
+        emits an ``agent_user_gate_request`` SSE event and marks the round
+        ``waiting_user`` through the backend API.  Each ``request_id`` is
+        surfaced exactly once.
+        """
+        _INTERVAL = 3.0
+        seen_request_ids: set[str] = set()
+        try:
+            while True:
+                await asyncio.sleep(_INTERVAL)
+                live_agents = list(self._agent_instances.items())
+                for aid, inst in live_agents:
+                    if not inst:
+                        continue
+                    try:
+                        board = await self.executor.get_agent_taskboard(
+                            inst.url,
+                        )
+                    except Exception:
+                        continue
+                    if not board:
+                        continue
+                    for t in board.get("tasks", []):
+                        if t.get("status") != "blocked":
+                            continue
+                        meta = t.get("metadata") or {}
+                        question = meta.get("user_gate_question")
+                        request_id = meta.get("user_gate_request_id")
+                        if not question or not request_id:
+                            continue
+                        if request_id in seen_request_ids:
+                            continue
+                        seen_request_ids.add(request_id)
+                        # A reply already merged in means it's resolved.
+                        if "user_gate_reply" in meta:
+                            continue
+                        task_id = t.get("task_id", "")
+                        logger.info(
+                            "[user-gate] agent %s blocked on confirmation "
+                            "(task=%s req=%s)", aid, task_id, request_id,
+                        )
+                        try:
+                            self.sse.on_user_gate_request(
+                                question, aid, task_id, request_id,
+                            )
+                        except Exception:
+                            logger.warning(
+                                "[user-gate] SSE emit failed", exc_info=True,
+                            )
+                        if self.api_client:
+                            await self.api_client.mark_round_waiting_user(
+                                self.execution_round_id,
+                                agent_id=aid,
+                                task_id=task_id,
+                                request_id=request_id,
+                                question=question,
+                            )
+        except asyncio.CancelledError:
+            raise
+
+    async def _user_gate_watcher(self) -> None:
+        """Forward user-gate replies from Redis to the waiting agent (P3).
+
+        Mirrors :meth:`_requirement_watcher`: subscribes to the round's
+        execution channel and filters for ``user_gate_reply`` events (published
+        by the backend ``user_gate_reply`` action).  Each reply is delivered to
+        the blocked task, which wakes the sidecar board loop so the
+        ``request_confirmation`` MCP tool observes the answer and returns.
+        """
+        redis_url = os.environ.get("REDIS_URL", "")
+        if not redis_url:
+            logger.info("No REDIS_URL — user-gate watcher disabled")
+            return
+
+        channel = _make_channel("execution", self.execution_round_id)
+        logger.info("User-gate watcher subscribing to %s", channel)
+
+        try:
+            import redis as _redis
+
+            client = _redis.from_url(redis_url)
+            pubsub = client.pubsub()
+            pubsub.subscribe(channel)
+        except Exception as exc:
+            logger.warning("User-gate watcher Redis connect failed: %s", exc)
+            return
+
+        try:
+            while True:
+                msg = await asyncio.to_thread(
+                    pubsub.get_message, ignore_subscribe_messages=True,
+                    timeout=2.0,
+                )
+                if not msg or msg.get("type") != "message":
+                    continue
+                try:
+                    event = json.loads(msg["data"])
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if event.get("type") != "user_gate_reply":
+                    continue
+                try:
+                    await self._handle_user_gate_reply(event.get("data") or {})
+                except Exception:
+                    logger.exception("Failed to handle user-gate reply")
+        except asyncio.CancelledError:
+            raise
+        finally:
+            try:
+                pubsub.unsubscribe()
+                pubsub.close()
+                client.close()
+            except Exception:
+                pass
+
+    async def _handle_user_gate_reply(self, data: dict) -> None:
+        """Deliver a user-gate reply to the blocked agent task.
+
+        Args:
+            data (`dict`):
+                The ``user_gate_reply`` event payload — ``request_id``,
+                ``answer``, and optionally ``agent_id`` / ``task_id``.
+        """
+        request_id = str(data.get("request_id", ""))
+        answer = data.get("answer", "")
+        agent_id = str(data.get("agent_id", ""))
+        task_id = str(data.get("task_id", ""))
+
+        answer_str = (
+            ("yes" if answer else "no")
+            if isinstance(answer, bool)
+            else str(answer)
+        )
+
+        # Prefer the ids carried on the event; otherwise scan boards for the
+        # task holding this request_id.
+        inst = self._agent_instances.get(agent_id) if agent_id else None
+        if inst is None or not task_id:
+            inst, task_id = await self._find_user_gate_task(request_id)
+        if inst is None or not task_id:
+            logger.warning(
+                "[user-gate] reply %s: no matching blocked task found",
+                request_id,
+            )
+            return
+
+        await self.executor.update_agent_task(
+            inst.url,
+            task_id,
+            status="pending",
+            metadata={
+                "user_gate_reply": answer_str,
+                "user_gate_request_id": request_id,
+            },
+        )
+        try:
+            self.sse.on_user_gate_resolved(request_id, answer_str)
+        except Exception:
+            logger.warning(
+                "[user-gate] resolved SSE emit failed", exc_info=True,
+            )
+        logger.info(
+            "[user-gate] delivered reply %s=%s to task %s",
+            request_id, answer_str, task_id,
+        )
+
+    async def _find_user_gate_task(
+        self, request_id: str,
+    ) -> tuple[Any, str]:
+        """Find the (instance, task_id) whose metadata holds ``request_id``.
+
+        Returns ``(None, "")`` when no live agent board carries a task with
+        the matching ``user_gate_request_id``.
+        """
+        for _aid, inst in list(self._agent_instances.items()):
+            if not inst:
+                continue
+            try:
+                board = await self.executor.get_agent_taskboard(inst.url)
+            except Exception:
+                continue
+            if not board:
+                continue
+            for t in board.get("tasks", []):
+                meta = t.get("metadata") or {}
+                if meta.get("user_gate_request_id") == request_id:
+                    return inst, t.get("task_id", "")
+        return None, ""
 
     async def _handle_requirement_change(
         self,

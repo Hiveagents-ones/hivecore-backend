@@ -223,7 +223,7 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         """
         round_obj = self.get_object()
 
-        if round_obj.status not in ['pending', 'running']:
+        if round_obj.status not in ['pending', 'running', 'waiting_user']:
             raise BusinessError(4070003, params={"current_status": round_obj.status})
 
         # Cancel Celery task if running
@@ -290,6 +290,62 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
             'user_acceptance': round_obj.user_acceptance,
             'user_feedback': round_obj.user_feedback,
             'user_accepted_at': round_obj.user_accepted_at.isoformat(),
+        })
+
+    @extend_schema(tags=["执行"], summary="用户介入回复")
+    @action(detail=True, methods=['post'], url_path='user-gate-reply')
+    def user_gate_reply(self, request, pk=None):
+        """Answer an agent's ``request_confirmation`` user-gate (P3).
+
+        POST /api/v1/execution/rounds/{id}/user-gate-reply/
+        {
+            "answer": "yes" | "no" | <free text>,
+            "request_id": "<the gate request id>",   # optional but recommended
+            "agent_id": "<agent that asked>",         # optional
+            "task_id": "<blocked task id>"            # optional
+        }
+
+        Publishes the answer to the round's execution channel (which the
+        orchestrator's ``_user_gate_watcher`` consumes and forwards to the
+        sidecar), then resumes the round from ``waiting_user`` to
+        ``running``.
+        """
+        round_obj = self.get_object()
+        if round_obj.status != 'waiting_user':
+            raise BusinessError(4070003, params={"current_status": round_obj.status})
+
+        answer = request.data.get('answer')
+        if answer is None:
+            raise BusinessError(4990004, params={"field": "answer"})
+
+        request_id = request.data.get('request_id', '')
+        agent_id = request.data.get('agent_id', '')
+        task_id = request.data.get('task_id', '')
+
+        from observability.pubsub import publish_event
+        publish_event(
+            tenant_id=str(round_obj.tenant_id or ''),
+            event_type='user_gate_reply',
+            data={
+                'execution_round_id': str(round_obj.id),
+                'agent_id': agent_id,
+                'task_id': task_id,
+                'request_id': request_id,
+                'answer': answer,
+            },
+            execution_round_id=str(round_obj.id),
+        )
+
+        # Resume immediately: the sidecar board loop is still running the
+        # blocked task synchronously; forwarding the reply unblocks the MCP
+        # tool. Keeping the round in waiting_user would trip the stale sweep.
+        round_obj.resume_from_waiting()
+
+        return Response({
+            'id': str(round_obj.id),
+            'status': round_obj.status,
+            'request_id': request_id,
+            'answer': answer,
         })
 
     @extend_schema(tags=["执行"], summary="轮次 Agent 选择记录")
@@ -1833,6 +1889,54 @@ class InitCallbackView(APIView):
 
         logger.info(f"[InitCallback] Next phase triggered for {execution_round_id}")
         return Response({'status': 'ok'})
+
+
+@extend_schema(tags=["执行回调"], summary="标记等待用户介入", methods=["POST"])
+class MarkWaitingUserView(APIView):
+    """Mark a round as ``waiting_user`` (P3 user-gate).
+
+    POST /api/v1/execution/rounds/{pk}/mark-waiting-user/
+
+    Internal VPC API called by the ContainerOrchestrator when its
+    user-gate scanner spots an agent task blocked on a
+    ``request_confirmation`` prompt. Idempotent: already-waiting rounds
+    return OK; terminal rounds are ignored so a late scan can't revive them.
+    """
+
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request, pk):
+        """Transition a running round to waiting_user."""
+        from .models import ExecutionRound
+
+        try:
+            round_obj = ExecutionRound.objects.get(id=pk)
+        except ExecutionRound.DoesNotExist:
+            return Response(
+                {'error': 'ExecutionRound not found'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if round_obj.status == 'waiting_user':
+            return Response({'status': 'waiting_user', 'note': 'already_waiting'})
+
+        if round_obj.status not in ('running', 'pending'):
+            logger.info(
+                "[MarkWaitingUser] Ignoring round %s in terminal/invalid "
+                "state %s", pk, round_obj.status,
+            )
+            return Response(
+                {'status': 'ignored', 'reason': round_obj.status},
+            )
+
+        round_obj.mark_waiting_user()
+        logger.info(
+            "[MarkWaitingUser] Round %s -> waiting_user (agent=%s, req=%s)",
+            pk, request.data.get('agent_id', ''),
+            request.data.get('request_id', ''),
+        )
+        return Response({'status': 'waiting_user'})
 
 
 @extend_schema(tags=["执行回调"], summary="容器构建完成回调", methods=["POST"])
