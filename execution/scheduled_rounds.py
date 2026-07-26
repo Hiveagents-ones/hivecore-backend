@@ -251,6 +251,9 @@ def _fire(sched, now) -> None:
     next_round_number = (last_round.round_number + 1) if last_round else 1
 
     options = {**DEFAULT_OPTIONS, **(sched.options or {})}
+    # Provenance marker so fired rounds can later be filtered per-schedule
+    # (schedule history UI); ScheduledRound itself only keeps last_round_id.
+    options['scheduled_round_id'] = str(sched.id)
 
     execution_round = ExecutionRound.objects.create(
         tenant=sched.tenant,
