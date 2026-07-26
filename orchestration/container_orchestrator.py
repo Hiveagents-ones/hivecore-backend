@@ -9255,6 +9255,14 @@ class ContainerOrchestrator:
                     if score is None:
                         score = 0.0
 
+                # P0: hoist the continuation bundle key so it survives
+                # regardless of which final_result.update path wins —
+                # the per-path update dicts copy selected keys only.
+                if round_result.get("continuation_s3_key"):
+                    final_result["continuation_s3_key"] = (
+                        round_result["continuation_s3_key"]
+                    )
+
                 # Check if passed
                 if (
                     round_result.get("success")
