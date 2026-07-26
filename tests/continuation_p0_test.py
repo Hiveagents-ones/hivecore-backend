@@ -10,10 +10,12 @@ import pytest
 
 from orchestration._continuation import (
     apply_incremental_flags,
+    build_continuation_notes,
     build_continuation_payload,
     build_repos_tarball,
     restore_artifact_files,
     restore_repos_tarball,
+    write_notes_to_repos,
 )
 
 
@@ -322,3 +324,72 @@ def test_payload_picks_latest_completed_round():
     assert payload is not None
     assert payload["source_round_id"] == str(er2.id)
     assert payload["repos_s3_key"] == "new.tar.gz"
+
+
+# ---------------------------------------------------------------------------
+# Continuation notes memo
+# ---------------------------------------------------------------------------
+
+
+def test_build_continuation_notes_content():
+    continuation = {
+        "source_round_number": 3,
+        "acceptance_map": {
+            "score": 0.91,
+            "per_requirement": {
+                "req-1": {"passed": True, "score": 0.95,
+                          "reason": "登录流程可用", "file": "src/Login.tsx"},
+                "req-2": {"passed": True, "score": 0.92,
+                          "reason": "任务接口返回正确",
+                          "endpoint": "/api/tasks"},
+                "req-3": {"passed": False, "score": 0.3,
+                          "reason": "导出功能未实现"},
+            },
+        },
+    }
+    notes = build_continuation_notes(continuation)
+
+    # 头部与回归保护段
+    assert "禁止从零重写" in notes
+    assert "回归保护" in notes
+    # 两个通过需求 id
+    assert "req-1" in notes
+    assert "req-2" in notes
+    # 未通过段
+    assert "历史遗留" in notes
+    assert "req-3" in notes
+    assert "导出功能未实现" in notes
+    # file / endpoint hint
+    assert "src/Login.tsx" in notes
+    assert "/api/tasks" in notes
+
+
+def test_build_notes_empty_payload():
+    notes = build_continuation_notes({})
+    assert isinstance(notes, str)
+    assert notes.strip()
+    assert "增量续作" in notes
+
+
+def test_write_notes_to_repos(tmp_path):
+    bare = tmp_path / "main.git"
+    _seed_bare(bare, {"index.html": "<h1>v1</h1>"})
+    ws = SimpleNamespace(_delivery_repos={"main": str(bare)})
+
+    notes = build_continuation_notes(
+        {"source_round_number": 2,
+         "acceptance_map": {"score": 0.9,
+                            "per_requirement": {
+                                "req-1": {"passed": True, "reason": "ok"}}}}
+    )
+    assert write_notes_to_repos(ws, notes) is True
+
+    content = _clone_and_read(
+        bare, "CONTINUATION_NOTES.md", tmp_path, "notes"
+    )
+    assert "增量续作" in content
+
+    clone = tmp_path / "verify_notes_log"
+    _git(["clone", str(bare), str(clone)], cwd=tmp_path)
+    log = _git(["log", "--oneline"], cwd=clone).stdout
+    assert "continuation notes" in log

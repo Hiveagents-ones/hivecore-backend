@@ -12398,6 +12398,14 @@ class ContainerOrchestrator:
 
         self.config["_continuation_restored"] = True
         cmod.apply_incremental_flags(self.config, continuation)
+        try:
+            notes = cmod.build_continuation_notes(continuation)
+            cmod.write_notes_to_repos(self.workspace, notes)
+        except Exception:
+            logger.warning(
+                "[continuation] notes generation failed — continuing",
+                exc_info=True,
+            )
         self.sse.on_progress(
             phase="init",
             message=(

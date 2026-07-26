@@ -452,6 +452,213 @@ def restore_artifact_files(
 
 
 # ---------------------------------------------------------------------------
+# Continuation notes memo (cross-round hand-off for the agents)
+# ---------------------------------------------------------------------------
+
+_NOTES_FILENAME = "CONTINUATION_NOTES.md"
+_REASON_MAX = 120
+
+
+def _format_req_line(req_id: str, rdata: dict) -> str:
+    """Render one requirement as a markdown bullet.
+
+    Args:
+        req_id (`str`):
+            The requirement identifier.
+        rdata (`dict`):
+            The per-requirement acceptance row (``reason``, ``file``,
+            ``endpoint`` are read; all optional).
+
+    Returns:
+        `str`:
+            A single ``- **req_id**：reason（hints）`` bullet line. The
+            reason is truncated to ``_REASON_MAX`` characters.
+    """
+    parts = [f"- **{req_id}**"]
+    reason = str(rdata.get("reason", "") or "").strip()
+    if len(reason) > _REASON_MAX:
+        reason = reason[:_REASON_MAX] + "…"
+    if reason:
+        parts.append(f"：{reason}")
+    hints: list[str] = []
+    file_hint = rdata.get("file")
+    if file_hint:
+        hints.append(f"文件 `{file_hint}`")
+    endpoint_hint = rdata.get("endpoint")
+    if endpoint_hint:
+        hints.append(f"接口 `{endpoint_hint}`")
+    if hints:
+        parts.append(f"（{'，'.join(hints)}）")
+    return "".join(parts)
+
+
+def build_continuation_notes(continuation: dict) -> str:
+    """Render the cross-round continuation memo (``CONTINUATION_NOTES.md``).
+
+    The memo tells the agents that the workspace was restored from the
+    previous delivery and must be *modified*, not rebuilt: it lists the
+    requirements that already passed acceptance (regression-protected)
+    and the ones that failed (legacy backlog). Written to the root of
+    every restored delivery repo by :func:`write_notes_to_repos`.
+
+    Args:
+        continuation (`dict`):
+            The continuation payload; reads ``source_round_number`` and
+            ``acceptance_map`` (its ``score`` and ``per_requirement`` map
+            of ``req_id -> {passed, score, reason, file, endpoint}``).
+
+    Returns:
+        `str`:
+            A Chinese markdown document. Always non-empty, even when the
+            payload carries no per-requirement detail.
+    """
+    am = continuation.get("acceptance_map") or {}
+    per_req = am.get("per_requirement") or {}
+    if not isinstance(per_req, dict):
+        per_req = {}
+
+    src_round = continuation.get("source_round_number")
+    round_hint = f"第 {src_round} 轮" if src_round is not None else "上一轮"
+
+    lines: list[str] = [
+        "# 项目续接备忘 (CONTINUATION_NOTES)",
+        "",
+        f"> 本项目为**增量续作**，当前工作区已还原自{round_hint}的交付成果。",
+        "> **禁止从零重写**：请在现有代码基础上修改，复用既有目录结构、"
+        "文件与实现。从头重建会破坏已验收通过的功能并浪费预算。",
+        "",
+    ]
+
+    passed = [
+        (rid, r) for rid, r in per_req.items()
+        if isinstance(r, dict) and r.get("passed")
+    ]
+    failed = [
+        (rid, r) for rid, r in per_req.items()
+        if isinstance(r, dict) and not r.get("passed")
+    ]
+    total = len(passed) + len(failed)
+
+    lines.append("## 上一轮验收概况")
+    lines.append("")
+    score = am.get("score")
+    if score is not None:
+        lines.append(f"- 综合得分：{score}")
+    lines.append(f"- 通过需求：{len(passed)} / {total}")
+    lines.append("")
+
+    if not per_req:
+        lines.append(
+            "_上一轮未留下逐需求验收明细；仅需在现有工作区上继续增量开发。_"
+        )
+        lines.append("")
+        return "\n".join(lines)
+
+    lines.append("## 已通过需求（回归保护）")
+    lines.append("")
+    lines.append(
+        "以下功能**已验收通过，修改时不得破坏（回归保护）**。"
+        "若改动触及相关文件，须保证这些功能仍然可用："
+    )
+    lines.append("")
+    if passed:
+        lines.extend(_format_req_line(rid, r) for rid, r in passed)
+    else:
+        lines.append("- （无）")
+    lines.append("")
+
+    lines.append("## 未通过需求（历史遗留）")
+    lines.append("")
+    lines.append(
+        "以下为上一轮**未通过**的需求，属历史遗留问题，"
+        "仅在与本轮需求相关时处理："
+    )
+    lines.append("")
+    if failed:
+        lines.extend(_format_req_line(rid, r) for rid, r in failed)
+    else:
+        lines.append("- （无）")
+    lines.append("")
+
+    return "\n".join(lines)
+
+
+def write_notes_to_repos(workspace: Any, notes: str) -> bool:
+    """Commit ``CONTINUATION_NOTES.md`` into every restored delivery repo.
+
+    For each bare delivery repo the notes file is cloned-in, written to
+    the repo root, committed and pushed to ``main`` (same clone/commit/
+    push recipe as :func:`restore_artifact_files`). This is a
+    best-effort convenience layer: any per-repo failure is logged and
+    skipped, never raised, so a broken note never aborts the
+    continuation restore.
+
+    Args:
+        workspace (`Any`):
+            ``WorkspaceManager`` instance (uses ``_delivery_repos``).
+        notes (`str`):
+            Markdown body produced by :func:`build_continuation_notes`.
+
+    Returns:
+        `bool`:
+            True when the notes were committed into at least one repo.
+    """
+    repos: dict[str, str] = getattr(workspace, "_delivery_repos", {}) or {}
+    if not repos:
+        return False
+
+    tmp = tempfile.mkdtemp(prefix="hc_cont_notes_")
+    wrote_any = False
+    for name, bare_path in repos.items():
+        try:
+            clone_dir = os.path.join(tmp, f"clone_{name}")
+            clone = _run_git(["clone", bare_path, clone_dir], cwd=tmp)
+            if clone.returncode != 0:
+                logger.warning(
+                    "[continuation] notes clone of '%s' failed: %s",
+                    name, clone.stderr.strip()[:300],
+                )
+                continue
+            with open(
+                os.path.join(clone_dir, _NOTES_FILENAME),
+                "w", encoding="utf-8",
+            ) as f:
+                f.write(notes)
+            _run_git(["add", _NOTES_FILENAME], cwd=clone_dir)
+            commit = _run_git(
+                [
+                    "-c", "user.email=agent@hivecore.local",
+                    "-c", "user.name=HiveCore Agent",
+                    "commit", "-m", "docs: continuation notes",
+                ],
+                cwd=clone_dir,
+            )
+            if commit.returncode != 0:
+                logger.warning(
+                    "[continuation] notes commit for '%s' failed: %s",
+                    name, commit.stderr.strip()[:300],
+                )
+                continue
+            push = _run_git(["push", "origin", "HEAD:main"], cwd=clone_dir)
+            if push.returncode == 0:
+                wrote_any = True
+                logger.info(
+                    "[continuation] notes written to repo '%s'", name
+                )
+            else:
+                logger.warning(
+                    "[continuation] notes push for '%s' failed: %s",
+                    name, push.stderr.strip()[:300],
+                )
+        except Exception:
+            logger.warning(
+                "[continuation] notes write for '%s' crashed — skipped",
+                name, exc_info=True,
+            )
+    return wrote_any
+
+
+# ---------------------------------------------------------------------------
 # Incremental-mode flags (same recipe as _cleanup_round preserve_code=True)
 # ---------------------------------------------------------------------------
 
