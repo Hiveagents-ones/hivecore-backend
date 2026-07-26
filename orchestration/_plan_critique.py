@@ -156,6 +156,13 @@ planner (蓝队) agent 即将执行一个 subtask,他/她给出了一份修改�
 3. 如果你**找不到任何 counterexample**, 直接说"verdict: clean,counterexamples 0 条" —— **这是合法结果,不要凑数**
 4. 用 Bash 子集查 imports / git blame / 依赖链以加强证据,不要纯靠推理
 5. **不需要输出 JSON**,自由用中文散文表达,后续 formatter 会把你的散文整理成 JSON。
+5b. **确认流程硬规则 (P4 守卫,优先级最高)**: 若 subtask 描述或其验收反馈中
+   含有「request_confirmation」「向用户确认」「经用户确认后再实施」类要求,
+   则 plan 的步骤中**必须**包含调用 `request_confirmation` 工具并等待用户回复
+   的步骤,且该步骤必须先于实施改动的步骤。缺失此步骤 = 无条件产出一条
+   completeness counterexample(severity high, 证据引用需求/反馈原文),verdict
+   必须为 "divergent" —— 不受 Scope 约束条款限制,不接受"文案已实现"作为豁免;
+   验收侧有确定性守卫,缺确认步骤的实现无论质量如何都会被判 FAIL。
 6. **Scope 约束 (重要)**: 你只能攻击当前 subtask 责任范围内的回归。如果你想攻击的"缺失步骤"属于其他 subtask 的职责
    (例如「实现存储」子任务里你想攻击「没有重启服务后验证持久化」,但重启验证通常是后续验证子任务的事),
    不要在 completeness 维度攻击 —— acceptance 阶段会处理 cross-subtask 漏洞。判断标准: 若 evidence 需要
