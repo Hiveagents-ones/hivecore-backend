@@ -8761,7 +8761,11 @@ const {{ chromium }} = require('playwright');
         # per-requirement content review is the primary signal. Keyed
         # on artifact_type (not owner heuristics: document owners
         # aren't in the enum).
-        is_doc_only = (self.config.get("artifact_type") or "") == "document"
+        # getattr guard: unit tests build bare validators via __new__
+        # without a config attribute (measurement_invalid_test).
+        is_doc_only = (
+            (getattr(self, "config", None) or {}).get("artifact_type") or ""
+        ) == "document"
 
         if is_doc_only:
             # The scoring LLM sometimes emits ux/api components even
