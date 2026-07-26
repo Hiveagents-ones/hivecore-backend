@@ -7422,10 +7422,16 @@ const {{ chromium }} = require('playwright');
             if self._CONFIRMATION_REQ_RE.search(text or "")
         ]
         if not flagged:
+            self._confirmation_unmet = []
             return ""
         gate_log = self._load_user_gate_log()
         requested = [e for e in gate_log if e.get("event") == "requested"]
         replied = [e for e in gate_log if e.get("event") == "replied"]
+        # Deterministic circuit-breaker set: confirmation-demanding reqs
+        # with no user reply on record. Consumed by the final verdict —
+        # these can NOT be averaged away by an otherwise-high score
+        # (round 800-2: 98% overall shipped an unconfirmed publish).
+        self._confirmation_unmet = [] if replied else list(flagged)
         lines = [
             "\n## 用户确认流程核查（机械检测，确定性事实）\n",
             f"以下需求的文本明确要求【先经用户确认再实施】：{', '.join(flagged)}\n",
@@ -8976,6 +8982,34 @@ const {{ chromium }} = require('playwright');
             status = "partial"
         else:
             status = "failed"
+
+        # P4 circuit-breaker: a requirement that demanded user
+        # confirmation and got none is a hard block — a 98% score must
+        # NOT ship an unconfirmed publish (round 800-2 regression).
+        # Deterministic set computed from the gate audit log; also
+        # force-fails those per_requirement entries so the fix round
+        # receives them regardless of what the critic decided.
+        _conf_unmet = getattr(self, "_confirmation_unmet", None) or []
+        if _conf_unmet and status == "passed":
+            status = "partial"
+            acceptance["confirmation_blocked"] = list(_conf_unmet)
+            per_req = acceptance.get("per_requirement")
+            if isinstance(per_req, dict):
+                for _rid in _conf_unmet:
+                    entry = per_req.get(_rid)
+                    if isinstance(entry, dict) and entry.get("passed"):
+                        entry["passed"] = False
+                        entry["score"] = 0
+                        entry["reason"] = (
+                            "需求要求先经用户确认，但本轮未发生任何用户"
+                            "确认流程；请在修复轮使用 request_confirmation "
+                            "工具向用户确认后再实施"
+                        )
+            logger.warning(
+                "[confirmation-gate] blocking passed verdict: %s "
+                "demanded user confirmation, none occurred",
+                _conf_unmet,
+            )
 
         old_score = acceptance.get("score", 0)
         acceptance["score"] = round(overall, 2)

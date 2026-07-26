@@ -246,3 +246,60 @@ def test_gate_log_loader_shape_defense(tmp_path):
     v = _validator_with_shared(tmp_path)
     _write_gate_log(tmp_path, {"not": "a list"})
     assert v._load_user_gate_log() == []
+
+
+# ---------------------------------------------------------------------------
+# Confirmation circuit-breaker in the final verdict (round 800-2)
+# ---------------------------------------------------------------------------
+
+def _scoring_validator():
+    from unittest.mock import MagicMock
+    from orchestration._acceptance import AcceptanceValidator as AV
+    v = AV.__new__(AV)
+    v.config = {}
+    v.task_board = MagicMock(global_tasks={})
+    v.requirement = ""
+    v._shared_dir = ""
+    return v
+
+
+def _high_scoring_acceptance():
+    return {
+        "score": 0.98,
+        "status": "passed",
+        "api_score": 100,
+        "per_requirement": {
+            f"req-{i}": {"score": 100, "passed": True, "reason": "ok"}
+            for i in range(1, 19)
+        } | {"req-conf": {"score": 100, "passed": True, "reason": "内容已实现"}},
+        "user_experience": {"score": 95},
+    }
+
+
+def test_confirmation_breaker_blocks_passed_verdict():
+    """98% overall must NOT ship when a confirmation went missing."""
+    v = _scoring_validator()
+    v._confirmation_unmet = ["req-conf"]
+    acceptance = _high_scoring_acceptance()
+    v._recalculate_score(
+        acceptance, ux_report="network ok", api_report="ok",
+    )
+    assert acceptance["status"] != "passed"
+    assert acceptance["confirmation_blocked"] == ["req-conf"]
+    entry = acceptance["per_requirement"]["req-conf"]
+    assert entry["passed"] is False
+    assert "request_confirmation" in entry["reason"]
+
+
+def test_confirmation_breaker_idle_when_confirmed():
+    """With the gate satisfied (or no flagged reqs) the verdict is
+    untouched."""
+    v = _scoring_validator()
+    v._confirmation_unmet = []
+    acceptance = _high_scoring_acceptance()
+    v._recalculate_score(
+        acceptance, ux_report="network ok", api_report="ok",
+    )
+    assert acceptance["status"] == "passed"
+    assert "confirmation_blocked" not in acceptance
+    assert acceptance["per_requirement"]["req-conf"]["passed"] is True
