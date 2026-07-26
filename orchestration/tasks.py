@@ -622,28 +622,94 @@ def check_stale_executions() -> dict:
                     )
 
         billing["billed_until"] = now_ts.isoformat()
-        ctx["container_billing"] = billing
+        # Locked read-modify-write, twice over:
+        #  * QuerySet.update bypasses auto_now — the billing checkpoint
+        #    must NOT refresh updated_at, or the stale-round recovery
+        #    task (execution.tasks: updated_at < 2*max_age) never fires
+        #    and a dead-container round would be billed forever.
+        #  * select_for_update + re-read prevents clobbering keys other
+        #    writers merge into ecs_context concurrently (the overdraft
+        #    rescue upload lands continuation_s3_key via
+        #    SaveContinuationKeyView between sweeps).
+        from django.db import transaction as _txn
+        with _txn.atomic():
+            fresh = (
+                ExecutionRound.objects
+                .select_for_update()
+                .get(id=execution_round.id)
+            )
+            ctx = dict(fresh.ecs_context or {})
+            ctx["container_billing"] = billing
+            ExecutionRound.objects.filter(id=execution_round.id).update(
+                ecs_context=ctx,
+            )
         execution_round.ecs_context = ctx
-        # QuerySet.update bypasses auto_now: the billing checkpoint must
-        # NOT refresh updated_at, or the stale-round recovery task
-        # (execution.tasks: updated_at < 2*max_age) never fires and a
-        # dead-container round would be billed forever.
-        ExecutionRound.objects.filter(id=execution_round.id).update(
-            ecs_context=ctx,
-        )
 
-        # Overdraft termination applies to WAITING rounds only.
+        # Overdraft termination applies to WAITING rounds only — and in
+        # two phases, so the round's in-flight work is preserved:
+        #   Phase 1: publish user_gate_abort; the container's user-gate
+        #     watcher rescue-uploads the delivery repos tarball and
+        #     persists continuation_s3_key (SaveContinuationKeyView).
+        #   Phase 2 (a later sweep): fail the round once the rescue key
+        #     landed, or after a 15-min grace window either way.
+        # Continuation accepts failed rounds that carry a tarball, so a
+        # top-up + 继续迭代 resumes from this round's actual state.
         if execution_round.status != "waiting_user":
             continue
         tenant.refresh_from_db(fields=["credits_balance"])
         if tenant.credits_balance < 0:
+            abort_at_raw = ctx.get("overdraft_abort_at")
+            if not abort_at_raw:
+                logger.warning(
+                    "[UserGateSweep] Round %s overdrawn (%s credits) — "
+                    "requesting container rescue upload before failing",
+                    execution_round.id, tenant.credits_balance,
+                )
+                try:
+                    from observability.pubsub import publish_event
+                    publish_event(
+                        tenant_id=str(tenant.id),
+                        event_type="user_gate_abort",
+                        data={"reason": "overdraft"},
+                        project_id=str(execution_round.project_id),
+                        execution_round_id=str(execution_round.id),
+                    )
+                except Exception:
+                    logger.exception(
+                        "[UserGateSweep] abort publish failed for %s",
+                        execution_round.id,
+                    )
+                with _txn.atomic():
+                    fresh = (
+                        ExecutionRound.objects
+                        .select_for_update()
+                        .get(id=execution_round.id)
+                    )
+                    ctx = dict(fresh.ecs_context or {})
+                    ctx["overdraft_abort_at"] = now_ts.isoformat()
+                    ExecutionRound.objects.filter(
+                        id=execution_round.id,
+                    ).update(ecs_context=ctx)
+                continue
+
+            rescued = bool(ctx.get("continuation_s3_key"))
+            abort_at = parse_datetime(abort_at_raw)
+            grace_expired = (
+                abort_at is None
+                or abort_at < now_ts - timedelta(minutes=15)
+            )
+            if not rescued and not grace_expired:
+                continue  # rescue still in flight — check again next sweep
             logger.warning(
-                "[UserGateSweep] Round %s waiting_user with overdrawn "
-                "balance (%s credits) — failing out",
-                execution_round.id, tenant.credits_balance,
+                "[UserGateSweep] Round %s overdrawn — failing out "
+                "(rescued=%s)", execution_round.id, rescued,
             )
             execution_round.fail(
-                "等待确认期间余额已透支,本轮终止。充值后可通过继续迭代恢复项目。"
+                "等待确认期间余额已透支,本轮终止。进行中的工作已保存,"
+                "充值后可通过继续迭代恢复。"
+                if rescued else
+                "等待确认期间余额已透支,本轮终止。充值后可通过继续迭代"
+                "恢复项目(将从上一个完成轮继续)。"
             )
             gate_timed_out += 1
 

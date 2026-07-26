@@ -329,7 +329,8 @@ def test_sweep_skips_rounds_without_container():
 
 
 @pytest.mark.django_db
-def test_sweep_fails_waiting_user_only_on_overdraft():
+def test_sweep_overdraft_end_to_end_two_sweeps():
+    """Sweep 1 requests rescue; sweep 2 fails once the key has landed."""
     from datetime import timedelta
     from django.utils import timezone
     from tenants.models import Tenant
@@ -346,12 +347,23 @@ def test_sweep_fails_waiting_user_only_on_overdraft():
         },
     )
 
-    result = check_stale_executions()
+    with mock.patch("observability.pubsub.publish_event"):
+        first = check_stale_executions()
+    assert first["gate_timed_out"] == 0
+    er.refresh_from_db()
+    assert er.status == "waiting_user"
 
-    assert result["gate_timed_out"] >= 1
+    # Container rescue lands the tarball key between sweeps.
+    ctx = dict(er.ecs_context)
+    ctx["continuation_s3_key"] = "deliveries/od/continuation/repos.tar.gz"
+    ExecutionRound.objects.filter(id=er.id).update(ecs_context=ctx)
+
+    second = check_stale_executions()
+    assert second["gate_timed_out"] >= 1
     er.refresh_from_db()
     assert er.status == "failed"
     assert "余额已透支" in er.error_message
+    assert "已保存" in er.error_message
 
 
 @pytest.mark.django_db
@@ -608,3 +620,145 @@ def test_snapshot_sync_preserves_delivery_keys():
     assert snap["deployed_url"] == "https://x"
     assert snap["score"] == 0.97
     assert snap["status"] == "waiting_user"
+
+
+# ---------------------------------------------------------------------------
+# Overdraft two-phase rescue (lossless termination)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.django_db
+def test_overdraft_phase1_requests_rescue_without_failing():
+    from datetime import timedelta
+    from django.utils import timezone
+    from tenants.models import Tenant
+    from orchestration.tasks import check_stale_executions
+
+    t, _p, er = _make_round("ug-od-p1", status="waiting_user")
+    Tenant.objects.filter(id=t.id).update(credits_balance=1)
+    past = (timezone.now() - timedelta(hours=2)).isoformat()
+    ExecutionRound.objects.filter(id=er.id).update(
+        ecs_context={
+            "container_group_id": "eci-x",
+            "container_billing": {"billed_until": past},
+        },
+    )
+
+    with mock.patch("observability.pubsub.publish_event") as pub:
+        result = check_stale_executions()
+
+    assert result["gate_timed_out"] == 0
+    er.refresh_from_db()
+    assert er.status == "waiting_user"
+    assert er.ecs_context.get("overdraft_abort_at")
+    abort_calls = [
+        c for c in pub.call_args_list
+        if c.kwargs.get("event_type") == "user_gate_abort"
+    ]
+    assert len(abort_calls) == 1
+
+
+@pytest.mark.django_db
+def test_overdraft_phase2_fails_after_rescue_key_lands():
+    from datetime import timedelta
+    from django.utils import timezone
+    from tenants.models import Tenant
+    from orchestration.tasks import check_stale_executions
+
+    t, _p, er = _make_round("ug-od-p2", status="waiting_user")
+    Tenant.objects.filter(id=t.id).update(credits_balance=-5)
+    now = timezone.now()
+    ExecutionRound.objects.filter(id=er.id).update(
+        ecs_context={
+            "container_group_id": "eci-x",
+            "container_billing": {"billed_until": now.isoformat()},
+            "overdraft_abort_at": (now - timedelta(minutes=6)).isoformat(),
+            "continuation_s3_key": "deliveries/x/continuation/repos.tar.gz",
+        },
+    )
+
+    result = check_stale_executions()
+
+    assert result["gate_timed_out"] == 1
+    er.refresh_from_db()
+    assert er.status == "failed"
+    assert "已保存" in er.error_message
+
+
+@pytest.mark.django_db
+def test_overdraft_phase2_waits_for_grace_window():
+    from datetime import timedelta
+    from django.utils import timezone
+    from tenants.models import Tenant
+    from orchestration.tasks import check_stale_executions
+
+    t, _p, er = _make_round("ug-od-grace", status="waiting_user")
+    Tenant.objects.filter(id=t.id).update(credits_balance=-5)
+    now = timezone.now()
+    ExecutionRound.objects.filter(id=er.id).update(
+        ecs_context={
+            "container_group_id": "eci-x",
+            "container_billing": {"billed_until": now.isoformat()},
+            "overdraft_abort_at": (now - timedelta(minutes=6)).isoformat(),
+        },
+    )
+
+    result = check_stale_executions()
+
+    assert result["gate_timed_out"] == 0
+    er.refresh_from_db()
+    assert er.status == "waiting_user"
+
+
+@pytest.mark.django_db
+def test_overdraft_phase2_fails_unrescued_after_grace():
+    from datetime import timedelta
+    from django.utils import timezone
+    from tenants.models import Tenant
+    from orchestration.tasks import check_stale_executions
+
+    t, _p, er = _make_round("ug-od-expire", status="waiting_user")
+    Tenant.objects.filter(id=t.id).update(credits_balance=-5)
+    now = timezone.now()
+    ExecutionRound.objects.filter(id=er.id).update(
+        ecs_context={
+            "container_group_id": "eci-x",
+            "container_billing": {"billed_until": now.isoformat()},
+            "overdraft_abort_at": (now - timedelta(minutes=20)).isoformat(),
+        },
+    )
+
+    result = check_stale_executions()
+
+    assert result["gate_timed_out"] == 1
+    er.refresh_from_db()
+    assert er.status == "failed"
+    assert "上一个完成轮" in er.error_message
+
+
+@pytest.mark.django_db
+def test_save_continuation_view_merges_key():
+    from execution.views import SaveContinuationKeyView
+
+    _t, _p, er = _make_round("ug-savekey", status="waiting_user")
+    ExecutionRound.objects.filter(id=er.id).update(
+        ecs_context={"container_billing": {"billed_until": "x"}},
+    )
+    factory = APIRequestFactory()
+    raw = factory.post(
+        f"/api/v1/execution/rounds/{er.id}/save-continuation/",
+        {"continuation_s3_key": "deliveries/y/continuation/repos.tar.gz"},
+        format="json",
+    )
+    resp = SaveContinuationKeyView().post(_json_request(raw), pk=str(er.id))
+    assert resp.status_code == 200
+    er.refresh_from_db()
+    assert er.ecs_context["continuation_s3_key"].endswith("repos.tar.gz")
+    # Merge, not overwrite: the billing checkpoint must survive.
+    assert er.ecs_context["container_billing"]["billed_until"] == "x"
+
+    raw2 = factory.post(
+        f"/api/v1/execution/rounds/{er.id}/save-continuation/", {},
+        format="json",
+    )
+    resp2 = SaveContinuationKeyView().post(_json_request(raw2), pk=str(er.id))
+    assert resp2.status_code == 400

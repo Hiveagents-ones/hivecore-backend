@@ -64,11 +64,24 @@ def build_continuation_payload(project_id: str) -> dict | None:
     """
     from execution.models import ExecutionArtifact, ExecutionRound
 
-    prev = (
+    # Newest restorable round wins. Completed rounds always qualify; a
+    # FAILED round qualifies only when it carries a rescue-uploaded
+    # continuation tarball (overdraft abort path) — that snapshot is
+    # newer than the last completed round's, so preferring it preserves
+    # the aborted round's in-flight work. Ordinary failed rounds (no
+    # tarball) are skipped.
+    candidates = (
         ExecutionRound.objects
-        .filter(project_id=project_id, status="completed")
-        .order_by("-round_number", "-completed_at")
-        .first()
+        .filter(project_id=project_id, status__in=("completed", "failed"))
+        .order_by("-round_number", "-completed_at")[:10]
+    )
+    prev = next(
+        (
+            r for r in candidates
+            if r.status == "completed"
+            or (r.ecs_context or {}).get("continuation_s3_key")
+        ),
+        None,
     )
     if prev is None:
         return None

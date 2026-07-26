@@ -339,6 +339,31 @@ class HiveCoreAPIClient:
                 exc_info=True,
             )
 
+    async def save_continuation_key(
+        self, round_id: str, continuation_s3_key: str,
+    ) -> None:
+        """Persist a rescue-uploaded continuation tarball key.
+
+        Called by the user-gate watcher after an overdraft
+        ``user_gate_abort`` rescue upload, so the backend sweeper can
+        fail the round without losing its in-flight work. Best-effort:
+        failures are logged, never raised.
+
+        Args:
+            round_id: Execution round UUID.
+            continuation_s3_key: OSS key of the uploaded repos tarball.
+        """
+        try:
+            await self._post(
+                f"/api/v1/execution/rounds/{round_id}/save-continuation/",
+                {"continuation_s3_key": continuation_s3_key},
+            )
+        except Exception:
+            logger.warning(
+                "Failed to save continuation key for round %s", round_id,
+                exc_info=True,
+            )
+
     async def get_project_context(self, project_id: str | int) -> dict:
         """Fetch project context (used for agent prompts).
 

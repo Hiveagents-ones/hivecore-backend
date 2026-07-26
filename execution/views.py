@@ -2008,6 +2008,56 @@ class MarkWaitingUserView(APIView):
         return Response({'status': 'waiting_user'})
 
 
+@extend_schema(tags=["执行回调"], summary="落库续接快照 key", methods=["POST"])
+class SaveContinuationKeyView(APIView):
+    """Persist a rescue-uploaded continuation tarball key (overdraft path).
+
+    POST /api/v1/execution/rounds/{pk}/save-continuation/
+    Body: {"continuation_s3_key": "deliveries/.../continuation/repos.tar.gz"}
+
+    Internal VPC API called by the ContainerOrchestrator's user-gate
+    watcher after a ``user_gate_abort`` rescue upload, so the overdraft
+    sweeper can fail the round without losing its in-flight work and
+    continuation can restore from it. Locked merge — must not clobber
+    concurrent ecs_context writers (dwell-billing checkpoints).
+    """
+
+    authentication_classes = []
+    permission_classes = []
+
+    def post(self, request, pk):
+        """Merge continuation_s3_key into the round's ecs_context."""
+        from django.db import transaction
+
+        from .models import ExecutionRound
+
+        key = str(request.data.get('continuation_s3_key', '') or '')
+        if not key:
+            return Response(
+                {'error': 'continuation_s3_key required'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        with transaction.atomic():
+            round_obj = (
+                ExecutionRound.objects
+                .select_for_update()
+                .filter(id=pk)
+                .first()
+            )
+            if round_obj is None:
+                return Response(
+                    {'error': 'ExecutionRound not found'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            ctx = dict(round_obj.ecs_context or {})
+            ctx['continuation_s3_key'] = key
+            ExecutionRound.objects.filter(id=pk).update(ecs_context=ctx)
+        logger.info(
+            "[SaveContinuation] Round %s continuation_s3_key=%s", pk, key,
+        )
+        return Response({'status': 'saved'})
+
+
 @extend_schema(tags=["执行回调"], summary="容器构建完成回调", methods=["POST"])
 class FinalizeCallbackView(APIView):
     """Receive finalize completion callback from ECS container Task Agent.

@@ -15277,6 +15277,18 @@ class ContainerOrchestrator:
                     event = json.loads(msg["data"])
                 except (json.JSONDecodeError, TypeError):
                     continue
+                if event.get("type") == "user_gate_abort":
+                    # Overdraft rescue: tar the delivery repos and persist
+                    # the key BEFORE the backend sweeper fails the round,
+                    # so continuation can restore this round's in-flight
+                    # work after a top-up. Best-effort, never fatal.
+                    try:
+                        await self._rescue_continuation_upload()
+                    except Exception:
+                        logger.exception(
+                            "user_gate_abort rescue upload failed"
+                        )
+                    continue
                 if event.get("type") != "user_gate_reply":
                     continue
                 try:
@@ -15292,6 +15304,28 @@ class ContainerOrchestrator:
                 client.close()
             except Exception:
                 pass
+
+    async def _rescue_continuation_upload(self) -> None:
+        """Overdraft rescue: upload the repos tarball and persist its key.
+
+        Reuses :meth:`_upload_continuation_bundle` (the Phase F path) off
+        the event loop, then lands the key in the round's ecs_context via
+        the ``save-continuation`` internal endpoint so the overdraft
+        sweeper fails the round only after the work is safe.
+        """
+        result: dict = {}
+        await asyncio.to_thread(self._upload_continuation_bundle, result)
+        key = result.get("continuation_s3_key", "")
+        if not key:
+            logger.warning(
+                "[user-gate-abort] rescue produced no tarball "
+                "(no delivery repos yet?) — round will fail unrescued"
+            )
+            return
+        await self.api_client.save_continuation_key(
+            self.execution_round_id, key,
+        )
+        logger.info("[user-gate-abort] rescue upload persisted: %s", key)
 
     async def _handle_user_gate_reply(self, data: dict) -> None:
         """Deliver a user-gate reply to the blocked agent task.

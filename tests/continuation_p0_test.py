@@ -469,3 +469,47 @@ def test_write_notes_to_repos(tmp_path):
     _git(["clone", str(bare), str(clone)], cwd=tmp_path)
     log = _git(["log", "--oneline"], cwd=clone).stdout
     assert "continuation notes" in log
+
+
+@pytest.mark.django_db
+def test_payload_prefers_rescued_failed_round_over_older_completed():
+    """Overdraft-aborted rounds carry a rescue tarball newer than the
+    last completed round's — continuation must prefer it."""
+    from api.models import Project
+    from tenants.models import Tenant
+
+    t = Tenant.objects.create(name="t", slug="cont-rescue")
+    p = Project.objects.create(name="p", tenant=t)
+    _mk_round(
+        t, p, 1, status="completed",
+        ecs_context={"continuation_s3_key": "deliveries/old/repos.tar.gz"},
+    )
+    rescued = _mk_round(
+        t, p, 2, status="failed",
+        ecs_context={"continuation_s3_key": "deliveries/rescue/repos.tar.gz"},
+    )
+
+    payload = build_continuation_payload(str(p.id))
+    assert payload is not None
+    assert payload["source_round_id"] == str(rescued.id)
+    assert payload["repos_s3_key"] == "deliveries/rescue/repos.tar.gz"
+
+
+@pytest.mark.django_db
+def test_payload_skips_ordinary_failed_round():
+    """A failed round without a rescue tarball is skipped in favour of
+    the older completed round."""
+    from api.models import Project
+    from tenants.models import Tenant
+
+    t = Tenant.objects.create(name="t", slug="cont-skipfail")
+    p = Project.objects.create(name="p", tenant=t)
+    done = _mk_round(
+        t, p, 1, status="completed",
+        ecs_context={"continuation_s3_key": "deliveries/done/repos.tar.gz"},
+    )
+    _mk_round(t, p, 2, status="failed")
+
+    payload = build_continuation_payload(str(p.id))
+    assert payload is not None
+    assert payload["source_round_id"] == str(done.id)
