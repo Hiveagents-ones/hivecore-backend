@@ -4723,6 +4723,16 @@ const {{ chromium }} = require('playwright');
         Raises:
             asyncio.TimeoutError: If validation times out.
         """
+        # ── P4: mechanically verify registered action evidence ───
+        # Runs for every artifact type (an inspection document round
+        # may still perform actions). Results feed the chunk critic
+        # via _format_execution_evidence_block.
+        try:
+            await asyncio.to_thread(self._verify_execution_evidence)
+        except Exception:
+            logger.exception("[exec-evidence] verification crashed — "
+                             "continuing without evidence")
+
         # ── P1: document artifact → content review only ──────────
         # Document deliveries (plans, reports, decks) have no server
         # to probe and no UI to drive; the api/ux phases would only
@@ -6821,6 +6831,9 @@ const {{ chromium }} = require('playwright');
                     )
                     # v109/v110: PreCheck hints same for every chunk
                     chunk_prompt += _precheck_hints
+                    # P4: mechanical action-evidence verdicts (same for
+                    # every chunk; empty string when none registered)
+                    chunk_prompt += self._format_execution_evidence_block()
                     # v165: file inventory (same for every chunk)
                     if _file_inventory_block:
                         chunk_prompt += _file_inventory_block
@@ -7242,6 +7255,141 @@ const {{ chromium }} = require('playwright');
     # ------------------------------------------------------------------
     # Context building
     # ------------------------------------------------------------------
+
+    def _load_execution_evidence(self) -> list[dict]:
+        """Load agent-registered action evidence (P4 execution nodes).
+
+        Agents performing world-state actions (publish, deploy, modify
+        live content) must register them in
+        ``shared/execution_evidence.json`` with a mechanically
+        verifiable ``verify`` clause (see ``_TASK_RULES_RECAP`` in
+        container_orchestrator). Shape-defensive: anything malformed
+        yields an empty list.
+
+        Returns:
+            `list[dict]`:
+                The ``actions`` entries that are dicts with a non-empty
+                ``req_id``.
+        """
+        if not getattr(self, "_shared_dir", None):
+            return []
+        path = os.path.join(self._shared_dir, "execution_evidence.json")
+        if not os.path.exists(path):
+            return []
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            actions = data.get("actions") if isinstance(data, dict) else None
+            return [
+                a for a in (actions or [])
+                if isinstance(a, dict) and a.get("req_id")
+            ]
+        except Exception:
+            logger.warning("[exec-evidence] unreadable evidence file %s",
+                           path, exc_info=True)
+            return []
+
+    def _verify_execution_evidence(self) -> dict:
+        """Mechanically verify each registered action (P4, binary).
+
+        ``verify.type == "http"``: curl the URL (15s cap); pass iff the
+        request succeeds AND, when ``expect_contains`` is set, the body
+        contains it (``expect_status`` overrides the 2xx default).
+        ``verify.type == "command"``: run the command with a 20s cap;
+        pass iff exit code 0. Anything else — including a missing or
+        empty ``verify`` — fails: unverifiable claims are not evidence.
+
+        Returns:
+            `dict`:
+                ``{req_id: [{"action", "passed", "detail"}, ...]}``.
+        """
+        import subprocess
+
+        report: dict[str, list[dict]] = {}
+        for entry in self._load_execution_evidence():
+            req_id = str(entry.get("req_id"))
+            action = str(entry.get("action", ""))[:300]
+            verify = entry.get("verify") or {}
+            vtype = (verify.get("type") or "").lower()
+            passed, detail = False, "no verify clause"
+            try:
+                if vtype == "http" and verify.get("url"):
+                    url = str(verify["url"])
+                    proc = subprocess.run(
+                        ["curl", "-s", "-o", "-", "-w",
+                         "\n%{http_code}", "--max-time", "15", url],
+                        capture_output=True, text=True, timeout=25,
+                    )
+                    body, _, code = proc.stdout.rpartition("\n")
+                    expect_status = str(
+                        verify.get("expect_status", "")) or None
+                    status_ok = (
+                        code == expect_status if expect_status
+                        else code.startswith("2")
+                    )
+                    contains = verify.get("expect_contains")
+                    contains_ok = (
+                        str(contains) in body if contains else True
+                    )
+                    passed = bool(status_ok and contains_ok)
+                    detail = (
+                        f"GET {url} -> {code}"
+                        + ("" if contains_ok else
+                           f"; body missing {contains!r}")
+                    )
+                elif vtype == "command" and verify.get("cmd"):
+                    cmd = str(verify["cmd"])
+                    proc = subprocess.run(
+                        cmd, shell=True, capture_output=True, text=True,
+                        timeout=20,
+                        cwd=os.path.dirname(self._shared_dir)
+                        if getattr(self, "_shared_dir", None) else None,
+                    )
+                    passed = proc.returncode == 0
+                    tail = (proc.stdout or proc.stderr or "")[-200:]
+                    detail = f"$ {cmd} -> exit {proc.returncode}; {tail}"
+            except Exception as exc:
+                passed, detail = False, f"verify error: {exc}"
+            report.setdefault(req_id, []).append({
+                "action": action, "passed": passed, "detail": detail,
+            })
+        self._execution_evidence_report = report
+        if report:
+            logger.info("[exec-evidence] verified %d actions across %d "
+                        "reqs", sum(len(v) for v in report.values()),
+                        len(report))
+        return report
+
+    def _format_execution_evidence_block(self) -> str:
+        """Render the evidence verdicts as a chunk-critic prompt block.
+
+        Empty string when no evidence was registered — the critic then
+        judges purely from the validation report, unchanged behavior.
+        """
+        report = getattr(self, "_execution_evidence_report", None) or {}
+        if not report:
+            return ""
+        lines = [
+            "\n## 动作类需求机械验证结果（P4 execution evidence）\n",
+            "以下需求登记了世界状态动作，验收器已**机械执行**其 verify "
+            "断言，结果如下（这是确定性事实，优先级高于报告推测）：\n",
+        ]
+        for req_id, actions in report.items():
+            all_ok = all(a["passed"] for a in actions)
+            lines.append(
+                f"- {req_id}: {'✅ 全部动作验证通过' if all_ok else '❌ 存在验证失败的动作'}"
+            )
+            for a in actions:
+                mark = "✓" if a["passed"] else "✗"
+                lines.append(f"  - {mark} {a['action']} — {a['detail']}")
+        lines.append(
+            "\n判定规则：evidence 全部通过的需求，除非其描述与所登记动作"
+            "明显无关，应判 passed=true；存在验证失败动作的需求判 "
+            "passed=false，reason 引用上面的 detail；需求明显是动作类"
+            "（发布/上线/修改线上内容）却没有任何 evidence 条目的，判 "
+            "passed=false，reason 注明'动作无可验证证据'。\n"
+        )
+        return "\n".join(lines)
 
     def _contract_spec_path(self) -> str | None:
         """Return the api_spec.json contract path, if it exists.
@@ -8594,6 +8742,14 @@ const {{ chromium }} = require('playwright');
                 if _bad > 0:
                     api_score = min(api_score, max(0.0, 1.0 - _bad * 0.1))
                     acceptance["api_unreachable_count"] = _bad
+
+            # P4: surface mechanical action-evidence verdicts for
+            # observability (frontend delivery view / postmortems).
+            _evidence_report = getattr(
+                self, "_execution_evidence_report", None,
+            )
+            if _evidence_report:
+                acceptance["execution_evidence"] = _evidence_report
 
             # Recompute overall with the anchored api_score.  Without
             # this, the api gradient never reaches the weighted total

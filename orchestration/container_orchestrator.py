@@ -273,6 +273,15 @@ _TASK_RULES_RECAP = (
     "- 写 `fetch('/api/xxx')` 前先 edit `/workspace/shared/contracts/"
     "api_spec.json` 声明该 path。"
     "未声明的 URL 会被 PreCheck flag 进下轮 feedback。\n"
+    "- **动作类任务**（发布/上线/修改线上内容/执行外部操作）完成后"
+    "**必须**在 `/workspace/shared/execution_evidence.json` 登记证据：\n"
+    "  `{\"version\":\"v1\",\"actions\":[{\"req_id\":\"<需求ID>\","
+    "\"action\":\"<做了什么>\",\"verify\":{\"type\":\"http\","
+    "\"url\":\"<可验证URL>\",\"expect_contains\":\"<页面应含的文本>\"}}]}`\n"
+    "  verify.type 也可为 `command`（`cmd` 字段，exit 0 视为成功）。"
+    "验收器会**机械执行** verify——登记不可验证的空话=该需求判 FAIL；"
+    "不登记=动作类需求无证据同样判 FAIL。追加用 read-modify-write，"
+    "不要覆盖其他任务的条目。\n"
 )
 
 

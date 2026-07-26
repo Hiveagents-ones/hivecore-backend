@@ -35,6 +35,7 @@ PATCH = ('patch', {'patch': 'partial_update'})
 DELETE = ('delete', {'delete': 'destroy'})
 PAUSE = ('post', {'post': 'pause'})
 RESUME = ('post', {'post': 'resume'})
+TEMPLATES = ('get', {'get': 'templates'})
 
 
 @pytest.mark.django_db
@@ -168,3 +169,25 @@ def test_delete_removes_schedule():
     resp = _call(DELETE, tenant, user, pk=str(sched.id))
     assert resp.status_code == 204
     assert not ScheduledRound.objects.filter(id=sched.id).exists()
+
+
+@pytest.mark.django_db
+def test_templates_returns_operational_presets():
+    tenant, _, user = _fixture('sr-tmpl')
+    resp = _call(TEMPLATES, tenant, user)
+    assert resp.status_code == 200
+    data = resp.data
+    assert isinstance(data, list)
+    assert len(data) == 3
+    assert {t['key'] for t in data} == {
+        'weekly-report', 'daily-inspection', 'periodic-update',
+    }
+    for t in data:
+        for field in (
+            'key', 'name', 'description',
+            'requirement_template', 'interval_minutes', 'options',
+        ):
+            assert field in t, f'missing field {field!r} in {t.get("key")}'
+        assert isinstance(t['requirement_template'], str)
+        assert t['requirement_template'].strip()
+        assert t['interval_minutes'] >= 30

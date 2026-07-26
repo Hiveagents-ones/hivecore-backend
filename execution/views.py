@@ -759,6 +759,18 @@ class ScheduledRoundViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         ])
         return Response(self.get_serializer(sched).data)
 
+    @extend_schema(tags=["周期执行"], summary="周期任务运营场景模板库")
+    @action(detail=False, methods=['get'])
+    def templates(self, request):
+        """Return the curated operational-scenario schedule templates.
+
+        A static, tenant-independent catalogue used by the "从模板创建"
+        flow to prefill the create form. Returned verbatim (no pagination
+        or serializer) — see ``execution.schedule_templates``.
+        """
+        from .schedule_templates import SCHEDULE_TEMPLATES
+        return Response(SCHEDULE_TEMPLATES)
+
 
 @extend_schema(tags=["执行"], summary="启动项目执行", methods=["POST"])
 class ProjectExecuteView(APIView):
