@@ -1959,3 +1959,109 @@ class PersonaProfile(models.Model):
 
     def __str__(self) -> str:
         return f'{self.persona_id} ({self.name})'
+
+
+class ScheduledRound(TenantModelMixin):
+    """A subscription-style recurring execution schedule for a project.
+
+    Fires a new :class:`ExecutionRound` for its project on a fixed
+    interval.  This is the v1 (interval-based) form of scheduled
+    execution — the ``requirement_template`` is used verbatim as the
+    round's ``requirement_text`` on each firing.  A cron-expression
+    form is intentionally deferred to avoid pulling ``croniter`` into
+    the minimal dependency set.
+
+    Dispatch is driven by the Celery Beat task
+    ``execution.scheduled_rounds.dispatch_scheduled_rounds`` (every 5
+    minutes).  Firing is guarded so scheduled rounds never stack on top
+    of an in-flight round, never fire when the tenant's balance is
+    exhausted, and auto-pause after too many consecutive failures.
+
+    Attributes:
+        project (`api.Project`):
+            The project each fired round belongs to.
+        name (`str`):
+            Human-readable schedule name shown in the UI.
+        requirement_template (`str`):
+            Verbatim requirement text used for every fired round.
+        options (`dict`):
+            Passed through to ``ExecutionRound.options``.  The
+            dispatcher merges platform defaults under any keys set
+            here, so an empty dict yields the standard option set.
+        interval_minutes (`int`):
+            Minimum spacing between fired rounds, in minutes.
+        enabled (`bool`):
+            Whether the schedule is active.  Auto-set to False when
+            ``consecutive_failures`` reaches ``max_consecutive_failures``.
+        next_run_at (`datetime`):
+            Earliest time the next round may fire.  Advanced by
+            ``interval_minutes`` after every dispatch decision.
+        last_round_id (`str`):
+            UUID (as string) of the most recently fired ExecutionRound;
+            used to reconcile the previous round's outcome into
+            ``consecutive_failures``.
+        consecutive_failures (`int`):
+            Count of consecutively-failed fired rounds.  Reset to 0 on
+            a completed round.
+        max_consecutive_failures (`int`):
+            Threshold at which the schedule auto-pauses.
+        bundle_version (`str`):
+            Optional ``BundleRelease.version`` pin for fired rounds.
+            Empty string uses the current production bundle.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(
+        'api.Project',
+        on_delete=models.CASCADE,
+        related_name='scheduled_rounds',
+    )
+
+    name = models.CharField(max_length=200)
+    requirement_template = models.TextField(
+        help_text='Verbatim requirement_text used for every fired round',
+    )
+    options = models.JSONField(
+        default=dict,
+        help_text='Passed through to ExecutionRound.options; dispatcher '
+                  'merges platform defaults under these keys',
+    )
+
+    interval_minutes = models.PositiveIntegerField(
+        help_text='Minimum spacing between fired rounds, in minutes',
+    )
+    enabled = models.BooleanField(default=True)
+    next_run_at = models.DateTimeField(
+        db_index=True,
+        help_text='Earliest time the next round may fire',
+    )
+
+    last_round_id = models.CharField(
+        max_length=255, blank=True, default='',
+        help_text='UUID of the most recently fired ExecutionRound',
+    )
+    consecutive_failures = models.PositiveIntegerField(default=0)
+    max_consecutive_failures = models.PositiveIntegerField(
+        default=3,
+        help_text='Auto-pause (enabled=False) once reached',
+    )
+
+    bundle_version = models.CharField(
+        max_length=64, blank=True, default='',
+        help_text='Optional BundleRelease.version pin for fired rounds '
+                  '(empty = current production)',
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['enabled', 'next_run_at']),
+            models.Index(fields=['project']),
+        ]
+
+    def __str__(self) -> str:
+        state = 'on' if self.enabled else 'off'
+        return f'ScheduledRound<{self.name}> [{state}] every {self.interval_minutes}m'

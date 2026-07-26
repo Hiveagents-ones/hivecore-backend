@@ -603,6 +603,11 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'orchestration.tasks.daily_skill_evaluation_task',
         'schedule': crontab(hour=3, minute=0),  # 03:00 daily
     },
+    # Fire due subscription-style recurring rounds every 5 minutes (P2)
+    'dispatch-scheduled-rounds': {
+        'task': 'execution.scheduled_rounds.dispatch_scheduled_rounds',
+        'schedule': crontab(minute='*/5'),
+    },
 }
 
 # Execution settings
