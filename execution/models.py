@@ -1055,7 +1055,11 @@ class PreviewSession(TenantModelMixin):
         Returns:
             Wildcard subdomain URL, or empty string if not ready.
         """
-        if self.status == "running" and self.round_prefix:
+        if (
+            self.status == "running"
+            and self.round_prefix
+            and not self.is_expired
+        ):
             from django.conf import settings
             domain = getattr(settings, "PREVIEW_DOMAIN", "ones.yisuitec.com")
             return f"https://p{self.round_prefix}.{domain}/"
@@ -1095,7 +1099,7 @@ class PreviewSession(TenantModelMixin):
     @property
     def is_expired(self) -> bool:
         """Check if preview session has expired."""
-        return timezone.now() > self.expires_at
+        return timezone.now() >= self.expires_at
 
     def extend_expiry(self, hours: int = 24):
         """Extend preview expiry time.
@@ -1104,7 +1108,9 @@ class PreviewSession(TenantModelMixin):
             hours: Number of hours to extend (default 24)
         """
         from datetime import timedelta
-        self.expires_at = timezone.now() + timedelta(hours=hours)
+        now = timezone.now()
+        base = max(now, self.expires_at)
+        self.expires_at = base + timedelta(hours=hours)
         self.save(update_fields=['expires_at'])
 
     def mark_building(self):

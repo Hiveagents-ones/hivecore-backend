@@ -19,16 +19,16 @@ logger = logging.getLogger(__name__)
 def _run_async(coro):
     """Run an async function in sync context."""
     try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            # If event loop is running, create a new one
-            import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor() as executor:
-                future = executor.submit(asyncio.run, coro)
-                return future.result()
-        return loop.run_until_complete(coro)
+        asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(coro)
+
+    # asyncio.run cannot be nested in a loop running in this thread. Run the
+    # coroutine in a worker thread with its own explicit loop instead.
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor() as executor:
+        future = executor.submit(asyncio.run, coro)
+        return future.result()
 
 
 @shared_task(bind=True, max_retries=2, default_retry_delay=10)
@@ -277,7 +277,21 @@ def stop_preview_task(self, session_id: str) -> dict:
         # Stop ECS container (no ALB cleanup needed - direct IP access)
         task_arn = session.ecs_task_arn
         if task_arn:
-            _run_async(stop_ecs_container(task_arn, "Preview session stopped"))
+            success = _run_async(stop_ecs_container(
+                task_arn,
+                "Preview session stopped",
+            ))
+            if not success:
+                logger.warning(
+                    "[StopPreview] Container stop failed; keeping session "
+                    "running for retry: %s",
+                    session.preview_hash,
+                )
+                return {
+                    "status": "failed",
+                    "preview_hash": session.preview_hash,
+                    "error": "Container stop failed",
+                }
 
         # Update session status
         session.mark_stopped()
@@ -328,29 +342,62 @@ def cleanup_expired_previews() -> dict:
     Returns:
         dict: Summary of cleanup results
     """
+    from django.db import transaction
     from django.utils import timezone
     from execution.models import PreviewSession
+    from execution.preview_service import stop_ecs_container
 
     logger.info("[CleanupPreviews] Starting cleanup of expired previews")
 
     try:
-        expired_sessions = PreviewSession.objects.filter(
+        cutoff = timezone.now()
+        expired_ids = list(PreviewSession.objects.filter(
             status="running",
-            expires_at__lt=timezone.now(),
-        )
+            expires_at__lte=cutoff,
+        ).values_list("id", flat=True))
 
-        count = expired_sessions.count()
+        count = len(expired_ids)
         logger.info(f"[CleanupPreviews] Found {count} expired previews")
 
         stopped = 0
         failed = 0
 
-        for session in expired_sessions:
+        for session_id in expired_ids:
             try:
-                stop_preview_task.delay(str(session.id))
-                stopped += 1
+                # The row lock is the cleanup claim. Concurrent Beat runs and
+                # an extension request serialize here, so only one caller can
+                # stop a still-expired running session.
+                with transaction.atomic():
+                    session = (
+                        PreviewSession.objects.select_for_update()
+                        .select_related("execution_round")
+                        .get(id=session_id)
+                    )
+                    if (
+                        session.status != "running"
+                        or session.expires_at > cutoff
+                    ):
+                        continue
+
+                    task_arn = session.ecs_task_arn
+                    if task_arn:
+                        success = _run_async(stop_ecs_container(
+                            task_arn,
+                            "Preview session expired",
+                        ))
+                        if not success:
+                            raise RuntimeError(
+                                "Preview container stop returned false"
+                            )
+
+                    session.mark_stopped()
+                    stopped += 1
             except Exception as e:
-                logger.error(f"[CleanupPreviews] Failed to stop {session.preview_hash}: {e}")
+                logger.error(
+                    "[CleanupPreviews] Failed to stop session %s: %s",
+                    session_id,
+                    e,
+                )
                 failed += 1
 
         logger.info(f"[CleanupPreviews] Cleanup complete: {stopped} stopped, {failed} failed")
@@ -377,23 +424,34 @@ def extend_preview_task(session_id: str, hours: int = 24) -> dict:
     Returns:
         dict: Result with new expiry time
     """
+    from django.db import transaction
     from execution.models import PreviewSession
 
     logger.info(f"[ExtendPreview] Extending preview {session_id} by {hours} hours")
 
     try:
-        session = PreviewSession.objects.get(id=session_id)
+        with transaction.atomic():
+            session = PreviewSession.objects.select_for_update().get(
+                id=session_id,
+            )
 
-        if session.status != "running":
-            return {"error": f"Preview is not running (status: {session.status})"}
+            if session.status != "running":
+                return {
+                    "error": (
+                        "Preview is not running "
+                        f"(status: {session.status})"
+                    ),
+                }
 
-        session.extend_expiry(hours)
+            session.extend_expiry(hours)
 
         logger.info(f"[ExtendPreview] Extended to {session.expires_at}")
+        expires_at = session.expires_at.isoformat()
         return {
             "status": "extended",
             "preview_hash": session.preview_hash,
-            "expires_at": session.expires_at.isoformat(),
+            "expires_at": expires_at,
+            "new_expires_at": expires_at,
         }
 
     except PreviewSession.DoesNotExist:

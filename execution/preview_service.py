@@ -436,9 +436,11 @@ async def stop_ecs_container(
     Returns:
         `bool`: True if stop succeeded.
     """
+    launcher = None
     try:
         from orchestration.eci_launcher import ECIAgentLauncher
         from alibabacloud_eci20180808.models import (
+            DescribeContainerGroupsRequest,
             DeleteContainerGroupRequest,
         )
 
@@ -458,4 +460,31 @@ async def stop_ecs_container(
             "[StopContainer] Failed to delete container %s: %s",
             task_arn, e,
         )
+        # The delete may have succeeded even when its response was lost, or
+        # this may be a retry after the ECI was deleted but the DB status
+        # update failed. Confirm absence so the operation is idempotent and
+        # the caller can converge the PreviewSession to stopped.
+        try:
+            if launcher is None:
+                return False
+            desc_req = DescribeContainerGroupsRequest(
+                region_id=launcher.region,
+                container_group_ids=__import__("json").dumps([task_arn]),
+            )
+            desc = await asyncio.to_thread(
+                launcher.eci.describe_container_groups,
+                desc_req,
+            )
+            if not (desc.body.container_groups or []):
+                logger.info(
+                    "[StopContainer] Container already absent: %s",
+                    task_arn,
+                )
+                return True
+        except Exception as verify_error:
+            logger.warning(
+                "[StopContainer] Could not verify container %s: %s",
+                task_arn,
+                verify_error,
+            )
         return False

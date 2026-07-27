@@ -556,6 +556,12 @@ CELERY_BEAT_SCHEDULE = {
         'schedule': crontab(minute=0),  # Run every hour at minute 0
         'kwargs': {'max_age_hours': 24, 'dry_run': False},
     },
+    # Preview containers use their extendable PreviewSession.expires_at
+    # deadline, not the ECI group's immutable creation time.
+    'cleanup-expired-previews': {
+        'task': 'execution.preview_tasks.cleanup_expired_previews',
+        'schedule': crontab(minute='*/5'),
+    },
     # Clean up old execution logs daily at 3 AM
     'cleanup-old-executions': {
         'task': 'execution.tasks.cleanup_old_executions',

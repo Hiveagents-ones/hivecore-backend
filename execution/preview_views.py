@@ -8,6 +8,7 @@ Provides REST API endpoints for:
 """
 import logging
 
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
@@ -65,17 +66,19 @@ class PreviewStatusView(TenantQuerySetMixin, APIView):
             "preview_type": session.preview_type,
             "preview_hash": session.preview_hash,
             "created_at": session.created_at.isoformat(),
+            # Stable lifecycle fields: callers must be able to distinguish
+            # an expired/stopped preview from one that has not been deployed.
+            "preview_url": session.preview_url,
+            "expires_at": session.expires_at.isoformat(),
+            "is_expired": session.is_expired,
             "entry_files": (session.preview_config or {}).get('entry_files', []),
         }
 
         if session.status == "running":
             response_data.update({
-                "preview_url": session.preview_url,
                 "container_ip": session.container_ip,
                 "port": session.exposed_port,
                 "started_at": session.started_at.isoformat() if session.started_at else None,
-                "expires_at": session.expires_at.isoformat(),
-                "is_expired": session.is_expired,
                 "services": session.service_entries,
             })
 
@@ -164,20 +167,6 @@ class PreviewExtendView(TenantQuerySetMixin, APIView):
             pk=pk,
         )
 
-        try:
-            session = execution_round.preview_session
-        except PreviewSession.DoesNotExist:
-            return Response(
-                {"status": "not_found", "message": "No preview for this execution"},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-
-        if session.status != "running":
-            return Response({
-                "status": "not_running",
-                "message": f"Preview is not running (status: {session.status})",
-            })
-
         # Get hours from request body (default 24)
         hours = request.data.get("hours", 24)
         try:
@@ -186,13 +175,43 @@ class PreviewExtendView(TenantQuerySetMixin, APIView):
         except (TypeError, ValueError):
             hours = 24
 
-        # Extend expiry
-        session.extend_expiry(hours)
+        # Serialize extension against expiry cleanup. Without the row lock,
+        # cleanup can decide the session is expired while this request is
+        # concurrently moving its deadline into the future.
+        with transaction.atomic():
+            try:
+                session = PreviewSession.objects.select_for_update().get(
+                    execution_round=execution_round,
+                )
+            except PreviewSession.DoesNotExist:
+                return Response(
+                    {
+                        "status": "not_found",
+                        "message": "No preview for this execution",
+                    },
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            if session.status != "running":
+                return Response({
+                    "status": "not_running",
+                    "message": (
+                        "Preview is not running "
+                        f"(status: {session.status})"
+                    ),
+                })
+
+            session.extend_expiry(hours)
+
+        expires_at = session.expires_at.isoformat()
 
         return Response({
             "status": "extended",
             "preview_hash": session.preview_hash,
-            "expires_at": session.expires_at.isoformat(),
+            # ``expires_at`` is the original backend contract;
+            # ``new_expires_at`` matches the existing frontend API type.
+            "expires_at": expires_at,
+            "new_expires_at": expires_at,
             "extended_by_hours": hours,
         })
 

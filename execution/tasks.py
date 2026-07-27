@@ -1185,7 +1185,12 @@ def _cleanup_stale_eci_tasks(
     max_age_hours: int = 24,
     dry_run: bool = False,
 ) -> dict:
-    """Clean up stale Aliyun ECI container groups.
+    """Clean up stale non-preview Aliyun ECI container groups.
+
+    Preview-owned containers are deliberately excluded here. Their lifetime
+    is governed by ``PreviewSession.expires_at`` and the dedicated
+    ``cleanup_expired_previews`` task, so extending a preview is not undone by
+    this generic creation-age sweep.
 
     Args:
         max_age_hours: Maximum age in hours.
@@ -1229,12 +1234,45 @@ def _cleanup_stale_eci_tasks(
             logger.info("No running ECI container groups found")
             return {'status': 'completed', 'stopped': 0, 'checked': 0}
 
+        # Generic ECI cleanup and preview expiry cleanup must never own the
+        # same active container. Running PreviewSessions are handled by the
+        # preview task using expires_at. Terminal sessions are intentionally
+        # not exempt, so a container left behind after an older failed stop
+        # can still be reclaimed here.
+        from execution.models import PreviewSession
+
+        preview_container_ids: set[str] = set()
+        preview_execution_ids: set[str] = set()
+        preview_sessions = PreviewSession.objects.select_related(
+            "execution_round",
+        ).filter(status="running")
+        for session in preview_sessions:
+            preview_execution_ids.add(str(session.execution_round_id))
+            ecs_context = session.execution_round.ecs_context or {}
+            for key in ("container_group_id", "task_arn"):
+                container_id = ecs_context.get(key)
+                if isinstance(container_id, str) and container_id:
+                    preview_container_ids.add(container_id)
+
         stale = []
         now = datetime.now(dt_timezone.utc)
 
         for group in groups:
             tags = {t.key: t.value for t in (group.tags or [])}
-            if "hivecore" not in tags.get("project", ""):
+            # Current orchestrator ECIs are tagged with execution_id,
+            # tenant_id and role. Keep the old project tag check for legacy
+            # groups created before that tag contract was introduced.
+            is_current_orchestrator = (
+                tags.get("role") == "orchestrator"
+                and bool(tags.get("execution_id"))
+            )
+            is_legacy_hivecore = "hivecore" in tags.get("project", "")
+            if not (is_current_orchestrator or is_legacy_hivecore):
+                continue
+            if (
+                group.container_group_id in preview_container_ids
+                or tags.get("execution_id") in preview_execution_ids
+            ):
                 continue
 
             created_at = group.creation_time
