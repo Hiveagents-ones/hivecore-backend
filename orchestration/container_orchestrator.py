@@ -7679,7 +7679,8 @@ class ContainerOrchestrator:
 
             Contract (来源: src/hivecore_core/aa/_team_selector.py:510-559):
             ``model(messages, **kwargs)`` where messages may contain a
-            ``system`` role entry; returns an object with ``.text``.
+            ``system`` role entry; returns normalized ``.content`` blocks
+            plus a compatibility ``.text`` value.
             Without this wiring ``_analyze_dependencies`` silently falls
             back to heuristics (0 edges → task graph loses all ordering).
             """
@@ -7688,18 +7689,114 @@ class ContainerOrchestrator:
             client, model_name = _llm_client_and_model()
 
             class _Resp:
-                def __init__(self, text: str) -> None:
-                    self.text = text
+                """Normalize Anthropic response blocks for TeamSelector."""
+
+                def __init__(self, response) -> None:
+                    self.content: list[dict] = []
+                    text_parts: list[str] = []
+                    for block in (response.content or []):
+                        block_type = getattr(block, "type", "")
+                        if block_type == "text":
+                            text = getattr(block, "text", "")
+                            self.content.append({
+                                "type": "text",
+                                "text": text,
+                            })
+                            text_parts.append(text)
+                        elif block_type == "tool_use":
+                            self.content.append({
+                                "type": "tool_use",
+                                "id": getattr(block, "id", ""),
+                                "name": getattr(block, "name", ""),
+                                "input": getattr(block, "input", {}) or {},
+                            })
+                    self.text = "".join(text_parts)
+
+            def _anthropic_tools(tools: list[dict]) -> list[dict]:
+                """Convert TeamSelector's OpenAI tools to Anthropic tools."""
+                converted: list[dict] = []
+                for tool in tools:
+                    function = tool.get("function") or {}
+                    converted.append({
+                        "name": function.get("name", ""),
+                        "description": function.get("description", ""),
+                        "input_schema": function.get("parameters") or {
+                            "type": "object",
+                            "properties": {},
+                        },
+                    })
+                return converted
+
+            def _anthropic_messages(messages: list[dict]) -> list[dict]:
+                """Convert TeamSelector tool turns to Anthropic messages."""
+                converted: list[dict] = []
+                pending_tool_results: list[dict] = []
+
+                def _flush_tool_results() -> None:
+                    if pending_tool_results:
+                        converted.append({
+                            "role": "user",
+                            "content": list(pending_tool_results),
+                        })
+                        pending_tool_results.clear()
+
+                for message in messages:
+                    role = message.get("role", "")
+                    if role == "system":
+                        continue
+                    if role == "tool":
+                        pending_tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": message.get(
+                                "tool_call_id", "",
+                            ),
+                            "content": message.get("content", ""),
+                        })
+                        continue
+
+                    _flush_tool_results()
+                    tool_calls = message.get("tool_calls") or []
+                    if role == "assistant" and tool_calls:
+                        blocks: list[dict] = []
+                        content = message.get("content", "")
+                        if isinstance(content, str) and content:
+                            blocks.append({
+                                "type": "text",
+                                "text": content,
+                            })
+                        for tool_call in tool_calls:
+                            function = tool_call.get("function") or {}
+                            arguments = function.get("arguments") or {}
+                            if isinstance(arguments, str):
+                                arguments = json.loads(arguments)
+                            blocks.append({
+                                "type": "tool_use",
+                                "id": tool_call.get("id", ""),
+                                "name": function.get("name", ""),
+                                "input": arguments,
+                            })
+                        converted.append({
+                            "role": "assistant",
+                            "content": blocks,
+                        })
+                    elif role in ("user", "assistant"):
+                        converted.append({
+                            "role": role,
+                            "content": message.get("content", ""),
+                        })
+
+                _flush_tool_results()
+                return converted
 
             def _model(messages: list, **kwargs):
                 system = "\n".join(
                     m.get("content", "") for m in messages
                     if m.get("role") == "system"
                 ) or None
-                chat = [m for m in messages if m.get("role") != "system"]
+                chat = _anthropic_messages(messages)
                 extra: dict = {}
                 if kwargs.get("tools"):
-                    extra["tools"] = kwargs["tools"]
+                    extra["tools"] = _anthropic_tools(kwargs["tools"])
                 resp = client.messages.create(
                     model=model_name,
                     max_tokens=2048,
@@ -7707,11 +7804,7 @@ class ContainerOrchestrator:
                     messages=chat,
                     **extra,
                 )
-                text = "".join(
-                    b.text for b in (resp.content or [])
-                    if getattr(b, "type", "") == "text"
-                )
-                return _Resp(text)
+                return _Resp(resp)
 
             return _model
 
