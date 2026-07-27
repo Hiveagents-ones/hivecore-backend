@@ -93,10 +93,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 
 @pytest.mark.asyncio
-async def test_invoke_agent_for_critic_pushes_critic_metadata():
-    """_invoke_agent_for_critic must push synthetic task with
-    metadata.plan_critique_critic == 'true' and skip_plan_critique
-    set so the sidecar doesn't recurse."""
+async def test_invoke_agent_for_critic_uses_tagged_direct_a2a():
+    """Critic work must bypass the shared worker task board.
+
+    Batched critique requests target the same sidecar concurrently.  Pushing
+    them onto the worker board and sending an untagged wake message starts
+    multiple board executors which race on ``current_task_id``.  A direct,
+    tagged A2A request routes to the dedicated read-only critic handler.
+    """
     from orchestration.container_orchestrator import ContainerOrchestrator
 
     orch = ContainerOrchestrator.__new__(ContainerOrchestrator)
@@ -104,9 +108,11 @@ async def test_invoke_agent_for_critic_pushes_critic_metadata():
     inst.url = "http://127.0.0.1:48001"
     orch._agent_instances = {"Agent-X": inst}
     orch.executor = MagicMock()
-    orch.executor.push_tasks_to_agent = AsyncMock(return_value={"ok": True})
-    orch.executor.execute_board = AsyncMock()
-    orch._await_plan_reply = AsyncMock(return_value="critic prose output")
+    orch.executor.execute_node = AsyncMock(return_value={
+        "success": True,
+        "output_text": "critic prose output",
+        "error": "",
+    })
 
     result = await orch._invoke_agent_for_critic(
         agent_id="Agent-X",
@@ -115,14 +121,13 @@ async def test_invoke_agent_for_critic_pushes_critic_metadata():
     )
     assert result == "critic prose output"
 
-    pushed_tasks = orch.executor.push_tasks_to_agent.call_args[0][1]
-    assert len(pushed_tasks) == 1
-    task = pushed_tasks[0]
-    assert task["description"] == "attack this plan"
-    assert task["status"] == "pending"
-    assert task["metadata"]["plan_critique_critic"] == "true"
-    assert task["metadata"]["skip_plan_critique"] == "true"
-    assert task["task_id"].startswith("plan-critique-critic-Agent-X-")
+    call = orch.executor.execute_node.call_args.kwargs
+    assert call["agent_url"] == "http://127.0.0.1:48001"
+    assert call["agent_role"] == "Agent-X"
+    assert call["context"] == "attack this plan"
+    assert call["metadata"]["plan_critique_critic"] == "true"
+    assert call["metadata"]["skip_plan_critique"] == "true"
+    assert call["node_id"].startswith("plan-critique-critic-Agent-X-")
 
 
 @pytest.mark.asyncio
@@ -137,20 +142,57 @@ async def test_invoke_agent_for_critic_returns_empty_when_agent_missing():
 
 
 @pytest.mark.asyncio
-async def test_invoke_agent_for_critic_returns_empty_when_push_fails():
-    """If push_tasks_to_agent returns None (board push failed),
-    _invoke_agent_for_critic must short-circuit to empty string."""
+async def test_invoke_agent_for_critic_returns_empty_when_a2a_fails():
+    """A failed direct A2A response degrades to an empty critic reply."""
     from orchestration.container_orchestrator import ContainerOrchestrator
     orch = ContainerOrchestrator.__new__(ContainerOrchestrator)
     inst = MagicMock()
     inst.url = "http://127.0.0.1:48001"
     orch._agent_instances = {"Agent-X": inst}
     orch.executor = MagicMock()
-    orch.executor.push_tasks_to_agent = AsyncMock(return_value=None)
+    orch.executor.execute_node = AsyncMock(return_value={
+        "success": False,
+        "output_text": "",
+        "error": "sidecar unavailable",
+    })
     result = await orch._invoke_agent_for_critic(
         agent_id="Agent-X", critic_prompt="x",
     )
     assert result == ""
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_for_plan_uses_tagged_direct_a2a():
+    """Planner work also bypasses the shared worker task board."""
+    from orchestration.container_orchestrator import ContainerOrchestrator
+
+    orch = ContainerOrchestrator.__new__(ContainerOrchestrator)
+    inst = MagicMock()
+    inst.url = "http://127.0.0.1:48001"
+    orch._agent_instances = {"Agent-X": inst}
+    orch.executor = MagicMock()
+    orch.executor.confirmation_notice = "\nCONFIRM FIRST\n"
+    orch.executor.execute_node = AsyncMock(return_value={
+        "success": True,
+        "output_text": '{"steps": ["confirm", "edit"]}',
+        "error": "",
+    })
+
+    result = await orch._invoke_agent_for_plan(
+        agent_id="Agent-X",
+        planner_prompt="plan this change",
+        timeout=10,
+    )
+    assert result == '{"steps": ["confirm", "edit"]}'
+
+    call = orch.executor.execute_node.call_args.kwargs
+    assert call["agent_url"] == "http://127.0.0.1:48001"
+    assert call["agent_role"] == "Agent-X"
+    assert call["context"].startswith("plan this change")
+    assert "CONFIRM FIRST" in call["context"]
+    assert call["metadata"]["plan_critique_plan_only"] == "true"
+    assert call["metadata"]["skip_plan_critique"] == "true"
+    assert call["node_id"].startswith("plan-critique-Agent-X-")
 
 
 @pytest.mark.asyncio

@@ -6355,11 +6355,11 @@ class ContainerOrchestrator:
         planner_prompt: str,
         timeout: float = 300.0,
     ) -> str:
-        """v126 T7: request a plan JSON from an agent without real edit.
+        """Request a plan JSON through the sidecar's read-only A2A path.
 
-        Pushes a synthetic task tagged `plan-critique-plan-only` to the
-        agent's taskboard. Agent is expected (per SECTION_PLAN_CRITIQUE)
-        to return only a JSON block and not invoke edit/write/bash.
+        The request intentionally bypasses the shared worker task board.
+        Plan critique is batched, so board-backed synthetic tasks would start
+        competing board executors and race on ``current_task_id``.
 
         Returns the agent's text response, or empty string on timeout /
         failure. Caller parses via parse_planner_output.
@@ -6368,52 +6368,38 @@ class ContainerOrchestrator:
         inst = self._agent_instances.get(agent_id)
         if not inst:
             return ""
-        # v126 T7 fix: task_id uses `-` not `/` — the A2A sidecar routes
-        # `/taskboard/tasks/{task_id}` with a single path segment; embedding
-        # slashes makes the URL `/taskboard/tasks/plan-critique/<agent>/<ts>`
-        # which has 3 extra segments → FastAPI returns 405, the poll loop
-        # times out 300s, and every critique degrades to force_pass.
-        # Round 157 logged 245 × 405 before being killed.
-        synthetic_task = {
-            "task_id": f"plan-critique-{agent_id}-{int(time.monotonic()*1000)}",
-            "description": planner_prompt,
-            "status": "pending",
-            "metadata": {
-                "plan_critique_plan_only": "true",
-                "skip_plan_critique": "true",  # don't recursively gate
-            },
-        }
-        # Push + poll a dedicated "plan reply" channel; for MVP we reuse
-        # the existing executor.push_tasks_to_agent and poll the task
-        # board for the completed synthetic task's output.
-        board = await self.executor.push_tasks_to_agent(
-            inst.url, [synthetic_task],
+        confirmation_notice = getattr(
+            self.executor, "confirmation_notice", "",
         )
-        if board is None:
+        direct_prompt = planner_prompt
+        if confirmation_notice and confirmation_notice not in direct_prompt:
+            direct_prompt += confirmation_notice
+        node_id = (
+            f"plan-critique-{agent_id}-{int(time.monotonic() * 1000)}"
+        )
+        try:
+            result = await asyncio.wait_for(
+                self.executor.execute_node(
+                    node_id=node_id,
+                    agent_url=inst.url,
+                    agent_role=agent_id,
+                    context=direct_prompt,
+                    metadata={
+                        "plan_critique_plan_only": "true",
+                        "skip_plan_critique": "true",
+                    },
+                ),
+                timeout=timeout,
+            )
+        except (asyncio.TimeoutError, Exception) as exc:
+            logger.warning(
+                "[plan-critique] direct planner request failed for %s: %s",
+                agent_id, exc,
+            )
             return ""
-        # v119.16 — wake the sidecar's board_loop via A2A streaming.
-        # push_tasks_to_agent only POSTs to /tasks; the sidecar's
-        # execute() is invoked only on incoming A2A messages.  Without
-        # this wake, the synthetic task sits pending forever and
-        # _await_plan_reply times out (round 165 RCA).
-        # Background task so we can poll concurrently — the streaming
-        # call returns when the sidecar has drained the board (which
-        # includes the synthetic task we just pushed).
-        import asyncio as _asyncio
-        _asyncio.create_task(self.executor.execute_board(
-            agent_url=inst.url,
-            agent_role=agent_id,
-            context=(
-                "Plan-critique synthetic task pushed to your board. "
-                "Run it via the standard board flow."
-            ),
-            agent_id=agent_id,
-        ))
-        return await self._await_plan_reply(
-            agent_id=agent_id,
-            task_id=synthetic_task["task_id"],
-            timeout=timeout,
-        )
+        if not result.get("success"):
+            return ""
+        return str(result.get("output_text", "") or "")
 
     async def _invoke_agent_for_critic(
         self,
@@ -6421,11 +6407,11 @@ class ContainerOrchestrator:
         critic_prompt: str,
         timeout: float = 300.0,
     ) -> str:
-        """Push a critic synthetic task to the agent sidecar.
+        """Run a critic prompt through the sidecar's read-only A2A path.
 
-        Mirrors `_invoke_agent_for_plan` but uses metadata
-        ``plan_critique_critic="true"`` so the sidecar routes to
-        ``_handle_critic_query`` (read-only critic prompt).
+        Uses metadata ``plan_critique_critic="true"`` so the sidecar routes
+        directly to ``_handle_critic_query`` without mutating or executing
+        the shared worker task board.
 
         .. warning::
             Requires sidecar Task 3 (``_handle_critic_query``) to be
@@ -6453,39 +6439,33 @@ class ContainerOrchestrator:
         inst = self._agent_instances.get(agent_id)
         if not inst:
             return ""
-        synthetic_task = {
-            "task_id": (
-                f"plan-critique-critic-{agent_id}-"
-                f"{uuid.uuid4().hex[:12]}"
-            ),
-            "description": critic_prompt,
-            "status": "pending",
-            "metadata": {
-                "plan_critique_critic": "true",
-                "skip_plan_critique": "true",  # prevent recursion
-            },
-        }
-        board = await self.executor.push_tasks_to_agent(
-            inst.url, [synthetic_task],
+        node_id = (
+            f"plan-critique-critic-{agent_id}-"
+            f"{uuid.uuid4().hex[:12]}"
         )
-        if board is None:
+        try:
+            result = await asyncio.wait_for(
+                self.executor.execute_node(
+                    node_id=node_id,
+                    agent_url=inst.url,
+                    agent_role=agent_id,
+                    context=critic_prompt,
+                    metadata={
+                        "plan_critique_critic": "true",
+                        "skip_plan_critique": "true",
+                    },
+                ),
+                timeout=timeout,
+            )
+        except (asyncio.TimeoutError, Exception) as exc:
+            logger.warning(
+                "[plan-critique] direct critic request failed for %s: %s",
+                agent_id, exc,
+            )
             return ""
-        # Wake the sidecar's board loop (mirrors _invoke_agent_for_plan)
-        import asyncio as _asyncio
-        _asyncio.create_task(self.executor.execute_board(
-            agent_url=inst.url,
-            agent_role=agent_id,
-            context=(
-                "Plan-critique critic synthetic task pushed to your "
-                "board. Run it via the standard board flow."
-            ),
-            agent_id=agent_id,
-        ))
-        return await self._await_plan_reply(
-            agent_id=agent_id,
-            task_id=synthetic_task["task_id"],
-            timeout=timeout,
-        )
+        if not result.get("success"):
+            return ""
+        return str(result.get("output_text", "") or "")
 
     async def _await_plan_reply(
         self,
