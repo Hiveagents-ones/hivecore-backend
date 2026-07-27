@@ -14026,19 +14026,10 @@ class ContainerOrchestrator:
                 await self.executor.push_tasks_to_agent(inst.url, task_list)
 
         if _confirmation_question_for(self.requirement):
-            preflight_reply_task = asyncio.create_task(
-                self._user_gate_watcher()
-            )
-            await asyncio.sleep(0)
             dispatched = await self._dispatch_after_round_preflight(
                 agent_tasks_map, _push_board,
             )
             if not dispatched:
-                preflight_reply_task.cancel()
-                try:
-                    await preflight_reply_task
-                except (asyncio.CancelledError, Exception):
-                    pass
                 self.sse.on_progress(
                     phase='executing',
                     message='用户拒绝执行前确认，未启动任何 Agent board',

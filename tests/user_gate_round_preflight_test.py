@@ -314,6 +314,145 @@ async def test_cancelling_task_graph_stops_preflight_watcher(tmp_path):
     await asyncio.wait_for(watcher_stopped.wait(), timeout=0.2)
 
 
+class _TaskGraphSSE(_SSE):
+    """Minimal real task-graph SSE surface for watcher lifetime tests."""
+
+    def _resolve_name(self, role):
+        return role
+
+    def on_topology_init(self, *_args, **_kwargs):
+        return None
+
+    def on_progress(self, *_args, **_kwargs):
+        return None
+
+
+def _approved_task_graph_orchestrator(tmp_path):
+    """Build a task-graph harness whose central gate is already approved."""
+    from hivecore_core.ones.task_board import ProjectTaskBoard
+
+    orchestrator = _orchestrator()
+    orchestrator.sse = _TaskGraphSSE()
+    orchestrator.config = {
+        "enable_planning": False,
+    }
+    orchestrator._shared_dir = str(tmp_path / "shared")
+    orchestrator._current_round = 1
+    orchestrator.max_rounds = 3
+    orchestrator._use_delivery_repo = False
+    orchestrator._sidecar_mode = False
+    orchestrator._agent_instances = {}
+    orchestrator._task_dispatch_cache = {}
+    orchestrator._subtask_to_reqs = {}
+    orchestrator._req_to_subtasks = {}
+    orchestrator.task_board = ProjectTaskBoard(project_id="project-a")
+    orchestrator._round_preflight_gate = {
+        "execution_round_id": "round-a",
+        "scope": "round_preflight",
+        "state": "approved",
+        "answer": "yes",
+        "request_id": "approved-request",
+        "question_digest": "approved-digest",
+    }
+
+    async def _skip_consensus(*_args, **_kwargs):
+        return None, None
+
+    orchestrator._run_consensus = _skip_consensus
+    return orchestrator
+
+
+@pytest.mark.asyncio
+async def test_approved_dispatch_error_does_not_create_runtime_gate_watcher(
+    tmp_path,
+):
+    """A dispatch failure propagates before any runtime watcher is needed."""
+    from types import SimpleNamespace
+
+    orchestrator = _approved_task_graph_orchestrator(tmp_path)
+    watcher_tasks = []
+
+    async def _watcher():
+        watcher_tasks.append(asyncio.current_task())
+        await asyncio.Event().wait()
+
+    class _Launcher:
+        _next_port = 9900
+
+        async def start_agent(self, **_kwargs):
+            return SimpleNamespace(
+                agent_id="agent-a", url="http://agent-a", role="frontend",
+            )
+
+        async def wait_for_agents(self, instances):
+            return instances
+
+    class _Workspace:
+        def create_worktree(self, _agent_id):
+            return str(tmp_path / "worktree")
+
+    class _Executor:
+        async def push_tasks_to_agent(self, _url, _tasks):
+            raise RuntimeError("dispatch failed")
+
+    orchestrator._user_gate_watcher = _watcher
+    orchestrator.launcher = _Launcher()
+    orchestrator.workspace = _Workspace()
+    orchestrator.executor = _Executor()
+    orchestrator._build_agent_mcp_config = lambda *_args, **_kwargs: "{}"
+    orchestrator._build_identity_prompt = lambda *_args, **_kwargs: ""
+
+    graph = {
+        "nodes": [{
+            "node_id": "work-a",
+            "requirement": "实现公告条",
+            "assigned_agent_ids": ["agent-a"],
+            "metadata": {},
+        }],
+        "node_dependencies": {},
+    }
+    with pytest.raises(RuntimeError, match="dispatch failed"):
+        await orchestrator._execute_task_graph(
+            graph, [{"agent_id": "agent-a", "role": "frontend"}], {},
+        )
+
+    # Dispatch happens before a runtime watcher is needed.  A failed push
+    # must leave only the short-lived entry watcher, and it must be closed.
+    assert len(watcher_tasks) == 1
+    assert all(task.done() or task.cancelled() for task in watcher_tasks)
+
+
+@pytest.mark.asyncio
+async def test_approved_zero_board_path_does_not_create_runtime_gate_watcher(
+    tmp_path,
+):
+    """An approved graph with no executable board must not leak a watcher."""
+    orchestrator = _approved_task_graph_orchestrator(tmp_path)
+    watcher_tasks = []
+
+    async def _watcher():
+        watcher_tasks.append(asyncio.current_task())
+        await asyncio.Event().wait()
+
+    class _Launcher:
+        _next_port = 9900
+
+        async def wait_for_agents(self, instances):
+            return instances
+
+    orchestrator._user_gate_watcher = _watcher
+    orchestrator.launcher = _Launcher()
+    orchestrator.executor = object()
+
+    assert await orchestrator._execute_task_graph(
+        {"nodes": [], "node_dependencies": {}}, [], {},
+    ) == []
+
+    # No executable board means no runtime reply watcher is necessary.
+    assert len(watcher_tasks) == 1
+    assert all(task.done() or task.cancelled() for task in watcher_tasks)
+
+
 def test_round_preflight_approval_token_binds_every_board_task():
     orchestrator = _orchestrator()
     gate = {
