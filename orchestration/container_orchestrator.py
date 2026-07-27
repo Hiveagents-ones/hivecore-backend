@@ -7192,7 +7192,8 @@ class ContainerOrchestrator:
                 utterance_parts.append(f"- {c.get('content', '')}")
 
         utterance = "\n".join(utterance_parts) or project_description or ""
-        self.requirement = utterance  # Update for downstream
+        if not self.requirement:
+            self.requirement = utterance
 
         intent = IntentRequest(
             user_id=f"project-{self.project_id}",
@@ -9141,6 +9142,54 @@ class ContainerOrchestrator:
             )
             return await self.run_hierarchical()
 
+        final_result: dict[str, Any] = {
+            "success": False,
+            "summary": "",
+            "acceptance": {},
+            "files": [],
+            "s3_keys": {},
+            "file_details": [],
+            "rounds": [],
+            "total_rounds": 0,
+        }
+
+        # The deterministic confirmation is the round-entry write barrier.
+        # Planning can invoke an LLM and every following preparation phase can
+        # write files, create skills, or start workers, so none may run before
+        # the exact persisted approval is recovered.
+        preflight_reply_task: asyncio.Task | None = None
+        if _confirmation_question_for(self.requirement):
+            preflight_reply_task = asyncio.create_task(
+                self._user_gate_watcher()
+            )
+
+            async def _stop_preflight_watcher() -> None:
+                if preflight_reply_task is None:
+                    return
+                preflight_reply_task.cancel()
+                try:
+                    await preflight_reply_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+            await asyncio.sleep(0)
+            try:
+                gate = await self._await_round_preflight()
+            except BaseException:
+                await _stop_preflight_watcher()
+                raise
+            await _stop_preflight_watcher()
+            preflight_reply_task = None
+            if gate is None:
+                final_result["summary"] = (
+                    "用户拒绝执行前确认，未启动任何规划或交付流程"
+                )
+                self.sse.on_progress(
+                    phase="failed",
+                    message=final_result["summary"],
+                )
+                return final_result
+
         # Phase A-1: Fetch data from API and build TaskGraph (new mode)
         # Or use pre-built graph_data from config (legacy mode)
         if "graph_data" in self.config:
@@ -9211,17 +9260,6 @@ class ContainerOrchestrator:
         current_graph_data = graph_data
         self.config["_original_graph_data"] = graph_data
         rounds_history: list[dict] = []
-        final_result: dict[str, Any] = {
-            "success": False,
-            "summary": "",
-            "acceptance": {},
-            "files": [],
-            "s3_keys": {},
-            "file_details": [],
-            "rounds": [],
-            "total_rounds": 0,
-        }
-
         self.sse.on_execution_started()
         self._start_live_patch_collector()
 
@@ -12732,44 +12770,6 @@ class ContainerOrchestrator:
         5. Execute remaining nodes in topological order
         """
         from hivecore_core.ones.task_board import TaskItem
-
-        # A requirement-level confirmation is a round-owned write barrier,
-        # not a board-dispatch detail.  Consensus can create skills and the
-        # scaffold worker can initialize/push a repository, so neither may
-        # start before the exact persisted ``yes``.  This short-lived watcher
-        # only resolves the central gate; board runtime replies get their own
-        # watcher after workers exist, preventing an exception in planning or
-        # scaffold setup from leaking a Redis subscription.
-        preflight_reply_task: asyncio.Task | None = None
-        if _confirmation_question_for(self.requirement):
-            preflight_reply_task = asyncio.create_task(
-                self._user_gate_watcher()
-            )
-
-            async def _stop_preflight_watcher() -> None:
-                if preflight_reply_task is None:
-                    return
-                preflight_reply_task.cancel()
-                try:
-                    await preflight_reply_task
-                except (asyncio.CancelledError, Exception):
-                    pass
-
-            await asyncio.sleep(0)
-            try:
-                gate = await self._await_round_preflight()
-            except BaseException:
-                await _stop_preflight_watcher()
-                raise
-            if gate is None:
-                await _stop_preflight_watcher()
-                self.sse.on_progress(
-                    phase='executing',
-                    message='用户拒绝执行前确认，未启动任何 Agent 或交付流程',
-                )
-                return []
-            await _stop_preflight_watcher()
-            preflight_reply_task = None
 
         nodes = graph_data.get("nodes", [])
         node_ids = {n.get("node_id", "") for n in nodes}

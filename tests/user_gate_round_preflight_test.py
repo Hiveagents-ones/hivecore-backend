@@ -99,6 +99,157 @@ def _orchestrator():
     return orchestrator
 
 
+def _run_entry_orchestrator():
+    """Build a run() probe whose pre-write phases only record entry."""
+    orchestrator = _orchestrator()
+    calls = []
+
+    class _RunSSE(_SSE):
+        def __init__(self):
+            super().__init__()
+            self.gate_emitted = asyncio.Event()
+
+        def on_user_gate_request(
+            self,
+            question,
+            agent_id,
+            task_id,
+            request_id,
+        ):
+            super().on_user_gate_request(
+                question, agent_id, task_id, request_id,
+            )
+            self.gate_emitted.set()
+
+        def on_progress(self, phase, **kwargs):
+            return None
+
+        def on_execution_started(self):
+            return None
+
+        def on_round_completed(
+            self,
+            round_number,
+            max_rounds,
+            acceptance,
+            success,
+        ):
+            return None
+
+        def on_execution_completed(self):
+            return None
+
+        def on_execution_failed(self, error=""):
+            return None
+
+    async def _fetch_and_plan():
+        calls.append("fetch")
+        return {"nodes": [], "node_dependencies": {}}, [], {}
+
+    async def _generate_contract(requirements, agent_configs):
+        calls.append("contract")
+
+    def _prepare_references():
+        calls.append("references")
+
+    async def _build_skills(agent_configs):
+        calls.append("skills")
+
+    async def _execute_single_round(
+        graph_data,
+        agent_configs,
+        llm_config,
+        acceptance_feedback,
+        round_num,
+    ):
+        calls.append("taskgraph")
+        return {
+            "outputs": [],
+            "execution_ok": False,
+            "success": False,
+            "acceptance": {"status": "failed", "score": 0},
+        }
+
+    async def _watcher():
+        await asyncio.Event().wait()
+
+    async def _cleanup(*, keep_services=False):
+        return None
+
+    orchestrator.config = {}
+    orchestrator.max_rounds = 1
+    orchestrator._sidecar_mode = False
+    orchestrator._agent_instances = {}
+    orchestrator._cumulative_usage = {}
+    orchestrator._round_skill_assignments = {}
+    orchestrator._skill_install_reports = {}
+    orchestrator.sse = _RunSSE()
+    orchestrator._fetch_and_plan = _fetch_and_plan
+    orchestrator._generate_and_persist_contract = _generate_contract
+    orchestrator._prepare_reference_materials = _prepare_references
+    orchestrator._build_agent_skills = _build_skills
+    orchestrator._execute_single_round = _execute_single_round
+    orchestrator._user_gate_watcher = _watcher
+    orchestrator._start_live_patch_collector = lambda: None
+    orchestrator._stop_live_patch_collector = lambda: None
+    orchestrator._build_skill_install_report = lambda: {}
+    orchestrator._cleanup = _cleanup
+    return orchestrator, calls
+
+
+@pytest.mark.asyncio
+async def test_run_waits_for_matching_yes_before_every_prewrite_phase():
+    orchestrator, calls = _run_entry_orchestrator()
+
+    running = asyncio.create_task(orchestrator.run())
+    await asyncio.wait_for(orchestrator.sse.gate_emitted.wait(), timeout=0.1)
+
+    assert calls == []
+    assert running.done() is False
+    assert len(orchestrator.sse.requests) == 1
+    request_id = orchestrator.sse.requests[0][3]
+    assert orchestrator._resolve_round_preflight_reply({
+        "request_id": request_id,
+        "answer": "yes",
+        "execution_round_id": "round-a",
+        "question_digest": orchestrator._round_preflight_gate[
+            "question_digest"
+        ],
+    }) is True
+
+    result = await running
+
+    assert calls == [
+        "fetch", "contract", "references", "skills", "taskgraph",
+    ]
+    assert result["total_rounds"] == 1
+
+
+@pytest.mark.asyncio
+async def test_run_no_returns_without_entering_any_prewrite_phase():
+    orchestrator, calls = _run_entry_orchestrator()
+
+    running = asyncio.create_task(orchestrator.run())
+    await asyncio.wait_for(orchestrator.sse.gate_emitted.wait(), timeout=0.1)
+
+    assert calls == []
+    request_id = orchestrator.sse.requests[0][3]
+    assert orchestrator._resolve_round_preflight_reply({
+        "request_id": request_id,
+        "answer": "no",
+        "execution_round_id": "round-a",
+        "question_digest": orchestrator._round_preflight_gate[
+            "question_digest"
+        ],
+    }) is True
+
+    result = await running
+
+    assert calls == []
+    assert result["success"] is False
+    assert result["total_rounds"] == 0
+
+
 @pytest.mark.asyncio
 async def test_round_preflight_two_boards_emits_one_request_and_waits_before_execute():
     orchestrator = _orchestrator()
@@ -278,18 +429,10 @@ async def test_cancelling_preflight_cancels_shared_result_without_exception():
 
 
 @pytest.mark.asyncio
-async def test_cancelling_task_graph_stops_preflight_watcher(tmp_path):
+async def test_cancelling_run_stops_preflight_watcher(tmp_path):
     """Cancelling before a user reply must close the central subscription."""
-    from hivecore_core.ones.task_board import ProjectTaskBoard
-
-    orchestrator = _orchestrator()
-    emitted = asyncio.Event()
+    orchestrator, calls = _run_entry_orchestrator()
     watcher_stopped = asyncio.Event()
-
-    class _GateSSE(_SSE):
-        def on_user_gate_request(self, *args):
-            super().on_user_gate_request(*args)
-            emitted.set()
 
     async def _watcher():
         try:
@@ -297,17 +440,13 @@ async def test_cancelling_task_graph_stops_preflight_watcher(tmp_path):
         finally:
             watcher_stopped.set()
 
-    orchestrator.sse = _GateSSE()
-    orchestrator.config = {}
     orchestrator._shared_dir = str(tmp_path)
-    orchestrator.task_board = ProjectTaskBoard(project_id="project-a")
     orchestrator._user_gate_watcher = _watcher
-    running = asyncio.create_task(
-        orchestrator._execute_task_graph(
-            {"nodes": [], "node_dependencies": {}}, [], {},
-        ),
+    running = asyncio.create_task(orchestrator.run())
+    await asyncio.wait_for(
+        orchestrator.sse.gate_emitted.wait(), timeout=0.2,
     )
-    await asyncio.wait_for(emitted.wait(), timeout=0.2)
+    assert calls == []
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await running
@@ -416,10 +555,8 @@ async def test_approved_dispatch_error_does_not_create_runtime_gate_watcher(
             graph, [{"agent_id": "agent-a", "role": "frontend"}], {},
         )
 
-    # Dispatch happens before a runtime watcher is needed.  A failed push
-    # must leave only the short-lived entry watcher, and it must be closed.
-    assert len(watcher_tasks) == 1
-    assert all(task.done() or task.cancelled() for task in watcher_tasks)
+    # The round-entry watcher belongs to run(), not this private graph seam.
+    assert watcher_tasks == []
 
 
 @pytest.mark.asyncio
@@ -448,9 +585,8 @@ async def test_approved_zero_board_path_does_not_create_runtime_gate_watcher(
         {"nodes": [], "node_dependencies": {}}, [], {},
     ) == []
 
-    # No executable board means no runtime reply watcher is necessary.
-    assert len(watcher_tasks) == 1
-    assert all(task.done() or task.cancelled() for task in watcher_tasks)
+    # The round-entry watcher belongs to run(), not this private graph seam.
+    assert watcher_tasks == []
 
 
 def test_round_preflight_approval_token_binds_every_board_task():
@@ -523,15 +659,10 @@ async def test_round_dispatch_no_starts_zero_boards():
 
 
 @pytest.mark.asyncio
-async def test_gated_task_graph_waits_before_consensus_or_scaffold_start(
+async def test_task_graph_does_not_create_a_second_round_entry_gate(
     tmp_path,
 ):
-    """A pending round gate is a barrier before every potentially writing phase.
-
-    This deliberately enters ``_execute_task_graph`` rather than exercising
-    the later dispatch helper: consensus can create skills, while scaffold
-    starts a worker that can write and publish before boards even exist.
-    """
+    """The private graph seam relies on run()'s already-completed barrier."""
     from hivecore_core.ones.task_board import ProjectTaskBoard
     from orchestration.container_orchestrator import ContainerOrchestrator
 
@@ -623,41 +754,22 @@ async def test_gated_task_graph_waits_before_consensus_or_scaffold_start(
     running = asyncio.create_task(
         orchestrator._execute_task_graph(graph, agent_configs, {}),
     )
-    gate_wait = asyncio.create_task(orchestrator.sse.gate_emitted.wait())
-    consensus_wait = asyncio.create_task(reached_consensus.wait())
     try:
-        await asyncio.wait(
-            {gate_wait, consensus_wait},
-            timeout=0.1,
-            return_when=asyncio.FIRST_COMPLETED,
+        await asyncio.wait_for(
+            reached_consensus.wait(), timeout=0.1,
         )
         assert not running.done(), (
             running.exception() if running.done() else None
         )
         assert calls == {
-            "consensus": 0, "start_agent": 0, "execute_node": 0,
+            "consensus": 1, "start_agent": 0, "execute_node": 0,
         }
-        assert reached_consensus.is_set() is False
-        assert len(orchestrator.sse.requests) == 1
-        request_id = orchestrator.sse.requests[0][3]
-        assert orchestrator._resolve_round_preflight_reply({
-            "request_id": request_id,
-            "answer": "no",
-            "execution_round_id": "round-a",
-            "question_digest": orchestrator._round_preflight_gate[
-                "question_digest"
-            ],
-        }) is True
-        assert await running == []
-        assert calls == {
-            "consensus": 0, "start_agent": 0, "execute_node": 0,
-        }
+        assert orchestrator.sse.requests == []
     finally:
-        for wait_task in (gate_wait, consensus_wait, running):
-            if not wait_task.done():
-                wait_task.cancel()
+        if not running.done():
+            running.cancel()
         await asyncio.gather(
-            gate_wait, consensus_wait, running, return_exceptions=True,
+            running, return_exceptions=True,
         )
 
 

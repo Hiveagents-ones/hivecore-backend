@@ -871,6 +871,7 @@ async def _execute_a2a_async(
                 "tenant_id": tenant_id,
                 "project_id": project_id,
                 "conversation_id": conversation_id,
+                "requirement": execution_round.requirement_text or "",
                 "backend_api_url": backend_api_url,
                 "backend_auth_token": backend_auth_token,
                 "llm_config": _get_llm_config(project),
