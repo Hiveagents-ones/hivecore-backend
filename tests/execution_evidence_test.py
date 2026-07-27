@@ -349,3 +349,31 @@ def test_rules_recap_unchanged_without_notice():
     task = {"task_id": "t1", "description": "普通任务"}
     out = _append_rules_recap(task, "")
     assert "用户确认要求" not in out["description"]
+
+
+# ---------------------------------------------------------------------------
+# user-gate MCP registration (project 800 r1-r4 root cause)
+# ---------------------------------------------------------------------------
+
+def test_eci_launcher_injects_agent_id_env():
+    """AGENT_ID must reach the sidecar or the confirmation tool vanishes."""
+    import inspect
+    from orchestration import eci_launcher
+
+    src = inspect.getsource(eci_launcher)
+    assert '("AGENT_ID", agent_id)' in src, (
+        "AGENT_ID env injection missing — user-gate MCP will not register"
+    )
+
+
+def test_claude_runner_gate_falls_back_to_agent_role():
+    """The bundled runner must register user-gate from AGENT_ROLE too."""
+    from pathlib import Path
+
+    runner_src = Path(
+        "/Users/prayer/yiju/deploy/agent/claude_runner.py"
+    ).read_text(encoding="utf-8")
+    assert 'os.environ.get("AGENT_ROLE")' in runner_src
+    idx = runner_src.index("_ug_agent_id")
+    window = runner_src[idx:idx + 400]
+    assert "AGENT_ID" in window and "AGENT_ROLE" in window
