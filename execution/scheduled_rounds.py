@@ -271,6 +271,11 @@ def _fire(sched, now) -> None:
         total_requirements=1,
     )
 
+    # _fire runs inside _dispatch_one's transaction: pin the lifecycle to
+    # this pending round before the worker is enqueued.
+    sched.project.latest_execution_round_id = str(execution_round.id)
+    sched.project.save(update_fields=["latest_execution_round_id"])
+
     execute_project_a2a.apply_async(args=[str(execution_round.id)])
 
     sched.last_round_id = str(execution_round.id)

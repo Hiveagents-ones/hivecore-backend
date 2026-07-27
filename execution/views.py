@@ -937,28 +937,32 @@ class ProjectExecuteView(APIView):
         last_round = ExecutionRound.objects.filter(project=project).order_by('-round_number').first()
         next_round_number = (last_round.round_number + 1) if last_round else 1
 
-        # Create execution round
-        execution_round = ExecutionRound.objects.create(
-            tenant=tenant,
-            project=project,
-            round_number=next_round_number,
-            requirement_text=data['requirement'],
-            options={
-                'max_rounds': data['max_rounds'],
-                'parallel': data['parallel'],
-                'pr_mode': data['pr_mode'],
-                'skip_validation': data['skip_validation'],
-                'edit_mode': data['edit_mode'],
-            },
-            status='pending',
-        )
+        # Persist the round, its progress, and the lifecycle pointer as one
+        # unit before any worker can observe or start the new execution.
+        with transaction.atomic():
+            execution_round = ExecutionRound.objects.create(
+                tenant=tenant,
+                project=project,
+                round_number=next_round_number,
+                requirement_text=data['requirement'],
+                options={
+                    'max_rounds': data['max_rounds'],
+                    'parallel': data['parallel'],
+                    'pr_mode': data['pr_mode'],
+                    'skip_validation': data['skip_validation'],
+                    'edit_mode': data['edit_mode'],
+                },
+                status='pending',
+            )
 
-        # Create progress tracker
-        ExecutionProgress.objects.create(
-            execution_round=execution_round,
-            current_phase='queued',
-            total_requirements=1,  # Will be updated during execution
-        )
+            ExecutionProgress.objects.create(
+                execution_round=execution_round,
+                current_phase='queued',
+                total_requirements=1,  # Will be updated during execution
+            )
+
+            project.latest_execution_round_id = str(execution_round.id)
+            project.save(update_fields=['latest_execution_round_id'])
 
         # Auto-create team members if project doesn't have any
         self._ensure_team_members(project)
