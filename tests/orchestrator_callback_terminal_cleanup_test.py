@@ -110,3 +110,116 @@ def test_failed_terminal_callback_cleans_up_without_reprocessing(
             "content",
         )
     ) == [("existing.txt", "must remain unchanged")]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("error_message", "history"),
+    [
+        ("用户拒绝了执行前确认", []),
+        (
+            "legacy failure text",
+            [
+                {
+                    "scope": "round_preflight",
+                    "state": "rejected",
+                    "answer": "no",
+                    "request_id": "req-preflight-no",
+                },
+            ],
+        ),
+    ],
+    ids=("error-message", "durable-gate-history"),
+)
+def test_rejected_round_preflight_forces_cleanup_even_in_standby(
+    monkeypatch,
+    error_message,
+    history,
+):
+    """A preflight rejection has no delivery that standby can re-accept."""
+    tenant = Tenant.objects.create(
+        name="Rejected Preflight Tenant",
+        slug="rejected-preflight-tenant",
+    )
+    project = Project.objects.create(name="Rejected preflight", tenant=tenant)
+    execution_round = ExecutionRound.objects.create(
+        tenant=tenant,
+        project=project,
+        status="failed",
+        error_message=error_message,
+        ecs_context={
+            "container_group_id": "eci-rejected-preflight",
+            "user_gate_history": history,
+        },
+    )
+    monkeypatch.setenv("KEEP_FAILED_CONTAINER_MINUTES", "0")
+
+    with (
+        patch.object(
+            OrchestratorCallbackView,
+            "_container_in_standby",
+            return_value=True,
+        ) as standby_probe,
+        patch.object(
+            OrchestratorCallbackView,
+            "_delete_eci_container",
+        ) as delete_container,
+    ):
+        response = APIClient().post(
+            "/api/v1/execution/orchestrator-callback/",
+            {
+                "execution_round_id": str(execution_round.id),
+                "success": False,
+                "preview_ready": False,
+            },
+            format="json",
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored", "reason": "failed"}
+    standby_probe.assert_not_called()
+    delete_container.assert_called_once_with("eci-rejected-preflight")
+
+
+@pytest.mark.django_db
+def test_acceptance_failure_keeps_standby_for_reaccept(monkeypatch):
+    """A normal failed delivery remains available for acceptance retries."""
+    tenant = Tenant.objects.create(
+        name="Acceptance Retry Tenant",
+        slug="acceptance-retry-tenant",
+    )
+    project = Project.objects.create(name="Acceptance retry", tenant=tenant)
+    execution_round = ExecutionRound.objects.create(
+        tenant=tenant,
+        project=project,
+        status="failed",
+        error_message="Acceptance score below threshold",
+        ecs_context={"container_group_id": "eci-acceptance-retry"},
+    )
+    monkeypatch.setenv("KEEP_FAILED_CONTAINER_MINUTES", "0")
+
+    with (
+        patch.object(
+            OrchestratorCallbackView,
+            "_container_in_standby",
+            return_value=True,
+        ) as standby_probe,
+        patch.object(
+            OrchestratorCallbackView,
+            "_delete_eci_container",
+        ) as delete_container,
+    ):
+        response = APIClient().post(
+            "/api/v1/execution/orchestrator-callback/",
+            {
+                "execution_round_id": str(execution_round.id),
+                "success": False,
+                "preview_ready": False,
+            },
+            format="json",
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored", "reason": "failed"}
+    standby_probe.assert_called_once_with(execution_round.ecs_context)
+    delete_container.assert_not_called()

@@ -2556,6 +2556,7 @@ class OrchestratorCallbackView(APIView):
             if execution_round.status == "failed" and not preview_ready:
                 self._cleanup_failed_container(
                     execution_round.ecs_context or {},
+                    force=self._is_round_preflight_rejected(execution_round),
                 )
             logger.info(
                 "[OrchestratorCallback] Already %s, ignoring: %s",
@@ -2675,7 +2676,36 @@ class OrchestratorCallbackView(APIView):
         )
         return Response({"status": "ok"})
 
-    def _cleanup_failed_container(self, ecs_context: dict) -> None:
+    @staticmethod
+    def _is_round_preflight_rejected(execution_round) -> bool:
+        """Return whether the round ended before any executable work began."""
+        if execution_round.error_message == "用户拒绝了执行前确认":
+            return True
+
+        history = (execution_round.ecs_context or {}).get(
+            "user_gate_history",
+            [],
+        )
+        if not isinstance(history, list):
+            return False
+        for entry in reversed(history):
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("scope") != "round_preflight":
+                continue
+            return (
+                entry.get("state") == "rejected"
+                or str(entry.get("answer", "")).strip().lower()
+                not in ("", "yes")
+            )
+        return False
+
+    def _cleanup_failed_container(
+        self,
+        ecs_context: dict,
+        *,
+        force: bool = False,
+    ) -> None:
         """Best-effort cleanup for a failed round's container.
 
         This operation is intentionally retryable: duplicate terminal
@@ -2690,8 +2720,10 @@ class OrchestratorCallbackView(APIView):
             return
 
         # Skip delete if container is in standby (KEEP_ALIVE=1) — lets
-        # POST /re-accept work on failed rounds.
-        if self._container_in_standby(ecs_context):
+        # POST /re-accept work on failed deliveries.  A rejected round-entry
+        # preflight never produced a delivery, so its standby has nothing to
+        # re-accept and must be removed.
+        if not force and self._container_in_standby(ecs_context):
             logger.info(
                 "[OrchestratorCallback] Container %s in standby, "
                 "skipping delete (POST /shutdown to exit)",
