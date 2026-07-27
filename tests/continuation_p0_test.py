@@ -571,3 +571,29 @@ def test_continuation_round_keeps_passed_requirements_out_of_scope():
     # work set = the genuinely new requirement + the failed one
     assert Requirement.objects.filter(
         conversation=conv, status="active").count() == 2
+
+
+@pytest.mark.django_db
+def test_continuation_falls_back_when_work_set_would_be_empty():
+    """Editing an already-delivered feature must not run an empty round."""
+    from api.models import Conversation, Project, Requirement
+    from execution.models import ExecutionRound
+    from orchestration.tasks import _reset_requirements_for_round
+    from tenants.models import Tenant
+
+    t = Tenant.objects.create(name="t", slug="req-reset-empty")
+    conv = Conversation.objects.create()
+    p = Project.objects.create(name="p", tenant=t, main_conversation=conv)
+    ExecutionRound.objects.create(
+        project=p, tenant=t, round_number=1, status="completed",
+    )
+    # Everything delivered; the new ask edits an existing feature and
+    # creates no new row.
+    Requirement.objects.create(conversation=conv, content="a", status="passed")
+    Requirement.objects.create(conversation=conv, content="b", status="passed")
+
+    n = _reset_requirements_for_round(p, Requirement, ExecutionRound)
+
+    assert n == 2
+    assert Requirement.objects.filter(
+        conversation=conv, status="active").count() == 2
