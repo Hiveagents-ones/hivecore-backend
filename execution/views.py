@@ -964,8 +964,10 @@ class ProjectExecuteView(APIView):
             project.latest_execution_round_id = str(execution_round.id)
             project.save(update_fields=['latest_execution_round_id'])
 
-        # Auto-create team members if project doesn't have any
-        self._ensure_team_members(project)
+            # Team initialization is part of launch preparation. If it fails,
+            # roll back the pending round and pointer so a retry is not
+            # blocked.
+            self._ensure_team_members(project)
 
         # Try Celery first, fallback to thread execution
         task_id = None
@@ -1007,7 +1009,7 @@ class ProjectExecuteView(APIView):
                 """Run A2A execution in a background thread (no Celery)."""
                 import asyncio
                 try:
-                    from orchestration.tasks import _execute_project_a2a_async
+                    from orchestration.tasks import _execute_a2a_async
 
                     class _FakeCeleryTask:
                         class request:
@@ -1017,7 +1019,7 @@ class ProjectExecuteView(APIView):
                     asyncio.set_event_loop(loop)
                     try:
                         loop.run_until_complete(
-                            _execute_project_a2a_async(
+                            _execute_a2a_async(
                                 str(execution_round.id), _FakeCeleryTask()
                             )
                         )

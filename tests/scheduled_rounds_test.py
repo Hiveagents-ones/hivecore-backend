@@ -59,7 +59,7 @@ def _make_round(tenant, project, number, status):
     )
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_due_schedule_fires_and_advances():
     from execution.models import ExecutionProgress, ExecutionRound
 
@@ -183,7 +183,7 @@ def test_in_flight_round_skips_but_advances():
     assert sched.next_run_at > original_next
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_failed_previous_increments_failures_then_fires():
     from execution.models import ExecutionRound
 
@@ -234,7 +234,7 @@ def test_reaching_max_failures_pauses_without_firing():
     assert ExecutionRound.objects.filter(project=p).count() == 1
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_completed_previous_resets_failure_streak():
     t = _make_tenant("sr-reset")
     p = _make_project(t)

@@ -229,8 +229,10 @@ def _fire(sched, now) -> None:
     """Create + launch a new ExecutionRound for the schedule.
 
     Mirrors ``ProjectExecuteView.post`` — creates the round, its
-    progress tracker, and queues ``execute_project_a2a`` — then records
-    ``last_round_id`` and advances ``next_run_at``.
+    progress tracker, and records ``last_round_id`` before queuing
+    ``execute_project_a2a`` after the surrounding transaction commits.
+    If broker delivery fails after commit, the round is marked failed and
+    the exception is re-raised so dispatcher error statistics stay accurate.
 
     Args:
         sched (`ScheduledRound`):
@@ -238,6 +240,7 @@ def _fire(sched, now) -> None:
         now (`datetime`):
             The dispatch cycle's reference time.
     """
+    from django.db import transaction
     from orchestration.tasks import execute_project_a2a
 
     from .models import ExecutionProgress, ExecutionRound
@@ -276,7 +279,17 @@ def _fire(sched, now) -> None:
     sched.project.latest_execution_round_id = str(execution_round.id)
     sched.project.save(update_fields=["latest_execution_round_id"])
 
-    execute_project_a2a.apply_async(args=[str(execution_round.id)])
+    def _enqueue_after_commit() -> None:
+        try:
+            execute_project_a2a.apply_async(args=[str(execution_round.id)])
+        except Exception as exc:
+            execution_round.fail(
+                "Scheduled execution enqueue failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            raise
+
+    transaction.on_commit(_enqueue_after_commit)
 
     sched.last_round_id = str(execution_round.id)
     _advance(sched, now)
