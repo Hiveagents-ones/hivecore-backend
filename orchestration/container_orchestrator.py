@@ -368,7 +368,22 @@ def _confirmation_notice_for(requirement_text: str) -> str:
     )
 
 
-def _append_rules_recap(task: dict, confirmation_notice: str = "") -> dict:
+def _confirmation_question_for(requirement_text: str) -> str:
+    """Build the deterministic preflight question for a gated round."""
+    requirement_text = (requirement_text or "").strip()
+    if not requirement_text or not _confirmation_notice_for(requirement_text):
+        return ""
+    return (
+        "请确认是否允许团队按以下要求实施；确认前不会修改代码：\n"
+        f"{requirement_text[:1500]}"
+    )
+
+
+def _append_rules_recap(
+    task: dict,
+    confirmation_notice: str = "",
+    confirmation_question: str = "",
+) -> dict:
     """v107.1 C — append blocking-rules recap to task.description.
 
     Only appended if not already present (idempotent; safe against
@@ -394,12 +409,18 @@ def _append_rules_recap(task: dict, confirmation_notice: str = "") -> dict:
     if str(meta.get("plan_critique_critic", "")).lower() == "true":
         return task
     desc = task.get("description") or ""
-    if "BLOCKING（再次提醒）" in desc:
-        return task
-    new_desc = desc + _TASK_RULES_RECAP
+    new_desc = desc
+    if "BLOCKING（再次提醒）" not in new_desc:
+        new_desc += _TASK_RULES_RECAP
     if confirmation_notice and "用户确认要求（平台强制" not in new_desc:
         new_desc += confirmation_notice
-    return {**task, "description": new_desc}
+    new_task = {**task, "description": new_desc}
+    if confirmation_notice and confirmation_question:
+        new_meta = dict(meta)
+        new_meta["user_gate_preflight_required"] = "true"
+        new_meta["user_gate_preflight_question"] = confirmation_question
+        new_task["metadata"] = new_meta
+    return new_task
 
 
 # ── v126 T7: plan-critique integration helpers ──────────────────────
@@ -4221,6 +4242,7 @@ class _A2AExecutor:
         # P4 confirmation broadcast text, injected by ContainerOrchestrator
         # (this class has no requirement of its own).
         self.confirmation_notice = ""
+        self.confirmation_question = ""
         self._httpx_clients: dict[str, Any] = {}
         # Board task description cache.  start artifact carries the
         # description but the complete artifact only has board_task_id;
@@ -4447,7 +4469,10 @@ class _A2AExecutor:
             Updated board state dict, or None on failure.
         """
         tasks = [
-            _append_rules_recap(t, self.confirmation_notice) for t in tasks
+            _append_rules_recap(
+                t, self.confirmation_notice, self.confirmation_question,
+            )
+            for t in tasks
         ]
         client = await self._get_http_client(agent_url)
         try:
@@ -4561,7 +4586,10 @@ class _A2AExecutor:
             Insert result dict, or None on failure.
         """
         tasks = [
-            _append_rules_recap(t, self.confirmation_notice) for t in tasks
+            _append_rules_recap(
+                t, self.confirmation_notice, self.confirmation_question,
+            )
+            for t in tasks
         ]
         client = await self._get_http_client(agent_url)
         try:
@@ -6080,6 +6108,9 @@ class ContainerOrchestrator:
         self.executor.confirmation_notice = _confirmation_notice_for(
             getattr(self, "requirement", "") or "",
         )
+        self.executor.confirmation_question = _confirmation_question_for(
+            getattr(self, "requirement", "") or "",
+        )
         self.executor._on_board_task_status_change = self._dual_write_board_task_status
         # Wire v117-B2 reconnect repush (method lives here, fires in the
         # executor's streaming-reconnect path).
@@ -6724,6 +6755,9 @@ class ContainerOrchestrator:
         # Refresh the P4 confirmation broadcast for the new requirement.
         try:
             self.executor.confirmation_notice = _confirmation_notice_for(
+                self.requirement or "",
+            )
+            self.executor.confirmation_question = _confirmation_question_for(
                 self.requirement or "",
             )
         except Exception:

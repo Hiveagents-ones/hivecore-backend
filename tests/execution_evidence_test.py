@@ -333,14 +333,19 @@ def test_confirmation_notice_empty_for_plain_requirements():
 def test_rules_recap_broadcasts_notice_to_tasks():
     from orchestration.container_orchestrator import (
         _append_rules_recap, _confirmation_notice_for,
+        _confirmation_question_for,
     )
-    notice = _confirmation_notice_for("公告上线前必须向我确认后再实施")
+    requirement = "公告改为「七夕限定」,上线前必须向我确认后再实施"
+    notice = _confirmation_notice_for(requirement)
+    question = _confirmation_question_for(requirement)
     task = {"task_id": "t1", "description": "改公告条组件"}
-    out = _append_rules_recap(task, notice)
+    out = _append_rules_recap(task, notice, question)
     assert "用户确认要求（平台强制" in out["description"]
     assert "BLOCKING（再次提醒）" in out["description"]
+    assert out["metadata"]["user_gate_preflight_required"] == "true"
+    assert "七夕限定" in out["metadata"]["user_gate_preflight_question"]
     # Idempotent on re-push.
-    again = _append_rules_recap(out, notice)
+    again = _append_rules_recap(out, notice, question)
     assert again["description"].count("用户确认要求（平台强制") == 1
 
 
@@ -349,6 +354,20 @@ def test_rules_recap_unchanged_without_notice():
     task = {"task_id": "t1", "description": "普通任务"}
     out = _append_rules_recap(task, "")
     assert "用户确认要求" not in out["description"]
+    assert "user_gate_preflight_required" not in out.get("metadata", {})
+
+
+def test_confirmation_question_contains_full_requested_change():
+    from orchestration.container_orchestrator import _confirmation_question_for
+
+    requirement = (
+        "请把文案改为「七夕限定：双人拿铁第二杯半价，仅限本周！」。"
+        "在修改前必须使用 request_confirmation 向我确认。"
+    )
+    question = _confirmation_question_for(requirement)
+    assert "七夕限定：双人拿铁第二杯半价，仅限本周！" in question
+    assert "确认前不会修改代码" in question
+    assert _confirmation_question_for("普通页面优化") == ""
 
 
 # ---------------------------------------------------------------------------
@@ -387,11 +406,13 @@ def test_a2a_executor_carries_injected_confirmation_notice():
 
     src = inspect.getsource(co)
     # push sites must consume the injected attribute
-    assert src.count("_append_rules_recap(t, self.confirmation_notice)") == 2
+    assert src.count("self.confirmation_notice, self.confirmation_question") == 2
     # executor declares the attribute
     exec_src = inspect.getsource(co._A2AExecutor)
     assert "self.confirmation_notice = \"\"" in exec_src
+    assert "self.confirmation_question = \"\"" in exec_src
     # orchestrator injects it (construction + requirement refresh)
     assert src.count("self.executor.confirmation_notice = ") == 2
+    assert src.count("self.executor.confirmation_question = ") == 2
     # and the old silent-noop pattern is gone
     assert 'getattr(self, "requirement", "") or "",\n        )\n        tasks' not in src
