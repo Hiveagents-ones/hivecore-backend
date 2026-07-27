@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Execution models for tracking project execution state."""
+import hashlib
 import uuid
 from decimal import Decimal
 
@@ -222,8 +223,18 @@ class ExecutionRound(TenantModelMixin):
         update_fields = ['status', 'updated_at']
         if gate:
             ctx = dict(self.ecs_context or {})
+            question = str(gate.get('question', ''))[:2000]
+            question_digest = str(gate.get('question_digest', '')).strip()
+            if not question_digest:
+                question_digest = hashlib.sha256(
+                    question.encode('utf-8')
+                ).hexdigest()
             ctx['user_gate'] = {
-                'question': str(gate.get('question', ''))[:2000],
+                'execution_round_id': str(self.id),
+                'scope': str(gate.get('scope', 'task_runtime'))[:64],
+                'state': 'pending',
+                'question': question,
+                'question_digest': question_digest,
                 'agent_id': str(gate.get('agent_id', ''))[:100],
                 'task_id': str(gate.get('task_id', ''))[:100],
                 'request_id': str(gate.get('request_id', ''))[:100],
@@ -294,6 +305,29 @@ class ExecutionRound(TenantModelMixin):
             update_fields.append('ecs_context')
         self.save(update_fields=update_fields)
         self._sync_project_snapshot()
+
+    def record_user_gate_reply(self, answer: str) -> dict:
+        """Persist one immutable reply for the current active user gate.
+
+        The caller is responsible for holding the row lock and verifying the
+        request identity.  Keeping the history in ``ecs_context`` avoids a
+        migration while preserving evidence for acceptance.
+        """
+        ctx = dict(self.ecs_context or {})
+        gate = dict(ctx.get('user_gate') or {})
+        entry = {
+            **gate,
+            'event': 'replied',
+            'state': 'approved' if answer == 'yes' else 'rejected',
+            'answer': answer,
+            'replied_at': timezone.now().isoformat(),
+        }
+        history = list(ctx.get('user_gate_history') or [])
+        history.append(entry)
+        ctx['user_gate_history'] = history
+        self.ecs_context = ctx
+        self.save(update_fields=['ecs_context', 'updated_at'])
+        return entry
 
     def update_stats(self, tokens=0, cost=0, llm_calls=0):
         """Update aggregated stats."""

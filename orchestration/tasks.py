@@ -4007,6 +4007,12 @@ def _build_agent_base_env(
         "CLAUDE_CODE_TASK_TIMEOUT", "",
     )
     agent_base_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    # Sidecars validate deterministic confirmation tokens against their
+    # own round id; omitting this would make the binding optional.
+    if env_dict.get("EXECUTION_ROUND_ID"):
+        agent_base_env["EXECUTION_ROUND_ID"] = env_dict[
+            "EXECUTION_ROUND_ID"
+        ]
     # Cap Node.js heap to 4 GB so bundler runs (vite/webpack/rollup)
     # don't swing wildly into OOM; leaves the rest of the 8 GiB for
     # native fs/io and child processes. Language-agnostic: Python/

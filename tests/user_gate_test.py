@@ -78,6 +78,12 @@ def _viewset_for(er, tenant):
 @pytest.mark.django_db
 def test_user_gate_reply_publishes_and_resumes():
     _t, _p, er = _make_round("ug-reply", status="waiting_user")
+    er.mark_waiting_user(gate={
+        "question": "允许发布吗？",
+        "agent_id": "orchestrator",
+        "task_id": "round-preflight",
+        "request_id": "req-1",
+    })
     view, _req = _viewset_for(er, _t)
 
     factory = APIRequestFactory()
@@ -200,6 +206,170 @@ def test_mark_waiting_user_idempotent():
     drf_request = _json_request(raw)
     resp = MarkWaitingUserView().post(drf_request, pk=str(er.id))
     assert resp.data.get("note") == "already_waiting"
+
+
+@pytest.mark.django_db
+def test_mark_waiting_same_request_preserves_active_gate():
+    _t, _p, er = _make_round("ug-mark-same")
+    factory = APIRequestFactory()
+    payload = {
+        "question": "允许发布吗？", "agent_id": "orchestrator",
+        "task_id": "round-preflight", "request_id": "req-old",
+    }
+    first = MarkWaitingUserView().post(
+        _json_request(factory.post("/internal", payload, format="json")),
+        pk=str(er.id),
+    )
+    assert first.status_code == 200
+    er.refresh_from_db()
+    requested_at = er.ecs_context["user_gate"]["requested_at"]
+
+    second = MarkWaitingUserView().post(
+        _json_request(factory.post("/internal", payload, format="json")),
+        pk=str(er.id),
+    )
+    assert second.status_code == 200
+    er.refresh_from_db()
+    assert er.ecs_context["user_gate"]["request_id"] == "req-old"
+    assert er.ecs_context["user_gate"]["requested_at"] == requested_at
+
+
+@pytest.mark.django_db
+def test_mark_waiting_same_runtime_request_without_digest_is_idempotent():
+    _t, _p, er = _make_round("ug-mark-runtime-idempotent")
+    factory = APIRequestFactory()
+    payload = {
+        "question": "继续执行吗？", "agent_id": "agent-a",
+        "task_id": "task-a", "request_id": "runtime-same",
+    }
+    first = MarkWaitingUserView().post(
+        _json_request(factory.post("/internal", payload, format="json")),
+        pk=str(er.id),
+    )
+    second = MarkWaitingUserView().post(
+        _json_request(factory.post("/internal", payload, format="json")),
+        pk=str(er.id),
+    )
+    assert first.status_code == second.status_code == 200
+    assert second.data["note"] == "idempotent"
+
+
+@pytest.mark.django_db
+def test_mark_waiting_rejects_second_active_request_without_overwrite():
+    _t, _p, er = _make_round("ug-mark-conflict")
+    factory = APIRequestFactory()
+    old = {
+        "question": "允许发布吗？", "agent_id": "orchestrator",
+        "task_id": "round-preflight", "request_id": "req-old",
+    }
+    new = {**old, "request_id": "req-new"}
+    MarkWaitingUserView().post(
+        _json_request(factory.post("/internal", old, format="json")),
+        pk=str(er.id),
+    )
+    response = MarkWaitingUserView().post(
+        _json_request(factory.post("/internal", new, format="json")),
+        pk=str(er.id),
+    )
+    assert response.status_code == 409
+    er.refresh_from_db()
+    assert er.ecs_context["user_gate"]["request_id"] == "req-old"
+
+
+@pytest.mark.django_db
+def test_mark_waiting_rejects_same_request_with_different_digest():
+    _t, _p, er = _make_round("ug-mark-same-request-conflict")
+    factory = APIRequestFactory()
+    original = {
+        "question": "允许发布吗？", "agent_id": "orchestrator",
+        "task_id": "round-preflight", "request_id": "req-same",
+        "scope": "round_preflight", "question_digest": "digest-old",
+    }
+    altered = {**original, "question_digest": "digest-new"}
+    MarkWaitingUserView().post(
+        _json_request(factory.post("/internal", original, format="json")),
+        pk=str(er.id),
+    )
+    response = MarkWaitingUserView().post(
+        _json_request(factory.post("/internal", altered, format="json")),
+        pk=str(er.id),
+    )
+    assert response.status_code == 409
+    er.refresh_from_db()
+    assert er.ecs_context["user_gate"]["question_digest"] == "digest-old"
+
+
+@pytest.mark.django_db
+def test_matching_round_preflight_no_records_evidence_without_resuming_workers():
+    _t, _p, er = _make_round("ug-preflight-no", status="waiting_user")
+    er.mark_waiting_user(gate={
+        "question": "允许发布吗？", "agent_id": "orchestrator",
+        "task_id": "round-preflight", "request_id": "req-no",
+        "scope": "round_preflight",
+    })
+    view, _req = _viewset_for(er, _t)
+    factory = APIRequestFactory()
+    raw = factory.post("/reply", {"answer": "no", "request_id": "req-no"}, format="json")
+    req = _json_request(raw)
+    req.user = view.request.user
+    req.tenant = _t
+    view.request = req
+    with mock.patch("observability.pubsub.publish_event") as publish:
+        response = view.user_gate_reply(req, pk=str(er.id))
+    assert response.status_code == 200
+    publish.assert_called_once()
+    er.refresh_from_db()
+    assert er.status == "failed"
+    assert er.ecs_context["user_gate_history"][0]["answer"] == "no"
+
+
+@pytest.mark.django_db
+def test_user_gate_reply_requires_matching_request_without_side_effects():
+    _t, _p, er = _make_round("ug-reply-stale", status="waiting_user")
+    er.mark_waiting_user(gate={
+        "question": "允许发布吗？", "agent_id": "orchestrator",
+        "task_id": "round-preflight", "request_id": "req-old",
+    })
+    view, _req = _viewset_for(er, _t)
+    factory = APIRequestFactory()
+
+    for payload in ({"answer": "yes"}, {"answer": "yes", "request_id": "req-new"}):
+        raw = factory.post("/reply", payload, format="json")
+        req = _json_request(raw)
+        req.user = view.request.user
+        req.tenant = _t
+        view.request = req
+        with mock.patch("observability.pubsub.publish_event") as publish:
+            response = view.user_gate_reply(req, pk=str(er.id))
+        assert response.status_code == 409
+        publish.assert_not_called()
+        er.refresh_from_db()
+        assert er.status == "waiting_user"
+
+
+@pytest.mark.django_db
+def test_matching_yes_reply_is_idempotent_and_records_one_history_entry():
+    _t, _p, er = _make_round("ug-reply-idempotent", status="waiting_user")
+    er.mark_waiting_user(gate={
+        "question": "允许发布吗？", "agent_id": "orchestrator",
+        "task_id": "round-preflight", "request_id": "req-one",
+    })
+    view, _req = _viewset_for(er, _t)
+    factory = APIRequestFactory()
+    payload = {"answer": "YES", "request_id": "req-one"}
+    for _ in range(2):
+        raw = factory.post("/reply", payload, format="json")
+        req = _json_request(raw)
+        req.user = view.request.user
+        req.tenant = _t
+        view.request = req
+        with mock.patch("observability.pubsub.publish_event"):
+            response = view.user_gate_reply(req, pk=str(er.id))
+        assert response.status_code == 200
+    er.refresh_from_db()
+    history = er.ecs_context["user_gate_history"]
+    assert len(history) == 1
+    assert history[0]["answer"] == "yes"
 
 
 @pytest.mark.django_db

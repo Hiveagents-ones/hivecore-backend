@@ -2175,6 +2175,7 @@ class AcceptanceValidator:
         current_inner_round: int = 1,
     ) -> None:
         self.config = config
+        self.execution_round_id = str(config.get("execution_round_id", ""))
         self.workspace = workspace
         self.sse = sse
         self.task_board = task_board
@@ -7427,21 +7428,50 @@ const {{ chromium }} = require('playwright');
         gate_log = self._load_user_gate_log()
         requested = [e for e in gate_log if e.get("event") == "requested"]
         replied = [e for e in gate_log if e.get("event") == "replied"]
+        # A confirmation is evidence only when one request and one positive
+        # reply carry the same round/request/question identity.  Older logs
+        # without the identity fields are intentionally not accepted: a
+        # naked `replied` record cannot prove this round was approved.
+        active_round_id = str(getattr(self, "execution_round_id", ""))
+        requested_keys = {
+            (
+                str(entry.get("execution_round_id", "")),
+                str(entry.get("request_id", "")),
+                str(entry.get("question_digest", "")),
+            )
+            for entry in requested
+            if entry.get("execution_round_id")
+            and entry.get("request_id")
+            and entry.get("question_digest")
+        }
+        matching_yes = [
+            entry for entry in replied
+            if str(entry.get("answer", "")).strip().lower() == "yes"
+            and (
+                str(entry.get("execution_round_id", "")),
+                str(entry.get("request_id", "")),
+                str(entry.get("question_digest", "")),
+            ) in requested_keys
+            and (
+                not active_round_id
+                or str(entry.get("execution_round_id", "")) == active_round_id
+            )
+        ]
         # Deterministic circuit-breaker set: confirmation-demanding reqs
         # with no user reply on record. Consumed by the final verdict —
         # these can NOT be averaged away by an otherwise-high score
         # (round 800-2: 98% overall shipped an unconfirmed publish).
-        self._confirmation_unmet = [] if replied else list(flagged)
+        self._confirmation_unmet = [] if matching_yes else list(flagged)
         lines = [
             "\n## 用户确认流程核查（机械检测，确定性事实）\n",
             f"以下需求的文本明确要求【先经用户确认再实施】：{', '.join(flagged)}\n",
         ]
-        if replied:
+        if matching_yes:
             lines.append(
                 f"本轮确认记录：发起 {len(requested)} 次，用户回复 "
-                f"{len(replied)} 次——"
+                f"{len(matching_yes)} 次——"
             )
-            for e in replied[:5]:
+            for e in matching_yes[:5]:
                 lines.append(
                     f"  - {e.get('request_id')}: 用户回复 "
                     f"{e.get('answer')!r}"

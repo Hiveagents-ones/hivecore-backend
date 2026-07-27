@@ -52,6 +52,12 @@ class TestCodeBundlePropagation:
         env = _build_agent_base_env({}, {})
         assert "CODE_BUNDLE_URL" not in env
 
+    def test_execution_round_id_propagates_to_sidecars(self, clean_env):
+        env = _build_agent_base_env(
+            {"EXECUTION_ROUND_ID": "round-bound-token"}, {},
+        )
+        assert env["EXECUTION_ROUND_ID"] == "round-bound-token"
+
 
 class TestLlmOverridePrecedence:
     def test_project_llm_config_wins_over_env_dict(self, clean_env):

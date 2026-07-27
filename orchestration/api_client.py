@@ -309,7 +309,9 @@ class HiveCoreAPIClient:
         task_id: str = "",
         request_id: str = "",
         question: str = "",
-    ) -> None:
+        scope: str = "task_runtime",
+        question_digest: str = "",
+    ) -> dict | None:
         """Mark an execution round as ``waiting_user`` (P3 user-gate).
 
         Called by the ContainerOrchestrator's user-gate scanner when an
@@ -324,13 +326,15 @@ class HiveCoreAPIClient:
             question: The question surfaced to the user (audit only).
         """
         try:
-            await self._post(
+            return await self._post(
                 f"/api/v1/execution/rounds/{round_id}/mark-waiting-user/",
                 {
                     "agent_id": agent_id,
                     "task_id": task_id,
                     "request_id": request_id,
                     "question": question,
+                    "scope": scope,
+                    "question_digest": question_digest,
                 },
             )
         except Exception:
@@ -338,6 +342,7 @@ class HiveCoreAPIClient:
                 "Failed to mark round %s waiting_user", round_id,
                 exc_info=True,
             )
+            return None
 
     async def save_continuation_key(
         self, round_id: str, continuation_s3_key: str,

@@ -224,15 +224,50 @@ def test_confirmation_block_forces_fail_without_gate_log(tmp_path):
 
 def test_confirmation_block_relaxes_when_user_replied(tmp_path):
     v = _validator_with_shared(tmp_path)
+    v.execution_round_id = "round-1"
     _write_gate_log(tmp_path, [
-        {"event": "requested", "request_id": "r1", "question": "文案OK?"},
-        {"event": "replied", "request_id": "r1", "answer": "yes"},
+        {"event": "requested", "execution_round_id": "round-1", "request_id": "r1", "question_digest": "q1", "question": "文案OK?"},
+        {"event": "replied", "execution_round_id": "round-1", "request_id": "r1", "question_digest": "q1", "answer": "yes"},
     ])
     block = v._format_confirmation_flow_block(
         {"req-1": "上线前必须向我确认文案"},
     )
     assert "用户回复 1 次" in block
     assert "按内容质量正常判定" in block
+
+
+@pytest.mark.parametrize("entries", [
+    [
+        {"event": "requested", "execution_round_id": "round-a", "request_id": "r1", "question_digest": "q1"},
+        {"event": "replied", "execution_round_id": "round-a", "request_id": "r1", "question_digest": "q1", "answer": "no"},
+    ],
+    [{"event": "replied", "execution_round_id": "round-a", "request_id": "r1", "question_digest": "q1", "answer": "yes"}],
+    [
+        {"event": "requested", "execution_round_id": "round-a", "request_id": "r1", "question_digest": "q1"},
+        {"event": "replied", "execution_round_id": "round-b", "request_id": "r1", "question_digest": "q1", "answer": "yes"},
+    ],
+    [
+        {"event": "requested", "execution_round_id": "round-a", "request_id": "r1", "question_digest": "q1"},
+        {"event": "replied", "execution_round_id": "round-a", "request_id": "r2", "question_digest": "q1", "answer": "yes"},
+    ],
+])
+def test_confirmation_stays_unmet_without_matching_yes_pair(tmp_path, entries):
+    v = _validator_with_shared(tmp_path)
+    v.execution_round_id = "round-a"
+    _write_gate_log(tmp_path, entries)
+    v._format_confirmation_flow_block({"req-1": "上线前必须向我确认文案"})
+    assert v._confirmation_unmet == ["req-1"]
+
+
+def test_confirmation_relaxes_only_for_matching_yes_pair(tmp_path):
+    v = _validator_with_shared(tmp_path)
+    v.execution_round_id = "round-a"
+    _write_gate_log(tmp_path, [
+        {"event": "requested", "execution_round_id": "round-a", "request_id": "r1", "question_digest": "q1"},
+        {"event": "replied", "execution_round_id": "round-a", "request_id": "r1", "question_digest": "q1", "answer": "yes"},
+    ])
+    v._format_confirmation_flow_block({"req-1": "上线前必须向我确认文案"})
+    assert v._confirmation_unmet == []
 
 
 def test_confirmation_block_empty_without_flagged_reqs(tmp_path):

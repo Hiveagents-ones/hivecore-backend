@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """Views for execution app."""
+import hashlib
 import logging
 from decimal import Decimal
 
 from django.conf import settings
 from django.shortcuts import get_object_or_404
-from django.db import models
+from django.db import models, transaction
 
 from core._exceptions import BusinessError
 
@@ -57,6 +58,22 @@ from .serializers import (
     ExecutionProgressSerializer,
     ScheduledRoundSerializer,
 )
+
+
+def _normalize_user_gate_answer(answer) -> str:
+    """Normalize confirmation answers for the gate state machine."""
+    text = str(answer).strip()
+    if text.lower() in {
+        'yes', 'true', 'y', '1', 'confirm', 'approve', 'approved', 'ok',
+        '同意', '是', '确认', '好',
+    }:
+        return 'yes'
+    if text.lower() in {
+        'no', 'false', 'n', '0', 'reject', 'rejected', 'deny', 'cancel',
+        '拒绝', '否', '取消', '不',
+    }:
+        return 'no'
+    return text or 'no'
 
 
 def _read_patch_text(oss_key: str) -> str:
@@ -302,7 +319,7 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         POST /api/v1/execution/rounds/{id}/user-gate-reply/
         {
             "answer": "yes" | "no" | <free text>,
-            "request_id": "<the gate request id>",   # optional but recommended
+            "request_id": "<the gate request id>",   # required
             "agent_id": "<agent that asked>",         # optional
             "task_id": "<blocked task id>"            # optional
         }
@@ -312,42 +329,94 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         sidecar), then resumes the round from ``waiting_user`` to
         ``running``.
         """
-        round_obj = self.get_object()
-        if round_obj.status != 'waiting_user':
-            raise BusinessError(4070003, params={"current_status": round_obj.status})
-
         answer = request.data.get('answer')
         if answer is None:
             raise BusinessError(4990004, params={"field": "answer"})
 
-        request_id = request.data.get('request_id', '')
-        agent_id = request.data.get('agent_id', '')
-        task_id = request.data.get('task_id', '')
+        request_id = str(request.data.get('request_id', '')).strip()
+        round_snapshot = self.get_object()
+        if not request_id and round_snapshot.status != 'waiting_user':
+            raise BusinessError(
+                4070003,
+                params={'current_status': round_snapshot.status},
+            )
+        if not request_id:
+            return Response(
+                {'error': 'request_id is required'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        answer_str = _normalize_user_gate_answer(answer)
+        publish_data = None
+        with transaction.atomic():
+            # Source: execution/models.py:205 mark_waiting_user stores the
+            # active slot; this lock makes the compare-and-set transition
+            # atomic across concurrent replies and mark callbacks.
+            round_obj = ExecutionRound.objects.select_for_update().get(
+                id=round_snapshot.id,
+            )
+            ctx = dict(round_obj.ecs_context or {})
+            gate = dict(ctx.get('user_gate') or {})
+            history = list(ctx.get('user_gate_history') or [])
+            prior = next(
+                (
+                    entry for entry in history
+                    if entry.get('request_id') == request_id
+                ),
+                None,
+            )
+            if round_obj.status != 'waiting_user':
+                if prior and prior.get('answer') == answer_str:
+                    return Response({
+                        'id': str(round_obj.id),
+                        'status': round_obj.status,
+                        'request_id': request_id,
+                        'answer': answer_str,
+                        'idempotent': True,
+                    })
+                raise BusinessError(
+                    4070003, params={'current_status': round_obj.status},
+                )
+            if not gate or gate.get('state') != 'pending' or (
+                gate.get('request_id') != request_id
+            ):
+                return Response(
+                    {'error': 'request_id does not match active gate'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            entry = round_obj.record_user_gate_reply(answer_str)
+            publish_data = {
+                'execution_round_id': str(round_obj.id),
+                'agent_id': gate.get('agent_id', ''),
+                'task_id': gate.get('task_id', ''),
+                'request_id': request_id,
+                'answer': answer_str,
+                'question_digest': entry.get('question_digest', ''),
+                'scope': entry.get('scope', 'task_runtime'),
+            }
+            # Runtime gates resume their board. A rejected deterministic
+            # round gate is terminal, so no worker can start afterwards.
+            if (
+                gate.get('scope') == 'round_preflight'
+                and answer_str != 'yes'
+            ):
+                round_obj.fail('用户拒绝了执行前确认')
+            else:
+                round_obj.resume_from_waiting()
 
         from observability.pubsub import publish_event
         publish_event(
             tenant_id=str(round_obj.tenant_id or ''),
             event_type='user_gate_reply',
-            data={
-                'execution_round_id': str(round_obj.id),
-                'agent_id': agent_id,
-                'task_id': task_id,
-                'request_id': request_id,
-                'answer': answer,
-            },
+            data=publish_data,
             execution_round_id=str(round_obj.id),
         )
-
-        # Resume immediately: the sidecar board loop is still running the
-        # blocked task synchronously; forwarding the reply unblocks the MCP
-        # tool. Keeping the round in waiting_user would trip the stale sweep.
-        round_obj.resume_from_waiting()
 
         return Response({
             'id': str(round_obj.id),
             'status': round_obj.status,
             'request_id': request_id,
-            'answer': answer,
+            'answer': answer_str,
         })
 
     @extend_schema(tags=["执行"], summary="轮次 Agent 选择记录")
@@ -1994,30 +2063,71 @@ class MarkWaitingUserView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        if round_obj.status == 'waiting_user':
-            return Response({'status': 'waiting_user', 'note': 'already_waiting'})
-
-        if round_obj.status not in ('running', 'pending'):
-            logger.info(
-                "[MarkWaitingUser] Ignoring round %s in terminal/invalid "
-                "state %s", pk, round_obj.status,
-            )
-            return Response(
-                {'status': 'ignored', 'reason': round_obj.status},
-            )
-
-        round_obj.mark_waiting_user(gate={
+        gate = {
             'question': request.data.get('question', ''),
             'agent_id': request.data.get('agent_id', ''),
             'task_id': request.data.get('task_id', ''),
             'request_id': request.data.get('request_id', ''),
-        })
+            'scope': request.data.get('scope', 'task_runtime'),
+            'question_digest': request.data.get('question_digest', ''),
+        }
+        if not gate['question_digest']:
+            gate['question_digest'] = hashlib.sha256(
+                str(gate['question']).encode('utf-8')
+            ).hexdigest()
+        request_id = str(gate['request_id']).strip()
+        with transaction.atomic():
+            round_obj = ExecutionRound.objects.select_for_update().get(id=pk)
+            active = dict((round_obj.ecs_context or {}).get('user_gate') or {})
+            if not request_id:
+                if round_obj.status == 'waiting_user':
+                    return Response({
+                        'status': 'waiting_user', 'note': 'already_waiting',
+                        'gate': active,
+                    })
+                if round_obj.status not in ('running', 'pending'):
+                    return Response(
+                        {'status': 'ignored', 'reason': round_obj.status},
+                    )
+                return Response(
+                    {'error': 'request_id is required'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            if round_obj.status == 'waiting_user':
+                same_identity = (
+                    active.get('request_id') == request_id
+                    and active.get('scope') == gate['scope']
+                    and active.get('question_digest')
+                    == gate['question_digest']
+                    and active.get('execution_round_id') == str(round_obj.id)
+                )
+                if same_identity:
+                    return Response({
+                        'status': 'waiting_user', 'note': 'idempotent',
+                        'gate': active,
+                    })
+                return Response(
+                    {'error': 'another user gate is already active', 'gate': active},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            if round_obj.status not in ('running', 'pending'):
+                logger.info(
+                    "[MarkWaitingUser] Ignoring round %s in terminal/invalid "
+                    "state %s", pk, round_obj.status,
+                )
+                return Response(
+                    {'status': 'ignored', 'reason': round_obj.status},
+                )
+
+            round_obj.mark_waiting_user(gate=gate)
+            active = dict((round_obj.ecs_context or {}).get('user_gate') or {})
         logger.info(
             "[MarkWaitingUser] Round %s -> waiting_user (agent=%s, req=%s)",
             pk, request.data.get('agent_id', ''),
             request.data.get('request_id', ''),
         )
-        return Response({'status': 'waiting_user'})
+        return Response({'status': 'waiting_user', 'gate': active})
 
 
 @extend_schema(tags=["执行回调"], summary="落库续接快照 key", methods=["POST"])

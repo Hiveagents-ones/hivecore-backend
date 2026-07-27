@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -6117,6 +6118,13 @@ class ContainerOrchestrator:
         self.executor._repush_pending_on_reconnect = (
             self._v117_repush_pending_on_reconnect
         )
+        # Round-owned deterministic preflight state.  Unlike runtime user
+        # gates attached to a board task, this is created before any board
+        # is pushed/executed and is therefore the sole owner of an explicit
+        # requirement-level confirmation.
+        self._round_preflight_gate: dict[str, Any] | None = None
+        self._round_preflight_reply: asyncio.Future | None = None
+        self._round_preflight_result: asyncio.Future | None = None
 
         self._agent_instances: dict[str, Any] = {}
 
@@ -13951,19 +13959,41 @@ class ContainerOrchestrator:
                 "status": "pending",
             })
 
-        # Push to all agents
-        push_coros = []
-        for aid, task_list in agent_tasks_map.items():
+        # A requirement-level confirmation is owned by this orchestrator,
+        # before any board is pushed or executed.  The reply watcher must
+        # already be subscribed because there is deliberately no sidecar
+        # task to discover for this gate.
+        preflight_reply_task: asyncio.Task | None = None
+
+        async def _push_board(aid: str, task_list: list[dict]) -> None:
             inst = self._agent_instances.get(aid)
             if inst:
-                push_coros.append(
-                    self.executor.push_tasks_to_agent(inst.url, task_list)
-                )
-        if push_coros:
-            await asyncio.gather(*push_coros, return_exceptions=True)
-            logger.info(
-                "Pushed tasks to %d agent board(s)", len(push_coros),
+                await self.executor.push_tasks_to_agent(inst.url, task_list)
+
+        if _confirmation_question_for(self.requirement):
+            preflight_reply_task = asyncio.create_task(
+                self._user_gate_watcher()
             )
+            await asyncio.sleep(0)
+            dispatched = await self._dispatch_after_round_preflight(
+                agent_tasks_map, _push_board,
+            )
+            if not dispatched:
+                preflight_reply_task.cancel()
+                try:
+                    await preflight_reply_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                self.sse.on_progress(
+                    phase='executing',
+                    message='用户拒绝执行前确认，未启动任何 Agent board',
+                )
+                return all_outputs
+        else:
+            await self._dispatch_after_round_preflight(
+                agent_tasks_map, _push_board,
+            )
+        logger.info("Pushed tasks to %d agent board(s)", len(agent_tasks_map))
 
         # --- Build cross-agent dependency index ---
         # For each node, which nodes in OTHER agents are blocking it?
@@ -14345,8 +14375,9 @@ class ContainerOrchestrator:
             usergate_scan_task = asyncio.create_task(
                 self._user_gate_scan_loop()
             )
-            usergate_reply_task = asyncio.create_task(
-                self._user_gate_watcher()
+            usergate_reply_task = (
+                preflight_reply_task
+                or asyncio.create_task(self._user_gate_watcher())
             )
 
             # Start AA chat loop (PokeBall) concurrently
@@ -15274,6 +15305,199 @@ class ContainerOrchestrator:
             except Exception:
                 pass
 
+    async def _await_round_preflight(self) -> dict[str, Any] | None:
+        """Serialize creation/recovery of the sole round gate."""
+        lock = getattr(self, '_round_preflight_lock', None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._round_preflight_lock = lock
+        async with lock:
+            return await self._await_round_preflight_owned()
+
+    async def _await_round_preflight_owned(self) -> dict[str, Any] | None:
+        """Create or rejoin the sole deterministic gate for this round.
+
+        Explicit confirmation language belongs to the round, not to every
+        agent board.  The reply watcher resolves this future before worker
+        boards are constructed, which makes pending/no a real write barrier.
+        """
+        question = _confirmation_question_for(self.requirement)
+        if not question:
+            return {}
+        existing = getattr(self, '_round_preflight_gate', None) or {}
+        existing_result = getattr(self, '_round_preflight_result', None)
+        if (
+            existing.get('state') == 'pending'
+            and existing_result is not None
+            and not existing_result.done()
+        ):
+            # Same process duplicate/reconnect: join the first complete
+            # state transition, not its raw reply payload.
+            return await asyncio.shield(existing_result)
+        if existing.get('answer') == 'yes':
+            return existing
+        request_id = str(existing.get('request_id') or uuid.uuid4().hex)
+        digest = hashlib.sha256(question.encode('utf-8')).hexdigest()
+        proposed = {
+            'execution_round_id': str(self.execution_round_id),
+            'scope': 'round_preflight',
+            'state': 'pending',
+            'question': question,
+            'question_digest': digest,
+            'agent_id': 'orchestrator',
+            'task_id': 'round-preflight',
+            'request_id': request_id,
+        }
+        if self.api_client is None:
+            raise RuntimeError('round preflight requires backend API client')
+        response = await self.api_client.mark_round_waiting_user(
+            self.execution_round_id,
+            agent_id=proposed['agent_id'],
+            task_id=proposed['task_id'],
+            request_id=request_id,
+            question=question,
+            scope=proposed['scope'],
+            question_digest=digest,
+        )
+        if response is None:
+            # The internal callback may have raced a previous orchestrator
+            # process. Read the sole persisted active slot and fail closed
+            # if it cannot be obtained; never surface a speculative card.
+            try:
+                snapshot = await self.api_client.get_execution_round(
+                    self.execution_round_id,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    'round preflight state could not be persisted'
+                ) from exc
+            response = {'gate': (snapshot or {}).get('user_gate')}
+        persisted = dict((response or {}).get('gate') or {})
+        # A reconnect can receive the previously persisted active slot.  It
+        # is safe only when its complete identity matches this requirement.
+        if (
+            persisted.get('scope') != 'round_preflight'
+            or persisted.get('question_digest') != digest
+            or persisted.get('execution_round_id') != str(
+                self.execution_round_id
+            )
+        ):
+            raise RuntimeError('round preflight active gate identity conflict')
+        request_id = str(persisted.get('request_id', ''))
+        if not request_id:
+            raise RuntimeError('round preflight has no persisted request id')
+        self._round_preflight_gate = persisted
+        self._round_preflight_reply = asyncio.get_running_loop().create_future()
+        self._round_preflight_result = asyncio.get_running_loop().create_future()
+        self.sse.on_user_gate_request(
+            question, proposed['agent_id'], proposed['task_id'], request_id,
+        )
+        self._append_user_gate_log({
+            'event': 'requested',
+            'execution_round_id': str(self.execution_round_id),
+            'scope': 'round_preflight',
+            'request_id': request_id,
+            'question_digest': digest,
+            'question': question[:500],
+            'agent_id': proposed['agent_id'],
+            'task_id': proposed['task_id'],
+        })
+        try:
+            reply = await self._round_preflight_reply
+            answer = str(reply.get('answer', '')).strip().lower()
+            if answer != 'yes':
+                self._round_preflight_gate = {
+                    **persisted, 'state': 'rejected',
+                    'answer': answer or 'no',
+                }
+                self._append_user_gate_log({
+                    'event': 'replied',
+                    'execution_round_id': str(self.execution_round_id),
+                    'scope': 'round_preflight',
+                    'request_id': request_id,
+                    'question_digest': digest,
+                    'answer': answer or 'no',
+                })
+                self._round_preflight_result.set_result(None)
+                return None
+            self._round_preflight_gate = {
+                **persisted, 'state': 'approved', 'answer': 'yes',
+            }
+            self._append_user_gate_log({
+                'event': 'replied',
+                'execution_round_id': str(self.execution_round_id),
+                'scope': 'round_preflight',
+                'request_id': request_id,
+                'question_digest': digest,
+                'answer': 'yes',
+            })
+            self._round_preflight_result.set_result(self._round_preflight_gate)
+            return self._round_preflight_gate
+        except BaseException as exc:
+            if not self._round_preflight_result.done():
+                self._round_preflight_result.set_exception(exc)
+            raise
+
+    def _resolve_round_preflight_reply(self, data: dict) -> bool:
+        """Resolve the central gate only for its exact persisted identity."""
+        gate = self._round_preflight_gate or {}
+        future = self._round_preflight_reply
+        if not gate or future is None or future.done():
+            return False
+        if (
+            str(data.get('execution_round_id', ''))
+            != str(self.execution_round_id)
+            or str(data.get('request_id', '')) != str(gate.get('request_id'))
+            or str(data.get('question_digest', ''))
+            != str(gate.get('question_digest'))
+        ):
+            return False
+        future.set_result({'answer': data.get('answer', '')})
+        return True
+
+    def _attach_round_preflight_approval(
+        self,
+        agent_tasks_map: dict[str, list[dict]],
+        gate: dict[str, Any],
+    ) -> None:
+        """Stamp the central approval token onto every dispatched task."""
+        for task_list in agent_tasks_map.values():
+            for task in task_list:
+                metadata = dict(task.get('metadata') or {})
+                metadata.update({
+                    'user_gate_preflight_required': 'true',
+                    'execution_round_id': str(gate['execution_round_id']),
+                    'user_gate_preflight_request_id': str(gate['request_id']),
+                    'user_gate_preflight_question_digest': str(
+                        gate['question_digest']
+                    ),
+                    'user_gate_preflight_approved': 'true',
+                })
+                task['metadata'] = metadata
+
+    async def _dispatch_after_round_preflight(
+        self,
+        agent_tasks_map: dict[str, list[dict]],
+        dispatch_board: Any,
+    ) -> bool:
+        """Run the round barrier, then dispatch every board exactly once.
+
+        ``dispatch_board`` is injected so the task-graph path and focused
+        tests share the same ordering invariant: no board dispatch until the
+        exact central ``yes`` arrives; a ``no`` dispatches none.
+        """
+        if not _confirmation_question_for(self.requirement):
+            for agent_id, tasks in agent_tasks_map.items():
+                await dispatch_board(agent_id, tasks)
+            return True
+        gate = await self._await_round_preflight()
+        if gate is None:
+            return False
+        self._attach_round_preflight_approval(agent_tasks_map, gate)
+        for agent_id, tasks in agent_tasks_map.items():
+            await dispatch_board(agent_id, tasks)
+        return True
+
     async def _user_gate_scan_loop(self) -> None:
         """Scan agent task boards for blocked user-gate confirmations (P3).
 
@@ -15309,6 +15533,7 @@ class ContainerOrchestrator:
                         meta = t.get("metadata") or {}
                         question = meta.get("user_gate_question")
                         request_id = meta.get("user_gate_request_id")
+                        question_digest = meta.get("user_gate_question_digest")
                         if not question or not request_id:
                             continue
                         if request_id in seen_request_ids:
@@ -15340,7 +15565,12 @@ class ContainerOrchestrator:
                             )
                             self._append_user_gate_log({
                                 "event": "requested",
+                                "execution_round_id": str(
+                                    self.execution_round_id
+                                ),
+                                "scope": "task_runtime",
                                 "request_id": request_id,
+                                "question_digest": question_digest,
                                 "agent_id": aid,
                                 "task_id": task_id,
                                 "question": question[:500],
@@ -15474,6 +15704,13 @@ class ContainerOrchestrator:
         agent_id = str(data.get("agent_id", ""))
         task_id = str(data.get("task_id", ""))
 
+        # The deterministic round preflight has no sidecar task yet.  It
+        # must be resolved here before the legacy board lookup, otherwise a
+        # valid reply would be discarded as "no matching blocked task".
+        if self._resolve_round_preflight_reply(data):
+            self.sse.on_user_gate_resolved(request_id, str(answer))
+            return
+
         answer_str = (
             ("yes" if answer else "no")
             if isinstance(answer, bool)
@@ -15513,7 +15750,10 @@ class ContainerOrchestrator:
         )
         self._append_user_gate_log({
             "event": "replied",
+            "execution_round_id": str(self.execution_round_id),
+            "scope": data.get("scope", "task_runtime"),
             "request_id": request_id,
+            "question_digest": data.get("question_digest", ""),
             "answer": answer_str[:200],
             "task_id": task_id,
         })
