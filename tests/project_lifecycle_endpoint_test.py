@@ -164,6 +164,67 @@ def test_lifecycle_waiting_user_round_maps_to_execute(
 
 
 @pytest.mark.django_db
+def test_lifecycle_cancelled_latest_round_restores_previous_completed_round(
+    client_all_projects, tenant,
+):
+    """A cancelled retry must not hide the round awaiting acceptance."""
+    project = Project.objects.create(
+        name="p-cancelled",
+        phase=Project.Phase.WORKING,
+    )
+    completed = ExecutionRound.objects.create(
+        project=project,
+        tenant=tenant,
+        round_number=1,
+        status="completed",
+        user_acceptance="pending",
+    )
+    cancelled = ExecutionRound.objects.create(
+        project=project,
+        tenant=tenant,
+        round_number=2,
+        status="cancelled",
+    )
+    project.latest_execution_round_id = str(cancelled.id)
+    project.save(update_fields=["latest_execution_round_id"])
+
+    resp = client_all_projects.get(f"/api/v1/projects/{project.id}/lifecycle/")
+
+    body = resp.json()
+    assert body["stage"] == "accept"
+    assert body["round"]["id"] == str(completed.id)
+    assert body["round"]["round_number"] == 1
+
+
+@pytest.mark.django_db
+def test_lifecycle_cancelled_only_round_returns_to_clarify(
+    client_all_projects, tenant,
+):
+    """A cancelled first attempt must not be shown as an active execution."""
+    conversation = Conversation.objects.create()
+    project = Project.objects.create(
+        name="p-cancelled-only",
+        phase=Project.Phase.WORKING,
+        main_conversation=conversation,
+    )
+    cancelled = ExecutionRound.objects.create(
+        project=project,
+        tenant=tenant,
+        round_number=1,
+        status="cancelled",
+    )
+    project.latest_execution_round_id = str(cancelled.id)
+    project.save(update_fields=["latest_execution_round_id"])
+
+    resp = client_all_projects.get(f"/api/v1/projects/{project.id}/lifecycle/")
+
+    body = resp.json()
+    assert body["stage"] == "clarify"
+    assert body["round"]["id"] == str(cancelled.id)
+    assert body["conversation_id"] == conversation.id
+
+
+@pytest.mark.django_db
 def test_lifecycle_payload_includes_artifact_type(client_all_projects):
     project = Project.objects.create(
         name="p-doc", phase=Project.Phase.CONVERSATION, artifact_type="document",

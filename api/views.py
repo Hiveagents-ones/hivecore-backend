@@ -2760,21 +2760,32 @@ def _get_latest_round(project):
         `ExecutionRound | None`:
             ``project.latest_execution_round_id`` resolved to a row when it
             still exists, otherwise the highest ``round_number`` row for the
-            project, otherwise ``None``.
+            project. When that row is cancelled, the latest completed round
+            is returned instead so the lifecycle can expose its delivery for
+            acceptance or continuation.
     """
     from execution.models import ExecutionRound
 
+    round_obj = None
     if project.latest_execution_round_id:
         found = ExecutionRound.objects.filter(
             id=project.latest_execution_round_id
         ).first()
         if found is not None:
-            return found
-    return (
-        ExecutionRound.objects.filter(project=project)
-        .order_by("-round_number")
-        .first()
-    )
+            round_obj = found
+    if round_obj is None:
+        round_obj = (
+            ExecutionRound.objects.filter(project=project)
+            .order_by("-round_number")
+            .first()
+        )
+    if round_obj is not None and round_obj.status == "cancelled":
+        return (
+            ExecutionRound.objects.filter(project=project, status="completed")
+            .order_by("-round_number")
+            .first()
+        ) or round_obj
+    return round_obj
 
 
 def _derive_lifecycle_stage(project, round_obj):
@@ -2803,6 +2814,8 @@ def _derive_lifecycle_stage(project, round_obj):
         if getattr(round_obj, "user_acceptance", "pending") == "accepted":
             return "deliver"
         return "accept"
+    if round_obj is not None and round_obj.status == "cancelled":
+        return "clarify"
     if project.phase in ("team_building", "working"):
         return "execute"
     if project.phase == "conversation":
