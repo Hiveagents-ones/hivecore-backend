@@ -1252,7 +1252,7 @@ def _cleanup_stale_eci_tasks(
         preview_execution_ids: set[str] = set()
         preview_sessions = PreviewSession.objects.select_related(
             "execution_round",
-        ).filter(status="running")
+        ).filter(status__in=("running", "stopping"))
         for session in preview_sessions:
             preview_execution_ids.add(str(session.execution_round_id))
             ecs_context = session.execution_round.ecs_context or {}

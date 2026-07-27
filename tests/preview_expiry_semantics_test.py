@@ -26,7 +26,11 @@ from execution.preview_tasks import (
     stop_preview_task,
 )
 from execution.preview_service import stop_ecs_container
-from execution.preview_views import PreviewExtendView, PreviewStatusView
+from execution.preview_views import (
+    PreviewExtendView,
+    PreviewStatusView,
+    PreviewStopView,
+)
 from execution.tasks import _cleanup_stale_eci_tasks
 from tenants.models import Tenant
 
@@ -159,6 +163,110 @@ def test_status_api_keeps_expiry_contract_after_cleanup_stops_preview(
     assert response.data["preview_url"] == ""
     assert response.data["expires_at"] == deadline.isoformat()
     assert response.data["is_expired"] is True
+
+
+@pytest.mark.django_db
+def test_stop_api_claim_blocks_extension_before_task_starts(
+    preview_rows,
+):
+    """A returned stop request must persist before its task reaches a worker."""
+    tenant, _, execution_round = preview_rows
+    original_expiry = timezone.now() + timedelta(hours=1)
+    session = _create_preview(
+        execution_round,
+        expires_at=original_expiry,
+    )
+    user = get_user_model().objects.create_user(
+        username="preview-stop-claim-user",
+        password="irrelevant-for-force-authenticate",
+    )
+    stop_request = APIRequestFactory().post(
+        f"/api/v1/execution/rounds/{execution_round.id}/preview/stop/",
+        {},
+        format="json",
+    )
+    stop_request.tenant = tenant
+    force_authenticate(stop_request, user=user)
+    extend_request = APIRequestFactory().post(
+        f"/api/v1/execution/rounds/{execution_round.id}/preview/extend/",
+        {"hours": 24},
+        format="json",
+    )
+    extend_request.tenant = tenant
+    force_authenticate(extend_request, user=user)
+    status_seen_by_enqueue = []
+
+    def enqueue_after_claim(session_id):
+        status_seen_by_enqueue.append(
+            PreviewSession.objects.get(id=session_id).status,
+        )
+
+    with patch(
+        "execution.preview_views.stop_preview_task.delay",
+        side_effect=enqueue_after_claim,
+    ):
+        stop_response = PreviewStopView.as_view()(
+            stop_request,
+            pk=execution_round.id,
+        )
+
+    extend_response = PreviewExtendView.as_view()(
+        extend_request,
+        pk=execution_round.id,
+    )
+    session.refresh_from_db()
+
+    assert stop_response.data["status"] == "stopping"
+    assert status_seen_by_enqueue == ["stopping"]
+    assert extend_response.status_code == 409
+    assert extend_response.data["status"] == "stopping"
+    assert session.status == "stopping"
+    assert session.expires_at == original_expiry
+    session.full_clean(exclude=["preview_config"])
+
+
+@pytest.mark.django_db
+def test_broker_failure_returns_error_and_periodic_cleanup_recovers(
+    preview_rows,
+):
+    """A committed stopping claim must survive a broker outage and converge."""
+    tenant, _, execution_round = preview_rows
+    session = _create_preview(
+        execution_round,
+        expires_at=timezone.now() + timedelta(hours=12),
+    )
+    user = get_user_model().objects.create_user(
+        username="preview-broker-failure-user",
+        password="irrelevant-for-force-authenticate",
+    )
+    request = APIRequestFactory().post(
+        f"/api/v1/execution/rounds/{execution_round.id}/preview/stop/",
+        {},
+        format="json",
+    )
+    request.tenant = tenant
+    force_authenticate(request, user=user)
+
+    with patch(
+        "execution.preview_views.stop_preview_task.delay",
+        side_effect=RuntimeError("broker unavailable"),
+    ):
+        response = PreviewStopView.as_view()(request, pk=execution_round.id)
+
+    session.refresh_from_db()
+    assert response.status_code == 503
+    assert response.data["status"] == "queue_error"
+    assert session.status == "stopping"
+
+    with patch(
+        "execution.preview_service.stop_ecs_container",
+        AsyncMock(return_value=True),
+    ):
+        recovery = cleanup_expired_previews()
+
+    session.refresh_from_db()
+    assert recovery["stopped"] == 1
+    assert session.status == "stopped"
 
 
 @pytest.mark.django_db
@@ -334,6 +442,83 @@ def test_cleanup_recovers_after_remote_stop_succeeds_before_db_failure(
 
 
 @pytest.mark.django_db
+def test_stopping_task_retries_db_failure_and_converges(preview_rows):
+    """A lost DB write after ECI deletion must retry from stopping."""
+    _, _, execution_round = preview_rows
+    session = _create_preview(
+        execution_round,
+        expires_at=timezone.now() + timedelta(hours=1),
+        status="stopping",
+    )
+    original_mark_stopped = PreviewSession.mark_stopped
+    mark_attempts = 0
+
+    def flaky_mark_stopped(target):
+        nonlocal mark_attempts
+        mark_attempts += 1
+        if mark_attempts == 1:
+            raise DatabaseError("simulated stop status write failure")
+        return original_mark_stopped(target)
+
+    stop_container = AsyncMock(return_value=True)
+    with patch(
+        "execution.preview_service.stop_ecs_container",
+        stop_container,
+    ), patch.object(
+        PreviewSession,
+        "mark_stopped",
+        flaky_mark_stopped,
+    ):
+        with pytest.raises(
+            DatabaseError,
+            match="simulated stop status write failure",
+        ):
+            stop_preview_task.run(str(session.id))
+
+        session.refresh_from_db()
+        assert session.status == "stopping"
+
+        second = stop_preview_task.run(str(session.id))
+
+    session.refresh_from_db()
+    assert second["status"] == "stopped"
+    assert session.status == "stopped"
+    assert stop_container.await_count == 2
+
+
+@pytest.mark.django_db
+def test_exhausted_stop_retry_marks_error_for_generic_recovery(preview_rows):
+    """The final failed stop attempt must release stopping ownership."""
+    _, _, execution_round = preview_rows
+    session = _create_preview(
+        execution_round,
+        expires_at=timezone.now() + timedelta(hours=1),
+        status="stopping",
+    )
+
+    stop_preview_task.push_request(
+        retries=stop_preview_task.max_retries,
+        called_directly=False,
+        is_eager=True,
+    )
+    try:
+        with patch(
+            "execution.preview_service.stop_ecs_container",
+            AsyncMock(return_value=False),
+        ), pytest.raises(
+            RuntimeError,
+            match="Preview container stop returned false",
+        ):
+            stop_preview_task.run(str(session.id))
+    finally:
+        stop_preview_task.pop_request()
+
+    session.refresh_from_db()
+    assert session.status == "error"
+    assert "Preview stop failed" in session.status_message
+
+
+@pytest.mark.django_db
 def test_preview_cleanup_uses_expiry_and_claims_session_once(preview_rows):
     """Repeated Beat runs must not stop or enqueue the same expired preview twice."""
     _, project, expired_round = preview_rows
@@ -383,8 +568,8 @@ def test_preview_cleanup_uses_expiry_and_claims_session_once(preview_rows):
 
 
 @pytest.mark.django_db
-def test_failed_manual_stop_keeps_session_retryable(preview_rows):
-    """A failed ECI deletion must not strand a stopped DB row forever."""
+def test_failed_manual_stop_retries_without_marking_stopped(preview_rows):
+    """A failed ECI deletion must retry without claiming success."""
     _, _, execution_round = preview_rows
     session = _create_preview(
         execution_round,
@@ -395,10 +580,13 @@ def test_failed_manual_stop_keeps_session_retryable(preview_rows):
         "execution.preview_service.stop_ecs_container",
         AsyncMock(return_value=False),
     ):
-        result = stop_preview_task.run(str(session.id))
+        with pytest.raises(
+            RuntimeError,
+            match="Preview container stop returned false",
+        ):
+            stop_preview_task.run(str(session.id))
 
     session.refresh_from_db()
-    assert result["status"] == "failed"
     assert session.status == "running"
 
 
@@ -535,6 +723,20 @@ def test_generic_cleanup_paginates_active_and_terminal_previews(preview_rows):
         expires_at=timezone.now() - timedelta(days=1),
         status="stopped",
     )
+    stopping_round = ExecutionRound.objects.create(
+        tenant=tenant,
+        project=project,
+        status="completed",
+        ecs_context={
+            "task_arn": "eci-stopping-page-2",
+            "container_group_id": "eci-stopping-page-2",
+        },
+    )
+    _create_preview(
+        stopping_round,
+        expires_at=timezone.now() + timedelta(hours=1),
+        status="stopping",
+    )
     created_at = (
         datetime.now(dt_timezone.utc) - timedelta(hours=72)
     ).isoformat().replace("+00:00", "Z")
@@ -563,6 +765,7 @@ def test_generic_cleanup_paginates_active_and_terminal_previews(preview_rows):
                 container_groups=[
                     group("eci-preview-extended", str(active_round.id)),
                     group("eci-terminal-page-2", str(stopped_round.id)),
+                    group("eci-stopping-page-2", str(stopping_round.id)),
                 ],
                 next_token=None,
             ),
@@ -590,5 +793,5 @@ def test_generic_cleanup_paginates_active_and_terminal_previews(preview_rows):
         for call in fake_client.delete_container_group.call_args_list
     ]
     assert requests == [(20, None), (20, "page-2")]
-    assert result["checked"] == 3
+    assert result["checked"] == 4
     assert deleted_ids == ["eci-ordinary-page-1", "eci-terminal-page-2"]

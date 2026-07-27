@@ -117,22 +117,57 @@ class PreviewStopView(TenantQuerySetMixin, APIView):
             pk=pk,
         )
 
+        # Persist the stop claim before publishing the Celery message. This
+        # closes the queue-delay window where an extension could otherwise
+        # report success after the stop API had already returned.
+        with transaction.atomic():
+            try:
+                session = PreviewSession.objects.select_for_update().get(
+                    execution_round=execution_round,
+                )
+            except PreviewSession.DoesNotExist:
+                return Response(
+                    {
+                        "status": "not_found",
+                        "message": "No preview for this execution",
+                    },
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            if session.status not in ("running", "building", "stopping"):
+                return Response({
+                    "status": "not_running",
+                    "message": (
+                        "Preview is not running "
+                        f"(status: {session.status})"
+                    ),
+                })
+
+            if session.status != "stopping":
+                session.status = "stopping"
+                session.save(update_fields=["status"])
+
+        # Enqueue only after the stopping claim has committed. If the broker
+        # is unavailable, the periodic preview cleanup also owns stopping
+        # sessions and will complete the operation on its next run.
         try:
-            session = execution_round.preview_session
-        except PreviewSession.DoesNotExist:
-            return Response(
-                {"status": "not_found", "message": "No preview for this execution"},
-                status=status.HTTP_404_NOT_FOUND,
+            stop_preview_task.delay(str(session.id))
+        except Exception as exc:
+            logger.error(
+                "[StopPreview] Failed to enqueue stop for %s: %s",
+                session.id,
+                exc,
             )
-
-        if session.status not in ("running", "building"):
-            return Response({
-                "status": "not_running",
-                "message": f"Preview is not running (status: {session.status})",
-            })
-
-        # Trigger async stop task
-        stop_preview_task.delay(str(session.id))
+            return Response(
+                {
+                    "status": "queue_error",
+                    "preview_hash": session.preview_hash,
+                    "message": (
+                        "Preview stop was recorded and will be retried"
+                    ),
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
         return Response({
             "status": "stopping",
@@ -190,6 +225,17 @@ class PreviewExtendView(TenantQuerySetMixin, APIView):
                         "message": "No preview for this execution",
                     },
                     status=status.HTTP_404_NOT_FOUND,
+                )
+
+            if session.status == "stopping":
+                return Response(
+                    {
+                        "status": "stopping",
+                        "message": (
+                            "Preview is stopping and cannot be extended"
+                        ),
+                    },
+                    status=status.HTTP_409_CONFLICT,
                 )
 
             if session.status != "running":

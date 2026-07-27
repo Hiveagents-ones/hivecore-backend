@@ -930,7 +930,8 @@ class PreviewSession(TenantModelMixin):
 
     Attributes:
         execution_round: The execution round this preview belongs to
-        status: Current preview status (pending/building/running/stopped/error)
+        status: Current preview status
+            (pending/building/running/stopping/stopped/error)
         preview_type: Type of preview (static/frontend/backend/fullstack)
         preview_config: AI-generated configuration for the preview
         container_ip: Public IP of the ECS container
@@ -943,6 +944,7 @@ class PreviewSession(TenantModelMixin):
         ('pending', 'Pending'),
         ('building', 'Building'),
         ('running', 'Running'),
+        ('stopping', 'Stopping'),
         ('stopped', 'Stopped'),
         ('error', 'Error'),
     ]

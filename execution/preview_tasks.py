@@ -283,11 +283,17 @@ def stop_preview_task(self, session_id: str) -> dict:
                 .get(id=session_id)
             )
 
-            if session.status not in ("running", "building"):
+            if session.status not in ("running", "building", "stopping"):
                 return {
                     "status": "not_running",
                     "preview_hash": session.preview_hash,
                 }
+
+            if session.status != "stopping":
+                # Compatibility for tasks queued by backend versions that did
+                # not persist the API claim before enqueueing.
+                session.status = "stopping"
+                session.save(update_fields=["status"])
 
             # Stop ECS container (no ALB cleanup needed - direct IP access)
             task_arn = session.ecs_task_arn
@@ -297,16 +303,9 @@ def stop_preview_task(self, session_id: str) -> dict:
                     "Preview session stopped",
                 ))
                 if not success:
-                    logger.warning(
-                        "[StopPreview] Container stop failed; keeping "
-                        "session running for retry: %s",
-                        session.preview_hash,
+                    raise RuntimeError(
+                        "Preview container stop returned false"
                     )
-                    return {
-                        "status": "failed",
-                        "preview_hash": session.preview_hash,
-                        "error": "Container stop failed",
-                    }
 
             # Update session status before releasing the row lock.
             session.mark_stopped()
@@ -320,7 +319,33 @@ def stop_preview_task(self, session_id: str) -> dict:
 
     except Exception as e:
         logger.error(f"[StopPreview] Error: {e}")
-        return {"error": str(e)}
+        if self.request.retries >= self.max_retries:
+            # Release stopping ownership after the final Celery attempt so
+            # generic stale-ECI cleanup can reclaim a surviving container.
+            # If this repair write also fails, periodic preview cleanup still
+            # retries stopping sessions as a backstop.
+            try:
+                with transaction.atomic():
+                    failed_session = (
+                        PreviewSession.objects.select_for_update()
+                        .get(id=session_id)
+                    )
+                    if failed_session.status == "stopping":
+                        failed_session.status = "error"
+                        failed_session.status_message = (
+                            f"Preview stop failed: {e}"
+                        )
+                        failed_session.save(update_fields=[
+                            "status",
+                            "status_message",
+                        ])
+            except Exception:
+                logger.exception(
+                    "[StopPreview] Failed to persist terminal error for %s",
+                    session_id,
+                )
+            raise
+        raise self.retry(exc=e)
 
 
 @shared_task
@@ -349,10 +374,10 @@ def stop_ecs_container_task(task_arn: str, reason: str = "Task completed") -> di
 
 @shared_task
 def cleanup_expired_previews() -> dict:
-    """Clean up expired preview sessions.
+    """Clean up expired and explicitly stopping preview sessions.
 
-    This task should be scheduled to run periodically (e.g., hourly)
-    via Celery Beat.
+    This task runs periodically via Celery Beat. In addition to expiry, it is
+    the recovery path when a committed stop claim could not be enqueued.
 
     Returns:
         dict: Summary of cleanup results
@@ -370,35 +395,47 @@ def cleanup_expired_previews() -> dict:
             status="running",
             expires_at__lte=cutoff,
         ).values_list("id", flat=True))
+        stopping_ids = list(PreviewSession.objects.filter(
+            status="stopping",
+        ).values_list("id", flat=True))
+        candidate_ids = list(dict.fromkeys(expired_ids + stopping_ids))
 
-        count = len(expired_ids)
-        logger.info(f"[CleanupPreviews] Found {count} expired previews")
+        count = len(candidate_ids)
+        logger.info(
+            "[CleanupPreviews] Found %d expired/stopping previews",
+            count,
+        )
 
         stopped = 0
         failed = 0
 
-        for session_id in expired_ids:
+        for session_id in candidate_ids:
             try:
                 # The row lock is the cleanup claim. Concurrent Beat runs and
-                # an extension request serialize here, so only one caller can
-                # stop a still-expired running session.
+                # an extension/manual stop serialize here, so only one caller
+                # can stop an expired or explicitly stopping session.
                 with transaction.atomic():
                     session = (
                         PreviewSession.objects.select_for_update()
                         .select_related("execution_round")
                         .get(id=session_id)
                     )
-                    if (
-                        session.status != "running"
-                        or session.expires_at > cutoff
-                    ):
+                    is_expired = (
+                        session.status == "running"
+                        and session.expires_at <= cutoff
+                    )
+                    if session.status != "stopping" and not is_expired:
                         continue
 
                     task_arn = session.ecs_task_arn
                     if task_arn:
                         success = _run_async(stop_ecs_container(
                             task_arn,
-                            "Preview session expired",
+                            (
+                                "Preview session stopped"
+                                if session.status == "stopping"
+                                else "Preview session expired"
+                            ),
                         ))
                         if not success:
                             raise RuntimeError(
