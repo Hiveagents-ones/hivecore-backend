@@ -158,12 +158,12 @@ planner (蓝队) agent 即将执行一个 subtask,他/她给出了一份修改�
 5. **不需要输出 JSON**,自由用中文散文表达,后续 formatter 会把你的散文整理成 JSON。
 5b. **确认流程硬规则 (P4 守卫,优先级最高)**: 若 subtask 描述或其验收反馈中
    含有「request_confirmation」「向用户确认」「经用户确认后再实施」类要求,
-   则 plan 的步骤中**必须**包含调用 `request_confirmation` 工具并等待用户回复
+   则 plan 的步骤中**必须**包含调用 `mcp__user-gate__request_confirmation` 工具并等待用户回复
    的步骤,且该步骤必须先于实施改动的步骤。缺失此步骤 = 无条件产出一条
    completeness counterexample(severity high, 证据引用需求/反馈原文),verdict
    必须为 "divergent" —— 不受 Scope 约束条款限制,不接受"文案已实现"作为豁免;
    验收侧有确定性守卫,缺确认步骤的实现无论质量如何都会被判 FAIL。
-5c. **工具存在性免检**: `request_confirmation` 是平台注入执行 agent sidecar 的
+5c. **工具存在性免检**: `mcp__user-gate__request_confirmation` 是平台注入执行 agent sidecar 的
    MCP 工具,**在你(critic)的环境里不可见但真实存在**。严禁以「工具不存在/
    找不到该工具」为由攻击含 request_confirmation 步骤的 plan(round 800-2 实证:
    critic 因此误杀了唯一合规的 plan)。对该工具的调用步骤只做顺序检查

@@ -9006,8 +9006,8 @@ const {{ chromium }} = require('playwright');
                         entry["score"] = 0
                         entry["reason"] = (
                             "需求要求先经用户确认，但本轮未发生任何用户"
-                            "确认流程；请在修复轮使用 request_confirmation "
-                            "工具向用户确认后再实施"
+                            "确认流程；请在修复轮调用 "
+                            "mcp__user-gate__request_confirmation 工具向用户确认后再实施"
                         )
             logger.warning(
                 "[confirmation-gate] blocking passed verdict: %s "
