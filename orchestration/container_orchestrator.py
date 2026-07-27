@@ -4217,6 +4217,9 @@ class _A2AExecutor:
     def __init__(self, sse: ContainerSSEBridge, execution_round_id: str | None = None) -> None:
         self.sse = sse
         self.execution_round_id = execution_round_id
+        # P4 confirmation broadcast text, injected by ContainerOrchestrator
+        # (this class has no requirement of its own).
+        self.confirmation_notice = ""
         self._httpx_clients: dict[str, Any] = {}
         # Board task description cache.  start artifact carries the
         # description but the complete artifact only has board_task_id;
@@ -4442,10 +4445,9 @@ class _A2AExecutor:
         Returns:
             Updated board state dict, or None on failure.
         """
-        _conf_notice = _confirmation_notice_for(
-            getattr(self, "requirement", "") or "",
-        )
-        tasks = [_append_rules_recap(t, _conf_notice) for t in tasks]
+        tasks = [
+            _append_rules_recap(t, self.confirmation_notice) for t in tasks
+        ]
         client = await self._get_http_client(agent_url)
         try:
             resp = await client.post(
@@ -4557,10 +4559,9 @@ class _A2AExecutor:
         Returns:
             Insert result dict, or None on failure.
         """
-        _conf_notice = _confirmation_notice_for(
-            getattr(self, "requirement", "") or "",
-        )
-        tasks = [_append_rules_recap(t, _conf_notice) for t in tasks]
+        tasks = [
+            _append_rules_recap(t, self.confirmation_notice) for t in tasks
+        ]
         client = await self._get_http_client(agent_url)
         try:
             resp = await client.post(
@@ -6075,6 +6076,9 @@ class ContainerOrchestrator:
         self.executor = _A2AExecutor(sse=self.sse, execution_round_id=self.execution_round_id)
         # Wire dual-write so per-task lifecycle artifacts land in
         # AgentTaskItem (WorkSpace gantt source).
+        self.executor.confirmation_notice = _confirmation_notice_for(
+            getattr(self, "requirement", "") or "",
+        )
         self.executor._on_board_task_status_change = self._dual_write_board_task_status
         # Wire v117-B2 reconnect repush (method lives here, fires in the
         # executor's streaming-reconnect path).
@@ -6731,6 +6735,13 @@ class ContainerOrchestrator:
         project_id = round_data.get("project")
         self.project_id = str(project_id) if project_id else self.project_id
         self.requirement = round_data.get("requirement_text", "") or self.requirement
+        # Refresh the P4 confirmation broadcast for the new requirement.
+        try:
+            self.executor.confirmation_notice = _confirmation_notice_for(
+                self.requirement or "",
+            )
+        except Exception:
+            logger.exception("[user-gate] notice refresh failed")
         options = round_data.get("options") or {}
         self.max_rounds = options.get("max_rounds", self.max_rounds)
         self.skip_acceptance = options.get("skip_validation", self.skip_acceptance)

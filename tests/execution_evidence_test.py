@@ -377,3 +377,21 @@ def test_claude_runner_gate_falls_back_to_agent_role():
     idx = runner_src.index("_ug_agent_id")
     window = runner_src[idx:idx + 400]
     assert "AGENT_ID" in window and "AGENT_ROLE" in window
+
+
+def test_a2a_executor_carries_injected_confirmation_notice():
+    """The push path lives on _A2AExecutor, which has no requirement of
+    its own — the notice must be injected, not read via getattr."""
+    import inspect
+    from orchestration import container_orchestrator as co
+
+    src = inspect.getsource(co)
+    # push sites must consume the injected attribute
+    assert src.count("_append_rules_recap(t, self.confirmation_notice)") == 2
+    # executor declares the attribute
+    exec_src = inspect.getsource(co._A2AExecutor)
+    assert "self.confirmation_notice = \"\"" in exec_src
+    # orchestrator injects it (construction + requirement refresh)
+    assert src.count("self.executor.confirmation_notice = ") == 2
+    # and the old silent-noop pattern is gone
+    assert 'getattr(self, "requirement", "") or "",\n        )\n        tasks' not in src
