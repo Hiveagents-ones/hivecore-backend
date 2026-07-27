@@ -1,8 +1,11 @@
 # P0-P4 生产闭环 E2E 测试设计
 
-**日期：** 2026-07-28  
-**目标环境：** `https://bit.yisuitec.com` / 阿里云生产环境  
-**目标版本：** backend `eee38699`，orchestrator bundle `eee38699-34b1862`  
+**日期：** 2026-07-28
+
+**目标环境：** `https://bit.yisuitec.com` / 阿里云生产环境
+
+**目标版本：** backend `eee38699`，orchestrator bundle `eee38699-34b1862`
+
 **主测试项目：** Project 800「拾光咖啡」
 
 ## 1. 目标
