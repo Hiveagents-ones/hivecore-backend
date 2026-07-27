@@ -515,13 +515,11 @@ CELERY_TASK_ROUTES = {
     'orchestration.unified_skill_pipeline': {'queue': 'preview-build'},
 }
 
-# Periodic tasks (Celery Beat)
-CELERY_BEAT_SCHEDULE = {
-    'check-stale-executions': {
-        'task': 'orchestration.tasks.check_stale_executions',
-        'schedule': 300.0,  # every 5 minutes
-    },
-}
+# NOTE: the real CELERY_BEAT_SCHEDULE lives further down (search for
+# "Celery Beat schedule for periodic tasks"). An earlier assignment here
+# was silently overwritten by it, so check-stale-executions — which
+# carries the orphan sweep, stale-round recovery and the P3 overdraft
+# rescue — was never actually scheduled. Keep exactly ONE assignment.
 
 # Priority queue for Max-tier users
 CELERY_PRIORITY_QUEUE = 'priority'
@@ -606,6 +604,14 @@ CELERY_BEAT_SCHEDULE = {
     # Fire due subscription-style recurring rounds every 5 minutes (P2)
     'dispatch-scheduled-rounds': {
         'task': 'execution.scheduled_rounds.dispatch_scheduled_rounds',
+        'schedule': crontab(minute='*/5'),
+    },
+    # Orphan sweep + stale-round recovery + P3 waiting_user overdraft
+    # rescue. Was defined in an earlier CELERY_BEAT_SCHEDULE assignment
+    # that this dict silently overwrote — never scheduled in production
+    # until 2026-07-27.
+    'check-stale-executions': {
+        'task': 'orchestration.tasks.check_stale_executions',
         'schedule': crontab(minute='*/5'),
     },
 }

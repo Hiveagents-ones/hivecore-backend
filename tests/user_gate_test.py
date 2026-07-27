@@ -490,3 +490,27 @@ def test_periodic_ecs_billing_covers_waiting_rounds():
     er.refresh_from_db()
     assert er.ecs_last_billed_at is not None
     assert er.status == "waiting_user"
+
+
+def test_beat_schedule_has_single_assignment_with_stale_sweep():
+    """check-stale-executions must survive settings import.
+
+    A second top-level ``CELERY_BEAT_SCHEDULE = {`` assignment silently
+    overwrote the first, unscheduling the orphan sweep / stale recovery
+    / P3 overdraft rescue in production for months. Static check on the
+    settings source (settings_test does not define the setting).
+    """
+    from pathlib import Path
+
+    settings_src = Path(__file__).resolve().parents[1] / "backend" / "settings.py"
+    text = settings_src.read_text(encoding="utf-8")
+    assignments = [
+        ln for ln in text.splitlines()
+        if ln.startswith("CELERY_BEAT_SCHEDULE = {")
+    ]
+    assert len(assignments) == 1, (
+        f"expected exactly one CELERY_BEAT_SCHEDULE assignment, "
+        f"found {len(assignments)} — a later one overwrites the earlier"
+    )
+    assert "'check-stale-executions'" in text
+    assert "'dispatch-scheduled-rounds'" in text
