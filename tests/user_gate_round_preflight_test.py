@@ -813,6 +813,146 @@ async def test_cancelling_board_gather_cancels_and_awaits_all_runtime_tasks(
             await asyncio.gather(*leaked, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+async def test_cancelling_requirement_grace_propagates_and_stops_runtime_tasks(
+    tmp_path,
+    monkeypatch,
+):
+    """Cancellation during post-board grace must reach the caller."""
+    from types import SimpleNamespace
+
+    from orchestration import container_orchestrator as co
+
+    orchestrator = _approved_task_graph_orchestrator(tmp_path)
+    orchestrator.config["conversation_id"] = "conversation-round13"
+    expected_runtime = {
+        "requirement",
+        "scan",
+        "reply",
+        "aa",
+        "hint",
+        "supervisor",
+    }
+    started = set()
+    stopped = set()
+    all_runtime_started = asyncio.Event()
+    grace_started = asyncio.Event()
+    original_wait_for = asyncio.wait_for
+
+    async def _observed_wait_for(fut, timeout):
+        if timeout == 5:
+            grace_started.set()
+        return await original_wait_for(fut, timeout)
+
+    async def _tracked(name):
+        started.add(name)
+        if expected_runtime.issubset(started):
+            all_runtime_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.add(name)
+
+    async def _requirement_watcher(_ctx):
+        await _tracked("requirement")
+
+    async def _scan():
+        await _tracked("scan")
+
+    async def _reply():
+        await _tracked("reply")
+
+    async def _aa(_llm_config):
+        await _tracked("aa")
+
+    async def _hint(_orchestrator):
+        await _tracked("hint")
+
+    async def _supervisor(_orchestrator):
+        await _tracked("supervisor")
+
+    class _Launcher:
+        _next_port = 9900
+
+        async def start_agent(self, **_kwargs):
+            return SimpleNamespace(
+                agent_id="agent-a", url="http://agent-a", role="frontend",
+            )
+
+        async def wait_for_agents(self, instances):
+            return instances
+
+    class _Workspace:
+        def create_worktree(self, _agent_id):
+            return str(tmp_path / "worktree")
+
+    class _Executor:
+        async def push_tasks_to_agent(self, _url, _tasks):
+            return {"success": True}
+
+        async def execute_board(
+            self,
+            agent_url,
+            agent_role,
+            context,
+            on_task_complete=None,
+            on_task_failed=None,
+            agent_id=None,
+        ):
+            return {"success": True}
+
+    orchestrator._requirement_watcher = _requirement_watcher
+    orchestrator._user_gate_scan_loop = _scan
+    orchestrator._user_gate_watcher = _reply
+    orchestrator._aa_chat_loop = _aa
+    orchestrator.launcher = _Launcher()
+    orchestrator.workspace = _Workspace()
+    orchestrator.executor = _Executor()
+    orchestrator._build_agent_mcp_config = lambda *_args, **_kwargs: "{}"
+    orchestrator._build_identity_prompt = lambda *_args, **_kwargs: ""
+    monkeypatch.setattr(co.asyncio, "wait_for", _observed_wait_for)
+    monkeypatch.setattr(co, "_agent_hint_relay", _hint)
+    monkeypatch.setattr(co, "_supervisor_loop", _supervisor)
+
+    baseline_tasks = asyncio.all_tasks()
+    running = asyncio.create_task(orchestrator._execute_task_graph(
+        {
+            "nodes": [{
+                "node_id": "work-a",
+                "requirement": "实现公告条",
+                "assigned_agent_ids": ["agent-a"],
+                "metadata": {},
+            }],
+            "node_dependencies": {},
+        },
+        [{"agent_id": "agent-a", "role": "frontend"}],
+        {},
+    ))
+    try:
+        await original_wait_for(grace_started.wait(), timeout=0.2)
+        await original_wait_for(all_runtime_started.wait(), timeout=0.2)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        await asyncio.sleep(0)
+
+        assert stopped == expected_runtime
+        pending = [
+            task for task in asyncio.all_tasks() - baseline_tasks
+            if not task.done()
+        ]
+        assert pending == []
+    finally:
+        leaked = [
+            task for task in asyncio.all_tasks() - baseline_tasks
+            if not task.done()
+        ]
+        for task in leaked:
+            task.cancel()
+        if leaked:
+            await asyncio.gather(*leaked, return_exceptions=True)
+
+
 def test_round_preflight_approval_token_binds_every_board_task():
     orchestrator = _orchestrator()
     gate = {

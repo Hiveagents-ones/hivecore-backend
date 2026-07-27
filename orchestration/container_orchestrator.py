@@ -14582,10 +14582,7 @@ class ContainerOrchestrator:
                                 asyncio.shield(watcher_task),
                                 timeout=_WATCHER_GRACE_SECONDS,
                             )
-                        except (
-                            asyncio.TimeoutError,
-                            asyncio.CancelledError,
-                        ):
+                        except asyncio.TimeoutError:
                             pass
                 finally:
                     runtime_tasks = [
