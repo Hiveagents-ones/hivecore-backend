@@ -2,8 +2,9 @@
 import pytest
 from datetime import timedelta
 from unittest.mock import patch
+from django.contrib.auth import get_user_model
 from django.utils import timezone
-from rest_framework.test import APIClient
+from rest_framework.test import APIClient, APIRequestFactory, force_authenticate
 
 from api.models import Project, Conversation
 from api.views import ProjectViewSetExtended
@@ -27,6 +28,16 @@ def tenant():
     from tenants.models import Tenant
 
     return Tenant.objects.create(name="Test Tenant", slug="lifecycle-test-tenant")
+
+
+def _tenant_lifecycle(tenant, user, project):
+    """Call lifecycle through the real TenantQuerySetMixin path."""
+    factory = APIRequestFactory()
+    raw = factory.get(f"/api/v1/projects/{project.id}/lifecycle/")
+    raw.tenant = tenant
+    force_authenticate(raw, user=user)
+    view = ProjectViewSetExtended.as_view({"get": "lifecycle"})
+    return view(raw, pk=project.id)
 
 
 @pytest.mark.django_db
@@ -194,6 +205,82 @@ def test_lifecycle_cancelled_latest_round_restores_previous_completed_round(
     assert body["stage"] == "accept"
     assert body["round"]["id"] == str(completed.id)
     assert body["round"]["round_number"] == 1
+
+
+@pytest.mark.django_db
+def test_lifecycle_cancelled_pin_only_uses_completed_rounds_before_it(tenant):
+    """A later completed row cannot replace the cancelled pinned attempt."""
+    user = get_user_model().objects.create(username="lifecycle-boundary")
+    project = Project.objects.create(
+        name="p-cancelled-boundary",
+        tenant=tenant,
+        phase=Project.Phase.WORKING,
+    )
+    previous = ExecutionRound.objects.create(
+        project=project,
+        tenant=tenant,
+        round_number=1,
+        status="completed",
+        user_acceptance="pending",
+    )
+    cancelled = ExecutionRound.objects.create(
+        project=project,
+        tenant=tenant,
+        round_number=2,
+        status="cancelled",
+    )
+    ExecutionRound.objects.create(
+        project=project,
+        tenant=tenant,
+        round_number=3,
+        status="completed",
+        user_acceptance="accepted",
+    )
+    project.latest_execution_round_id = str(cancelled.id)
+    project.save(update_fields=["latest_execution_round_id"])
+
+    resp = _tenant_lifecycle(tenant, user, project)
+
+    assert resp.status_code == 200
+    assert resp.data["stage"] == "accept"
+    assert resp.data["round"]["id"] == str(previous.id)
+
+
+@pytest.mark.django_db
+def test_lifecycle_ignores_pinned_round_from_another_project(tenant):
+    """A mutable project pointer cannot expose another project's round."""
+    user = get_user_model().objects.create(username="lifecycle-isolation")
+    project = Project.objects.create(
+        name="p-lifecycle-owner",
+        tenant=tenant,
+        phase=Project.Phase.WORKING,
+    )
+    from tenants.models import Tenant
+
+    other_tenant = Tenant.objects.create(
+        name="Other Tenant",
+        slug="lifecycle-other-tenant",
+    )
+    other_project = Project.objects.create(
+        name="p-lifecycle-other",
+        tenant=other_tenant,
+        phase=Project.Phase.WORKING,
+    )
+    foreign_round = ExecutionRound.objects.create(
+        project=other_project,
+        tenant=other_tenant,
+        round_number=1,
+        status="completed",
+        user_acceptance="pending",
+    )
+    project.latest_execution_round_id = str(foreign_round.id)
+    project.save(update_fields=["latest_execution_round_id"])
+
+    resp = _tenant_lifecycle(tenant, user, project)
+
+    assert resp.status_code == 200
+    assert resp.data["stage"] == "execute"
+    assert resp.data["round"] is None
 
 
 @pytest.mark.django_db

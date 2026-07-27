@@ -2761,28 +2761,33 @@ def _get_latest_round(project):
             ``project.latest_execution_round_id`` resolved to a row when it
             still exists, otherwise the highest ``round_number`` row for the
             project. When that row is cancelled, the latest completed round
-            is returned instead so the lifecycle can expose its delivery for
-            acceptance or continuation.
+            from an earlier round number is returned instead so the
+            lifecycle can expose its delivery for acceptance or continuation.
     """
     from execution.models import ExecutionRound
 
     round_obj = None
     if project.latest_execution_round_id:
         found = ExecutionRound.objects.filter(
-            id=project.latest_execution_round_id
+            id=project.latest_execution_round_id,
+            project=project,
         ).first()
         if found is not None:
             round_obj = found
     if round_obj is None:
         round_obj = (
             ExecutionRound.objects.filter(project=project)
-            .order_by("-round_number")
+            .order_by("-round_number", "-created_at")
             .first()
         )
     if round_obj is not None and round_obj.status == "cancelled":
         return (
-            ExecutionRound.objects.filter(project=project, status="completed")
-            .order_by("-round_number")
+            ExecutionRound.objects.filter(
+                project=project,
+                status="completed",
+                round_number__lt=round_obj.round_number,
+            )
+            .order_by("-round_number", "-created_at")
             .first()
         ) or round_obj
     return round_obj
