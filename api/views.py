@@ -444,6 +444,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         # Lazy import: execution.views.* lazy-imports api.models, so a
         # top-level import here would cycle; function-scope is safe.
         from execution.views import _infer_template_from_name
+        from api.team_estimator import _requirement_is_covered_by_plan
 
         project = self.get_object()
         conversation_id = request.data.get("conversation_id")
@@ -501,19 +502,19 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
             }
             for r in req_objs if r['content']
         ]
-        current_req_ids = {r['id'] for r in estimator_input}
-        covered_req_ids = {
-            str(req_id)
-            for role in roles
-            for req_id in (role.get('assigned_requirement_ids') or [])
-        }
-        stale_team_plan = bool(current_req_ids - covered_req_ids)
+        stale_requirement_ids = sorted(
+            requirement['id']
+            for requirement in estimator_input
+            if not _requirement_is_covered_by_plan(requirement, roles)
+        )
+        stale_team_plan = bool(stale_requirement_ids)
         if stale_team_plan:
             logger.warning(
                 "[confirm_team] stale team_plan for project %s: "
-                "missing current requirement ids %s; re-estimating",
+                "missing or role-incompatible requirement ids %s; "
+                "re-estimating",
                 project.id,
-                sorted(current_req_ids - covered_req_ids),
+                stale_requirement_ids,
             )
             roles = []
 

@@ -87,3 +87,28 @@ def test_fixup_normalizes_int_ids():
     out, fixed = _fixup_coverage(roles, reqs)
     assert fixed == []
     assert out[0]["assigned_requirement_ids"] == ["101"]
+
+
+def test_fixup_removes_incompatible_owners_without_duplicating_assignment():
+    from api.team_estimator import _fixup_coverage
+
+    roles = [
+        {
+            "name": "前端工程师",
+            "assigned_requirement_ids": ["1", "2"],
+        },
+        {
+            "name": "后端工程师",
+            "assigned_requirement_ids": ["2"],
+        },
+    ]
+    reqs = [
+        {"id": "1", "content": "登录接口", "role": "后端工程师"},
+        {"id": "2", "content": "订单接口", "role": "后端工程师"},
+    ]
+
+    out, fixed = _fixup_coverage(roles, reqs)
+
+    assert set(fixed) == {"1", "2"}
+    assert out[0]["assigned_requirement_ids"] == []
+    assert out[1]["assigned_requirement_ids"] == ["2", "1"]

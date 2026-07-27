@@ -241,3 +241,79 @@ def test_confirm_team_repairs_incomplete_inline_estimate_coverage():
     assert sorted(
         project.team_members.values_list("agent_name", flat=True),
     ) == ["前端工程师", "后端工程师"]
+
+
+@pytest.mark.django_db
+def test_confirm_team_reestimates_when_requirement_role_changes_with_same_id():
+    """An in-place role update must invalidate the old ID-complete plan."""
+    from api.tasks.chat_tasks import _save_single_requirement
+
+    project, conv, req1, req2 = _make_project_with_requirements()
+    req1.role = "前端工程师"
+    req1.save(update_fields=["role"])
+    req2.role = "UI设计师"
+    req2.save(update_fields=["role"])
+    _set_team_plan(project, [
+        {
+            "name": "前端工程师",
+            "brief": "实现登录页面",
+            "assigned_requirement_ids": [str(req1.id)],
+        },
+        {
+            "name": "UI设计师",
+            "brief": "设计仪表盘",
+            "assigned_requirement_ids": [str(req2.id)],
+        },
+    ])
+
+    saved = _save_single_requirement(conv, {
+        "action": "update",
+        "id": str(req1.id),
+        "content": "implement login API",
+        "role": "后端工程师",
+    })
+    assert saved is not None
+    assert str(saved["id"]) == str(req1.id)
+
+    refreshed_plan = [
+        {
+            "name": "后端工程师",
+            "brief": "实现登录接口",
+            "assigned_requirement_ids": [str(req1.id)],
+        },
+        {
+            "name": "UI设计师",
+            "brief": "设计仪表盘",
+            "assigned_requirement_ids": [str(req2.id)],
+        },
+    ]
+    client = APIClient()
+    client.force_authenticate(user=None)
+    with _bypass_tenant_filter(), patch(
+        "api.team_estimator.estimate_team",
+        return_value={"roles": refreshed_plan, "error": ""},
+    ) as estimate_team:
+        resp = client.post(
+            f"/api/v1/projects/{project.id}/confirm-team/",
+            {"conversation_id": str(conv.id)},
+            format="json",
+        )
+
+    assert resp.status_code == 200, resp.content
+    estimate_team.assert_called_once_with([
+        {
+            "id": str(req1.id),
+            "content": "implement login API",
+            "role": "后端工程师",
+        },
+        {
+            "id": str(req2.id),
+            "content": "dashboard",
+            "role": "UI设计师",
+        },
+    ])
+    project.refresh_from_db()
+    assert project.team_plan == refreshed_plan
+    assert sorted(
+        project.team_members.values_list("agent_name", flat=True),
+    ) == ["UI设计师", "后端工程师"]

@@ -196,6 +196,58 @@ def _format_requirements_text(requirements: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _role_names_compatible(requirement_role: str, plan_role: str) -> bool:
+    """Return whether two role labels explicitly describe the same role."""
+    requirement_name = (requirement_role or "").strip().casefold()
+    plan_name = (plan_role or "").strip().casefold()
+    if not requirement_name:
+        return True
+    if not plan_name:
+        return False
+    if requirement_name in plan_name or plan_name in requirement_name:
+        return True
+
+    # The two LLM stages commonly alternate only the conventional suffix,
+    # e.g. "前端开发" and "前端工程师".  Strip a suffix only when it is the
+    # whole trailing qualifier; this deliberately does not collapse distinct
+    # roles such as "前端资源工程师" into "前端开发".
+    suffixes = ("开发工程师", "开发人员", "工程师", "开发")
+
+    def strip_suffix(name: str) -> str:
+        for suffix in suffixes:
+            if name.endswith(suffix) and len(name) > len(suffix):
+                return name[:-len(suffix)]
+        return name
+
+    return strip_suffix(requirement_name) == strip_suffix(plan_name)
+
+
+def _requirement_is_covered_by_plan(
+    requirement: dict[str, Any],
+    roles: list[dict[str, Any]],
+) -> bool:
+    """Return whether a requirement ID is owned by a compatible plan role."""
+    requirement_id = requirement.get("id")
+    if requirement_id is None:
+        return False
+    requirement_id = str(requirement_id)
+    owners = [
+        role
+        for role in roles
+        if requirement_id in {
+            str(value)
+            for value in (role.get("assigned_requirement_ids") or [])
+        }
+    ]
+    if not owners:
+        return False
+    requirement_role = (requirement.get("role") or "").strip()
+    return not requirement_role or any(
+        _role_names_compatible(requirement_role, role.get("name", "") or "")
+        for role in owners
+    )
+
+
 def _fixup_coverage(
     roles: list[dict[str, Any]],
     requirements: list[dict[str, Any]],
@@ -209,8 +261,10 @@ def _fixup_coverage(
 
     Unassigned requirements are grouped by their ``role`` annotation and
     attached to a produced role whose name matches; if no produced role
-    matches, a new role is appended per missing category — this is the
-    structural "requirement domains → team composition" guarantee.
+    matches, a new role is appended per missing category.  Existing owners
+    whose role is incompatible are removed first, while compatible owners are
+    preserved.  This is the structural "requirement domains → team
+    composition" guarantee.
 
     Args:
         roles (`list[dict[str, Any]]`):
@@ -221,20 +275,54 @@ def _fixup_coverage(
     Returns:
         `tuple[list[dict[str, Any]], list[str]]`:
             ``(roles, fixed_ids)`` where ``fixed_ids`` are the requirement
-            ids that had to be re-attached or given a new role.
+            ids whose incompatible owner was removed, or that had to be
+            re-attached or given a new role.
     """
-    assigned: set[str] = set()
     for role in roles:
         ids = [str(i) for i in (role.get("assigned_requirement_ids") or [])]
         role["assigned_requirement_ids"] = ids
-        assigned.update(ids)
 
-    unassigned = [
-        r for r in requirements
-        if str(r.get("id")) not in assigned and r.get("id") is not None
-    ]
+    fixed: list[str] = []
+    unassigned: list[dict[str, Any]] = []
+    for requirement in requirements:
+        requirement_id = requirement.get("id")
+        if requirement_id is None:
+            continue
+        requirement_id = str(requirement_id)
+        requirement_role = (requirement.get("role") or "").strip()
+        owners = [
+            role
+            for role in roles
+            if requirement_id in role["assigned_requirement_ids"]
+        ]
+        if not requirement_role:
+            if not owners:
+                unassigned.append(requirement)
+            continue
+
+        compatible_owner_exists = False
+        removed_incompatible_owner = False
+        for owner in owners:
+            if _role_names_compatible(
+                requirement_role,
+                owner.get("name", "") or "",
+            ):
+                compatible_owner_exists = True
+                continue
+            owner["assigned_requirement_ids"] = [
+                value
+                for value in owner["assigned_requirement_ids"]
+                if value != requirement_id
+            ]
+            removed_incompatible_owner = True
+
+        if removed_incompatible_owner:
+            fixed.append(requirement_id)
+        if not compatible_owner_exists:
+            unassigned.append(requirement)
+
     if not unassigned:
-        return roles, []
+        return roles, fixed
 
     by_role: dict[str, list[str]] = {}
     for r in unassigned:
@@ -242,13 +330,12 @@ def _fixup_coverage(
             (r.get("role") or "").strip(), [],
         ).append(str(r.get("id")))
 
-    fixed: list[str] = []
     for req_role, ids in by_role.items():
         target = None
         if req_role:
             for role in roles:
                 name = role.get("name", "") or ""
-                if req_role in name or (name and name in req_role):
+                if _role_names_compatible(req_role, name):
                     target = role
                     break
         if target is None and roles and not req_role:
@@ -265,7 +352,7 @@ def _fixup_coverage(
                 "assigned_requirement_ids": list(ids),
                 "persona_candidates": [],
             })
-        fixed.extend(ids)
+        fixed.extend(req_id for req_id in ids if req_id not in fixed)
     return roles, fixed
 
 
@@ -339,8 +426,9 @@ def estimate_team(requirements: list[dict[str, Any]]) -> dict[str, Any]:
                 roles, fixed_ids = _fixup_coverage(roles, requirements)
                 if fixed_ids:
                     logger.warning(
-                        "[team_estimator] LLM plan left %d requirement(s) "
-                        "unassigned — coverage fixup applied: %s",
+                        "[team_estimator] LLM plan had %d missing or "
+                        "role-incompatible requirement assignment(s) — "
+                        "coverage fixup applied: %s",
                         len(fixed_ids), fixed_ids,
                     )
                 valid_ids = _valid_persona_ids()
