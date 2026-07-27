@@ -73,6 +73,34 @@ def test_lifecycle_execute_stage_with_running_round(client_all_projects, tenant)
 
 
 @pytest.mark.django_db
+def test_lifecycle_failed_round_returns_to_clarify(client_all_projects, tenant):
+    """A terminal failure must expose the retry path instead of fake activity."""
+    conv = Conversation.objects.create()
+    project = Project.objects.create(
+        name="p-failed",
+        phase=Project.Phase.WORKING,
+        main_conversation=conv,
+    )
+    rnd = ExecutionRound.objects.create(
+        project=project,
+        tenant=tenant,
+        round_number=2,
+        status="failed",
+        error_message="用户拒绝了执行前确认",
+    )
+    project.latest_execution_round_id = str(rnd.id)
+    project.save(update_fields=["latest_execution_round_id"])
+
+    resp = client_all_projects.get(f"/api/v1/projects/{project.id}/lifecycle/")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["stage"] == "clarify"
+    assert body["conversation_id"] == conv.id
+    assert body["round"]["id"] == str(rnd.id)
+
+
+@pytest.mark.django_db
 def test_lifecycle_accept_stage_when_round_completed_pending_acceptance(client_all_projects, tenant):
     project = Project.objects.create(name="p3", phase=Project.Phase.WORKING)
     rnd = ExecutionRound.objects.create(

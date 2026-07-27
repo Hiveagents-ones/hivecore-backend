@@ -2878,7 +2878,10 @@ def _derive_lifecycle_stage(project, round_obj):
         if getattr(round_obj, "user_acceptance", "pending") == "accepted":
             return "deliver"
         return "accept"
-    if round_obj is not None and round_obj.status == "cancelled":
+    # Terminal rounds with no delivery must expose the clarification/retry
+    # path.  Falling through to ``project.phase == working`` would render the
+    # failed round as "AI 团队工作中" forever and leave no way to continue.
+    if round_obj is not None and round_obj.status in ("failed", "cancelled"):
         return "clarify"
     if project.phase in ("team_building", "working"):
         return "execute"
