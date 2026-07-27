@@ -190,6 +190,8 @@ async def test_invoke_agent_for_plan_uses_tagged_direct_a2a():
     assert call["agent_role"] == "Agent-X"
     assert call["context"].startswith("plan this change")
     assert "CONFIRM FIRST" in call["context"]
+    assert "不得在计划阶段调用" in call["context"]
+    assert "计划的第一步" in call["context"]
     assert call["metadata"]["plan_critique_plan_only"] == "true"
     assert call["metadata"]["skip_plan_critique"] == "true"
     assert call["node_id"].startswith("plan-critique-Agent-X-")

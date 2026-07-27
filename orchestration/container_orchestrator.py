@@ -6374,6 +6374,11 @@ class ContainerOrchestrator:
         direct_prompt = planner_prompt
         if confirmation_notice and confirmation_notice not in direct_prompt:
             direct_prompt += confirmation_notice
+        direct_prompt += (
+            "\n\n你现在处于只读计划阶段。不得在计划阶段调用任何确认工具；"
+            "若需求要求确认，请把 `mcp__user-gate__request_confirmation` "
+            "写为计划的第一步，并只输出计划要求的 JSON。真正调用由实际执行任务完成。"
+        )
         node_id = (
             f"plan-critique-{agent_id}-{int(time.monotonic() * 1000)}"
         )
