@@ -1222,13 +1222,20 @@ def _cleanup_stale_eci_tasks(
         )
         client = Client(config)
 
-        request = DescribeContainerGroupsRequest(
-            region_id=region,
-            status="Running",
-            limit=100,
-        )
-        response = client.describe_container_groups(request)
-        groups = response.body.container_groups or []
+        groups = []
+        next_token = None
+        while True:
+            request = DescribeContainerGroupsRequest(
+                region_id=region,
+                status="Running",
+                limit=20,
+                next_token=next_token,
+            )
+            response = client.describe_container_groups(request)
+            groups.extend(response.body.container_groups or [])
+            next_token = getattr(response.body, "next_token", None)
+            if not next_token:
+                break
 
         if not groups:
             logger.info("No running ECI container groups found")

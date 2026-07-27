@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 """Regression tests for preview expiry and ECI cleanup ownership."""
 import asyncio
+import concurrent.futures
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone as dt_timezone
 import os
 from pathlib import Path
 import runpy
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 import warnings
@@ -415,3 +418,177 @@ def test_preview_expiry_cleanup_is_registered_in_beat():
     assert entries["cleanup-expired-previews"]["task"] == (
         "execution.preview_tasks.cleanup_expired_previews"
     )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_manual_stop_serializes_extension_success(preview_rows):
+    """An extension must not report extended behind an in-flight old stop."""
+    tenant, _, execution_round = preview_rows
+    session = _create_preview(
+        execution_round,
+        expires_at=timezone.now() + timedelta(hours=1),
+    )
+    user = get_user_model().objects.create_user(
+        username="preview-concurrency-user",
+        password="irrelevant-for-force-authenticate",
+    )
+    request = APIRequestFactory().post(
+        f"/api/v1/execution/rounds/{execution_round.id}/preview/extend/",
+        {"hours": 24},
+        format="json",
+    )
+    request.tenant = tenant
+    force_authenticate(request, user=user)
+
+    # SQLite has no SELECT FOR UPDATE. Model its row-lock behavior around the
+    # real QuerySet flag so this fails if either atomic() or
+    # select_for_update() is removed from either concurrent code path.
+    from django.db.models.query import QuerySet
+
+    row_lock = threading.Lock()
+    transaction_state = threading.local()
+    original_get = QuerySet.get
+    extension_lock_attempted = threading.Event()
+
+    @contextmanager
+    def serialized_atomic(*args, **kwargs):
+        del args, kwargs
+        transaction_state.in_atomic = True
+        transaction_state.held_locks = []
+        try:
+            yield
+        finally:
+            for held_lock in reversed(transaction_state.held_locks):
+                held_lock.release()
+            transaction_state.in_atomic = False
+
+    def locking_get(queryset, *args, **kwargs):
+        if queryset.query.select_for_update:
+            if not getattr(transaction_state, "in_atomic", False):
+                raise RuntimeError("select_for_update outside atomic")
+            if getattr(transaction_state, "is_extension", False):
+                extension_lock_attempted.set()
+            row_lock.acquire()
+            transaction_state.held_locks.append(row_lock)
+        return original_get(queryset, *args, **kwargs)
+
+    stop_entered = threading.Event()
+    release_stop = threading.Event()
+
+    async def slow_stop(*args, **kwargs):
+        del args, kwargs
+        stop_entered.set()
+        if not release_stop.wait(timeout=3):
+            raise TimeoutError("test did not release stop")
+        return True
+
+    def extend_request():
+        transaction_state.is_extension = True
+        try:
+            return PreviewExtendView.as_view()(request, pk=execution_round.id)
+        finally:
+            transaction_state.is_extension = False
+
+    with patch(
+        "django.db.transaction.atomic",
+        serialized_atomic,
+    ), patch(
+        "django.db.models.query.QuerySet.get",
+        locking_get,
+    ), patch(
+        "execution.preview_service.stop_ecs_container",
+        side_effect=slow_stop,
+    ), concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        stop_future = executor.submit(stop_preview_task.run, str(session.id))
+        assert stop_entered.wait(timeout=3)
+        extend_future = executor.submit(extend_request)
+        assert extension_lock_attempted.wait(timeout=3)
+        release_stop.set()
+        stop_result = stop_future.result(timeout=3)
+        extend_response = extend_future.result(timeout=3)
+
+    session.refresh_from_db()
+    assert stop_result["status"] == "stopped"
+    assert extend_response.data["status"] == "not_running"
+    assert session.status == "stopped"
+
+
+@pytest.mark.django_db
+def test_generic_cleanup_paginates_active_and_terminal_previews(preview_rows):
+    """Later ECI pages must preserve active previews and reclaim leftovers."""
+    tenant, project, active_round = preview_rows
+    _create_preview(
+        active_round,
+        expires_at=timezone.now() + timedelta(days=3),
+    )
+    stopped_round = ExecutionRound.objects.create(
+        tenant=tenant,
+        project=project,
+        status="completed",
+        ecs_context={
+            "task_arn": "eci-terminal-page-2",
+            "container_group_id": "eci-terminal-page-2",
+        },
+    )
+    _create_preview(
+        stopped_round,
+        expires_at=timezone.now() - timedelta(days=1),
+        status="stopped",
+    )
+    created_at = (
+        datetime.now(dt_timezone.utc) - timedelta(hours=72)
+    ).isoformat().replace("+00:00", "Z")
+
+    def group(container_id, execution_id):
+        return SimpleNamespace(
+            container_group_id=container_id,
+            container_group_name=container_id,
+            creation_time=created_at,
+            tags=[
+                SimpleNamespace(key="execution_id", value=execution_id),
+                SimpleNamespace(key="tenant_id", value=str(tenant.id)),
+                SimpleNamespace(key="role", value="orchestrator"),
+            ],
+        )
+
+    pages = {
+        None: SimpleNamespace(
+            body=SimpleNamespace(
+                container_groups=[group("eci-ordinary-page-1", "ordinary-1")],
+                next_token="page-2",
+            ),
+        ),
+        "page-2": SimpleNamespace(
+            body=SimpleNamespace(
+                container_groups=[
+                    group("eci-preview-extended", str(active_round.id)),
+                    group("eci-terminal-page-2", str(stopped_round.id)),
+                ],
+                next_token=None,
+            ),
+        ),
+    }
+    requests = []
+    fake_client = MagicMock()
+
+    def describe(request):
+        requests.append((request.limit, request.next_token))
+        return pages[request.next_token]
+
+    fake_client.describe_container_groups.side_effect = describe
+    with patch(
+        "alibabacloud_eci20180808.client.Client",
+        return_value=fake_client,
+    ), patch(
+        "alibabacloud_tea_openapi.models.Config",
+        return_value=MagicMock(),
+    ):
+        result = _cleanup_stale_eci_tasks(max_age_hours=24, dry_run=False)
+
+    deleted_ids = [
+        call.args[0].container_group_id
+        for call in fake_client.delete_container_group.call_args_list
+    ]
+    assert requests == [(20, None), (20, "page-2")]
+    assert result["checked"] == 3
+    assert deleted_ids == ["eci-ordinary-page-1", "eci-terminal-page-2"]

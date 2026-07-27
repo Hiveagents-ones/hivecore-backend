@@ -266,35 +266,50 @@ def stop_preview_task(self, session_id: str) -> dict:
     Returns:
         dict: Result with status
     """
+    from django.db import transaction
     from execution.models import PreviewSession
     from execution.preview_service import stop_ecs_container
 
     logger.info(f"[StopPreview] Stopping preview session {session_id}")
 
     try:
-        session = PreviewSession.objects.select_related("execution_round").get(id=session_id)
+        # Use the same row-lock protocol as extension and expiry cleanup.
+        # Holding the lock through the remote stop prevents a concurrent
+        # extension from reporting success for a container being deleted.
+        with transaction.atomic():
+            session = (
+                PreviewSession.objects.select_for_update()
+                .select_related("execution_round")
+                .get(id=session_id)
+            )
 
-        # Stop ECS container (no ALB cleanup needed - direct IP access)
-        task_arn = session.ecs_task_arn
-        if task_arn:
-            success = _run_async(stop_ecs_container(
-                task_arn,
-                "Preview session stopped",
-            ))
-            if not success:
-                logger.warning(
-                    "[StopPreview] Container stop failed; keeping session "
-                    "running for retry: %s",
-                    session.preview_hash,
-                )
+            if session.status not in ("running", "building"):
                 return {
-                    "status": "failed",
+                    "status": "not_running",
                     "preview_hash": session.preview_hash,
-                    "error": "Container stop failed",
                 }
 
-        # Update session status
-        session.mark_stopped()
+            # Stop ECS container (no ALB cleanup needed - direct IP access)
+            task_arn = session.ecs_task_arn
+            if task_arn:
+                success = _run_async(stop_ecs_container(
+                    task_arn,
+                    "Preview session stopped",
+                ))
+                if not success:
+                    logger.warning(
+                        "[StopPreview] Container stop failed; keeping "
+                        "session running for retry: %s",
+                        session.preview_hash,
+                    )
+                    return {
+                        "status": "failed",
+                        "preview_hash": session.preview_hash,
+                        "error": "Container stop failed",
+                    }
+
+            # Update session status before releasing the row lock.
+            session.mark_stopped()
 
         logger.info(f"[StopPreview] Preview stopped: {session.preview_hash}")
         return {"status": "stopped", "preview_hash": session.preview_hash}
