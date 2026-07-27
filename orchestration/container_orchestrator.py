@@ -14421,9 +14421,8 @@ class ContainerOrchestrator:
             usergate_scan_task = asyncio.create_task(
                 self._user_gate_scan_loop()
             )
-            usergate_reply_task = (
-                preflight_reply_task
-                or asyncio.create_task(self._user_gate_watcher())
+            usergate_reply_task = asyncio.create_task(
+                self._user_gate_watcher()
             )
 
             # Start AA chat loop (PokeBall) concurrently
@@ -14565,133 +14564,132 @@ class ContainerOrchestrator:
                         )
 
             watchdog_task = asyncio.create_task(_watchdog_loop())
-
-            board_results = await asyncio.gather(
-                *board_coros, return_exceptions=True
-            )
-            watchdog_task.cancel()
+            board_results: list[Any] = []
+            board_gather_completed = False
             try:
-                await watchdog_task
-            except (asyncio.CancelledError, Exception):
-                pass
-
-            # --- Cancel background tasks ---
-            hint_task.cancel()
-            for _ug_task in (usergate_scan_task, usergate_reply_task):
-                _ug_task.cancel()
+                board_results = await asyncio.gather(
+                    *board_coros, return_exceptions=True
+                )
+                board_gather_completed = True
+            finally:
                 try:
-                    await _ug_task
-                except (asyncio.CancelledError, Exception):
-                    pass
-            if aa_chat_task is not None:
-                aa_chat_task.cancel()
-                try:
-                    await aa_chat_task
-                except asyncio.CancelledError:
-                    pass
-
-            # --- Graceful watcher shutdown + post-execution rollback ---
-            if watcher_task is not None:
-                # Grace period: let watcher process any buffered events
-                # before cancelling.  The debounce is 3s, so 5s gives
-                # enough margin for the final event + API calls.
-                _WATCHER_GRACE_SECONDS = 5
-                try:
-                    await asyncio.wait_for(
-                        asyncio.shield(watcher_task),
-                        timeout=_WATCHER_GRACE_SECONDS,
-                    )
-                except (asyncio.TimeoutError, asyncio.CancelledError):
-                    pass
-                # Now cancel if still running
-                if not watcher_task.done():
-                    watcher_task.cancel()
-                    try:
-                        await watcher_task
-                    except asyncio.CancelledError:
-                        pass
-
-                # Post-execution: check for pending_rollbacks that were
-                # never consumed by _on_board_task_complete (race B).
-                if self._watcher_ctx:
-                    leftover = dict(self._watcher_ctx.pending_rollbacks)
-                    if leftover:
-                        logger.info(
-                            "Post-execution: %d pending rollback(s) from "
-                            "tasks that completed during watcher processing",
-                            len(leftover),
-                        )
-                        for tid, rb_info in leftover.items():
-                            await self._insert_rollback_task(
-                                rb_info["agent_id"],
-                                tid,
-                                rb_info.get("requirement_content", ""),
-                                "",  # output unavailable post-execution
-                                self._watcher_ctx,
-                            )
-
-                    # Collect all rollback task IDs that were inserted
-                    rollback_tids_by_agent: dict[str, list[str]] = {}
-                    for tid, aid in self._watcher_ctx.node_agent.items():
-                        if tid.startswith("rollback-"):
-                            rollback_tids_by_agent.setdefault(
-                                aid, [],
-                            ).append(tid)
-
-                    # Check which rollbacks are still pending (never
-                    # executed because the agent's board loop exited).
-                    for aid, rb_tids in rollback_tids_by_agent.items():
-                        inst = self._agent_instances.get(aid)
-                        if not inst:
-                            continue
+                    if board_gather_completed and watcher_task is not None:
+                        # Preserve the normal-path grace period so the
+                        # requirement watcher can flush its final debounce.
+                        _WATCHER_GRACE_SECONDS = 5
                         try:
-                            board_data = (
-                                await self.executor.get_agent_taskboard(
-                                    inst.url,
-                                )
+                            await asyncio.wait_for(
+                                asyncio.shield(watcher_task),
+                                timeout=_WATCHER_GRACE_SECONDS,
+                            )
+                        except (
+                            asyncio.TimeoutError,
+                            asyncio.CancelledError,
+                        ):
+                            pass
+                finally:
+                    runtime_tasks = [
+                        task for task in (
+                            watcher_task,
+                            usergate_scan_task,
+                            usergate_reply_task,
+                            aa_chat_task,
+                            hint_task,
+                            supervisor_task,
+                            watchdog_task,
+                        )
+                        if task is not None
+                    ]
+                    for runtime_task in runtime_tasks:
+                        if not runtime_task.done():
+                            runtime_task.cancel()
+                    if runtime_tasks:
+                        await asyncio.gather(
+                            *runtime_tasks,
+                            return_exceptions=True,
+                        )
+
+            # Post-execution: check for pending_rollbacks that were never
+            # consumed by _on_board_task_complete (race B).
+            if watcher_task is not None and self._watcher_ctx:
+                leftover = dict(self._watcher_ctx.pending_rollbacks)
+                if leftover:
+                    logger.info(
+                        "Post-execution: %d pending rollback(s) from "
+                        "tasks that completed during watcher processing",
+                        len(leftover),
+                    )
+                    for tid, rb_info in leftover.items():
+                        await self._insert_rollback_task(
+                            rb_info["agent_id"],
+                            tid,
+                            rb_info.get("requirement_content", ""),
+                            "",  # output unavailable post-execution
+                            self._watcher_ctx,
+                        )
+
+                # Collect all rollback task IDs that were inserted
+                rollback_tids_by_agent: dict[str, list[str]] = {}
+                for tid, aid in self._watcher_ctx.node_agent.items():
+                    if tid.startswith("rollback-"):
+                        rollback_tids_by_agent.setdefault(
+                            aid, [],
+                        ).append(tid)
+
+                # Check which rollbacks are still pending (never
+                # executed because the agent's board loop exited).
+                for aid, rb_tids in rollback_tids_by_agent.items():
+                    inst = self._agent_instances.get(aid)
+                    if not inst:
+                        continue
+                    try:
+                        board_data = (
+                            await self.executor.get_agent_taskboard(
+                                inst.url,
+                            )
+                        )
+                    except Exception:
+                        continue
+                    unexecuted = [
+                        t for t in board_data.get("tasks", [])
+                        if t["task_id"] in rb_tids
+                        and t.get("status") == "pending"
+                    ]
+                    if unexecuted:
+                        logger.info(
+                            "Re-triggering agent %s for %d unexecuted "
+                            "rollback task(s)",
+                            aid, len(unexecuted),
+                        )
+                        try:
+                            result = await asyncio.wait_for(
+                                self.executor.execute_board(
+                                    agent_url=inst.url,
+                                    agent_role=inst.role,
+                                    context=(
+                                        "Follow-up: execute remaining "
+                                        "rollback tasks on your board."
+                                    ),
+                                    on_task_complete=(
+                                        _on_board_task_complete
+                                    ),
+                                    on_task_failed=(
+                                        _on_board_task_failed
+                                    ),
+                                    agent_id=aid,
+                                ),
+                                timeout=300,
+                            )
+                        except asyncio.TimeoutError:
+                            logger.warning(
+                                "Rollback re-trigger timed out for "
+                                "agent %s", aid,
                             )
                         except Exception:
-                            continue
-                        unexecuted = [
-                            t for t in board_data.get("tasks", [])
-                            if t["task_id"] in rb_tids
-                            and t.get("status") == "pending"
-                        ]
-                        if unexecuted:
-                            logger.info(
-                                "Re-triggering agent %s for %d unexecuted "
-                                "rollback task(s)",
-                                aid, len(unexecuted),
+                            logger.exception(
+                                "Rollback re-trigger failed for "
+                                "agent %s", aid,
                             )
-                            try:
-                                result = await asyncio.wait_for(
-                                    self.executor.execute_board(
-                                        agent_url=inst.url,
-                                        agent_role=inst.role,
-                                        context=(
-                                            "Follow-up: execute remaining "
-                                            "rollback tasks on your board."
-                                        ),
-                                        on_task_complete=(
-                                            _on_board_task_complete
-                                        ),
-                                        on_task_failed=(
-                                            _on_board_task_failed
-                                        ),
-                                        agent_id=aid,
-                                    ),
-                                    timeout=300,
-                                )
-                            except asyncio.TimeoutError:
-                                logger.warning(
-                                    "Rollback re-trigger timed out for "
-                                    "agent %s", aid,
-                                )
-                            except Exception:
-                                logger.exception(
-                                    "Rollback re-trigger failed for "
-                                    "agent %s", aid,
-                                )
 
             for aid, res in zip(board_agents, board_results):
                 if isinstance(res, Exception):
