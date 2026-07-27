@@ -410,3 +410,81 @@ def test_malformed_contract_fields_are_normalized_or_skipped(caplog):
     warning_text = "\n".join(record.message for record in caplog.records)
     assert "/api/v1/bad-method" in warning_text
     assert "/api/v1/unknown-provider" in warning_text
+
+
+def test_openapi_operation_ownership_overrides_path_level(caplog):
+    """Operation ownership must beat path ownership without wrong probes."""
+    orch = _build_orch()
+    consensus = {
+        "repos": [
+            {
+                "name": "backend-a", "port": 8080,
+                "framework": "Express", "agents": ["Agent-A"],
+                "health": "",
+            },
+            {
+                "name": "backend-b", "port": 9090,
+                "framework": "Express", "agents": ["Agent-B"],
+                "health": "",
+            },
+        ],
+        "api_contracts": {
+            "paths": {
+                "/api/v1/layered": {
+                    "provider": "backend-a",
+                    "x-provider": "backend-b",
+                    "get": {},
+                    "post": {"owner": "Agent-B"},
+                    "patch": {
+                        "provider": "backend-b",
+                        "owner": "Agent-A",
+                    },
+                },
+            },
+        },
+    }
+    return_codes = iter([0, 0, 22, 22, 22])
+    calls = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append(args)
+        proc = MagicMock()
+        proc.returncode = next(return_codes)
+        proc.communicate = AsyncMock(return_value=(b"", b""))
+        return proc
+
+    logger = logging.getLogger("orchestration.container_orchestrator")
+    logger.propagate = True
+    logger.disabled = False
+    logger.setLevel(logging.WARNING)
+
+    with caplog.at_level(
+        logging.WARNING, logger="orchestration.container_orchestrator",
+    ), patch(
+        "asyncio.create_subprocess_exec", side_effect=fake_exec,
+    ):
+        issues = asyncio.run(
+            orch._pre_acceptance_check(consensus, service_url=None),
+        )
+
+    assert issues == []
+    api_urls = [
+        args[-1] for args in calls
+        if isinstance(args[-1], str) and "/api/" in args[-1]
+    ]
+    assert api_urls == [
+        "http://localhost:8080/api/v1/layered",
+        "http://localhost:9090/api/v1/layered",
+        "http://localhost:9090/api/v1/layered",
+    ]
+    errors = orch._pending_precheck_api_errors
+    assert [error.get("method") for error in errors] == [
+        "GET", "POST", "PATCH",
+    ]
+    assert [error.get("service") for error in errors] == [
+        "backend-a", "backend-b", "backend-b",
+    ]
+    warning_text = "\n".join(record.message for record in caplog.records)
+    assert "ownership conflict" in warning_text
+    assert "GET" in warning_text
+    assert "PATCH" in warning_text

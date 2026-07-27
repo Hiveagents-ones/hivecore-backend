@@ -2129,6 +2129,7 @@ _FRONTEND_API_CALL_PATTERN = (
 _PRECHECK_HTTP_METHODS = {
     "get", "post", "put", "delete", "patch", "head", "options",
 }
+_PRECHECK_OWNERSHIP_FIELDS = ("provider", "x-provider", "owner")
 
 
 def _normalize_precheck_api_contracts(
@@ -2194,9 +2195,15 @@ def _normalize_precheck_api_contracts(
                 and key.lower() in _PRECHECK_HTTP_METHODS
             ]
             if operation_keys:
+                path_ownership = {
+                    field: metadata[field]
+                    for field in _PRECHECK_OWNERSHIP_FIELDS
+                    if field in metadata
+                }
                 inherited = {
                     key: value for key, value in metadata.items()
                     if key not in operation_keys
+                    and key not in _PRECHECK_OWNERSHIP_FIELDS
                 }
                 for operation_key in operation_keys:
                     operation = metadata.get(operation_key)
@@ -2211,6 +2218,14 @@ def _normalize_precheck_api_contracts(
                     contract.update(operation)
                     contract["path"] = path
                     contract["method"] = operation_key.upper()
+                    contract["_precheck_ownership_layers"] = {
+                        "operation": {
+                            field: operation[field]
+                            for field in _PRECHECK_OWNERSHIP_FIELDS
+                            if field in operation
+                        },
+                        "path": path_ownership,
+                    }
                     raw_contracts.append(contract)
                 continue
 
@@ -2224,53 +2239,94 @@ def _normalize_precheck_api_contracts(
         )
         return []
 
-    def _resolve_provider(contract: dict, path: str) -> str:
-        """Resolve a contract's service repo without guessing ownership."""
-        for field in ("provider", "x-provider"):
-            raw_provider = contract.get(field)
-            if raw_provider is None or raw_provider == "":
-                continue
-            if not isinstance(raw_provider, str):
-                logger.warning(
-                    "[PreCheck] contract %s field %s must be str, got %s",
-                    path, field, type(raw_provider).__name__,
-                )
-                continue
-            candidate = raw_provider.strip()
-            if not candidate:
-                continue
-            if candidate in repo_names:
-                return candidate
-            matches = owner_repos.get(candidate, set())
-            if len(matches) == 1:
-                return next(iter(matches))
+    def _resolve_ownership_field(
+        field: str,
+        raw_value: object,
+        path: str,
+        layer_name: str,
+    ) -> str:
+        """Resolve one ownership field to exactly one declared repo."""
+        if not isinstance(raw_value, str):
             logger.warning(
-                "[PreCheck] contract %s %s=%r does not resolve to one repo",
-                path, field, raw_provider,
+                "[PreCheck] contract %s %s-level %s must be str, got %s",
+                path, layer_name, field, type(raw_value).__name__,
             )
+            return ""
+        candidate = raw_value.strip()
+        if not candidate:
+            logger.warning(
+                "[PreCheck] contract %s %s-level %s is empty",
+                path, layer_name, field,
+            )
+            return ""
 
-        owner = contract.get("owner")
-        if owner is None or owner == "":
-            logger.warning(
-                "[PreCheck] contract %s has no resolvable provider or owner",
-                path,
-            )
-            return ""
-        if not isinstance(owner, str):
-            logger.warning(
-                "[PreCheck] contract %s owner must be str, got %s",
-                path, type(owner).__name__,
-            )
-            return ""
-        matches = owner_repos.get(owner.strip(), set())
+        if field != "owner" and candidate in repo_names:
+            return candidate
+        matches = owner_repos.get(candidate, set())
         if len(matches) == 1:
             return next(iter(matches))
         logger.warning(
-            "[PreCheck] contract %s owner=%r maps to %d repos; "
-            "provider unresolved",
-            path, owner, len(matches),
+            "[PreCheck] contract %s %s-level %s=%r maps to %d repos",
+            path, layer_name, field, raw_value, len(matches),
         )
         return ""
+
+    def _resolve_provider(contract: dict, path: str) -> str:
+        """Resolve ownership with operation-before-path precedence.
+
+        Within one layer the deterministic order is provider, x-provider,
+        owner.  Conflicting fields are logged before the first field wins.
+        """
+        layers = contract.pop("_precheck_ownership_layers", None)
+        if isinstance(layers, dict):
+            operation_layer = layers.get("operation")
+            path_layer = layers.get("path")
+            if isinstance(operation_layer, dict) and operation_layer:
+                ownership = operation_layer
+                layer_name = "operation"
+            elif isinstance(path_layer, dict):
+                ownership = path_layer
+                layer_name = "path"
+            else:
+                ownership = {}
+                layer_name = "path"
+        else:
+            ownership = {
+                field: contract[field]
+                for field in _PRECHECK_OWNERSHIP_FIELDS
+                if field in contract
+            }
+            layer_name = "contract"
+
+        resolved: list[tuple[str, object, str]] = []
+        for field in _PRECHECK_OWNERSHIP_FIELDS:
+            if field not in ownership:
+                continue
+            raw_value = ownership[field]
+            repo_name = _resolve_ownership_field(
+                field, raw_value, path, layer_name,
+            )
+            if repo_name:
+                resolved.append((field, raw_value, repo_name))
+
+        if not resolved:
+            logger.warning(
+                "[PreCheck] contract %s has no resolvable %s ownership",
+                path, layer_name,
+            )
+            return ""
+
+        winner_field, winner_value, winner_repo = resolved[0]
+        conflicts = [entry for entry in resolved if entry[2] != winner_repo]
+        if conflicts:
+            method = contract.get("method", "?")
+            logger.warning(
+                "[PreCheck] %s %s ownership conflict at %s level: %r; "
+                "using %s=%r -> %s",
+                method, path, layer_name, resolved,
+                winner_field, winner_value, winner_repo,
+            )
+        return winner_repo
 
     normalized: list[dict] = []
     for contract in raw_contracts:
