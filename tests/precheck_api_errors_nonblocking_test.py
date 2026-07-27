@@ -16,6 +16,7 @@ blocking issues list.  ``port_unreachable`` / ``port_drifted`` /
 ``health_unreachable`` remain blocking (true env failures).
 """
 import asyncio
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 
@@ -260,3 +261,152 @@ def test_legacy_paths_contract_is_probed_like_current_list_shape():
     assert error.get("method") == "POST"
     assert error.get("port") == 8080
     assert error.get("agents") == ["Agent-1"]
+
+
+def test_legacy_owner_resolves_provider_from_repo_agents():
+    """A legacy endpoint owner must select its uniquely owned repo."""
+    orch = _build_orch()
+    consensus = {
+        "repos": [{
+            "name": "backend", "port": 8080,
+            "framework": "Express", "agents": ["Agent-1"], "health": "",
+        }],
+        "api_contracts": {
+            "paths": {
+                "/api/v1/owned": {
+                    "method": "GET",
+                    "owner": "Agent-1",
+                },
+            },
+        },
+    }
+    fake_exec = _make_curl_sequence([0, 22])
+
+    with patch(
+        "asyncio.create_subprocess_exec", side_effect=fake_exec,
+    ):
+        issues = asyncio.run(
+            orch._pre_acceptance_check(consensus, service_url=None),
+        )
+
+    assert issues == []
+    assert len(orch._pending_precheck_api_errors) == 1
+    error = orch._pending_precheck_api_errors[0]
+    assert error.get("service") == "backend"
+    assert error.get("path") == "/api/v1/owned"
+    assert error.get("agents") == ["Agent-1"]
+
+
+def test_openapi_operations_expand_with_x_provider_and_owner():
+    """Every OpenAPI verb must retain its independently resolved provider."""
+    orch = _build_orch()
+    consensus = {
+        "repos": [{
+            "name": "backend", "port": 8080,
+            "framework": "Express", "agents": ["Agent-1"], "health": "",
+        }],
+        "api_contracts": {
+            "paths": {
+                "/api/v1/multi": {
+                    "get": {"x-provider": "backend"},
+                    "post": {"owner": "Agent-1"},
+                },
+            },
+        },
+    }
+    fake_exec = _make_curl_sequence([0, 22, 22])
+
+    with patch(
+        "asyncio.create_subprocess_exec", side_effect=fake_exec,
+    ):
+        issues = asyncio.run(
+            orch._pre_acceptance_check(consensus, service_url=None),
+        )
+
+    assert issues == []
+    errors = orch._pending_precheck_api_errors
+    assert len(errors) == 2
+    assert [error.get("method") for error in errors] == ["GET", "POST"]
+    assert [error.get("service") for error in errors] == [
+        "backend", "backend",
+    ]
+    assert [error.get("path") for error in errors] == [
+        "/api/v1/multi", "/api/v1/multi",
+    ]
+
+
+def test_malformed_contract_fields_are_normalized_or_skipped(caplog):
+    """Malformed fields must not crash or silently bypass API probing."""
+    orch = _build_orch()
+    consensus = {
+        "repos": [{
+            "name": "backend", "port": 8080,
+            "framework": "Express", "agents": ["Agent-1"], "health": "",
+        }],
+        "api_contracts": [
+            {
+                "path": "/api/v1/default-method",
+                "method": None,
+                "provider": "backend",
+            },
+            {
+                "path": "/api/v1/bad-method",
+                "method": ["POST"],
+                "provider": "backend",
+            },
+            {
+                "path": "/api/v1/owner-fallback",
+                "method": "GET",
+                "provider": 42,
+                "owner": "Agent-1",
+            },
+            {"path": 123, "method": "GET", "provider": "backend"},
+            {"path": "   ", "method": "GET", "provider": "backend"},
+            {
+                "path": "/api/v1/trimmed",
+                "method": " post ",
+                "provider": " backend ",
+            },
+            {
+                "path": "/api/v1/unknown-provider",
+                "method": "GET",
+                "provider": "missing",
+            },
+            "not-a-contract",
+        ],
+    }
+    fake_exec = _make_curl_sequence([0, 22, 22, 22])
+    caught = None
+    logger = logging.getLogger("orchestration.container_orchestrator")
+    logger.propagate = True
+    logger.disabled = False
+    logger.setLevel(logging.WARNING)
+
+    with caplog.at_level(
+        logging.WARNING, logger="orchestration.container_orchestrator",
+    ), patch(
+        "asyncio.create_subprocess_exec", side_effect=fake_exec,
+    ):
+        try:
+            issues = asyncio.run(
+                orch._pre_acceptance_check(consensus, service_url=None),
+            )
+        except Exception as exc:  # regression guard: no malformed crash
+            caught = exc
+            issues = []
+
+    assert caught is None
+    assert issues == []
+    errors = orch._pending_precheck_api_errors
+    assert [error.get("path") for error in errors] == [
+        "/api/v1/default-method",
+        "/api/v1/owner-fallback",
+        "/api/v1/trimmed",
+    ]
+    assert [error.get("method") for error in errors] == [
+        "GET", "GET", "POST",
+    ]
+    assert all(error.get("service") == "backend" for error in errors)
+    warning_text = "\n".join(record.message for record in caplog.records)
+    assert "/api/v1/bad-method" in warning_text
+    assert "/api/v1/unknown-provider" in warning_text

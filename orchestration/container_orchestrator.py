@@ -2126,10 +2126,14 @@ _FRONTEND_API_CALL_PATTERN = (
         \(\s*['"`](/api/[^'"`?]+)
     )"""
 )
+_PRECHECK_HTTP_METHODS = {
+    "get", "post", "put", "delete", "patch", "head", "options",
+}
 
 
 def _normalize_precheck_api_contracts(
     api_contracts: object,
+    repos: object,
 ) -> list[dict]:
     """Normalize current and legacy contract shapes for PreCheck.
 
@@ -2139,21 +2143,166 @@ def _normalize_precheck_api_contracts(
     so it must consume either representation without iterating dict keys as
     contract objects.
     """
+    repo_names: set[str] = set()
+    owner_repos: dict[str, set[str]] = {}
+    if isinstance(repos, list):
+        for repo in repos:
+            if not isinstance(repo, dict):
+                continue
+            repo_name = repo.get("name")
+            agents = repo.get("agents")
+            if not isinstance(repo_name, str) or not repo_name.strip():
+                continue
+            repo_name = repo_name.strip()
+            repo_names.add(repo_name)
+            if not isinstance(agents, list):
+                continue
+            for agent_id in agents:
+                if isinstance(agent_id, str) and agent_id.strip():
+                    agent_id = agent_id.strip()
+                    owner_repos.setdefault(agent_id, set()).add(repo_name)
+
+    raw_contracts: list[dict] = []
     if isinstance(api_contracts, list):
-        return [entry for entry in api_contracts if isinstance(entry, dict)]
-    if not isinstance(api_contracts, dict):
+        for entry in api_contracts:
+            if isinstance(entry, dict):
+                raw_contracts.append(dict(entry))
+            else:
+                logger.warning(
+                    "[PreCheck] skipping non-dict contract entry: %r",
+                    type(entry).__name__,
+                )
+    elif isinstance(api_contracts, dict):
+        paths = api_contracts.get("paths")
+        if not isinstance(paths, dict):
+            logger.warning(
+                "[PreCheck] legacy contract 'paths' must be a dict, got %s",
+                type(paths).__name__,
+            )
+            return []
+
+        for path, metadata in paths.items():
+            if not isinstance(metadata, dict):
+                logger.warning(
+                    "[PreCheck] skipping contract path %r with %s metadata",
+                    path, type(metadata).__name__,
+                )
+                continue
+            operation_keys = [
+                key for key in metadata
+                if isinstance(key, str)
+                and key.lower() in _PRECHECK_HTTP_METHODS
+            ]
+            if operation_keys:
+                inherited = {
+                    key: value for key, value in metadata.items()
+                    if key not in operation_keys
+                }
+                for operation_key in operation_keys:
+                    operation = metadata.get(operation_key)
+                    if not isinstance(operation, dict):
+                        logger.warning(
+                            "[PreCheck] skipping %s %r with %s operation",
+                            operation_key.upper(), path,
+                            type(operation).__name__,
+                        )
+                        continue
+                    contract = dict(inherited)
+                    contract.update(operation)
+                    contract["path"] = path
+                    contract["method"] = operation_key.upper()
+                    raw_contracts.append(contract)
+                continue
+
+            contract = dict(metadata)
+            contract["path"] = path
+            raw_contracts.append(contract)
+    else:
+        logger.warning(
+            "[PreCheck] api_contracts must be list or dict, got %s",
+            type(api_contracts).__name__,
+        )
         return []
 
-    paths = api_contracts.get("paths")
-    if not isinstance(paths, dict):
-        return []
+    def _resolve_provider(contract: dict, path: str) -> str:
+        """Resolve a contract's service repo without guessing ownership."""
+        for field in ("provider", "x-provider"):
+            raw_provider = contract.get(field)
+            if raw_provider is None or raw_provider == "":
+                continue
+            if not isinstance(raw_provider, str):
+                logger.warning(
+                    "[PreCheck] contract %s field %s must be str, got %s",
+                    path, field, type(raw_provider).__name__,
+                )
+                continue
+            candidate = raw_provider.strip()
+            if not candidate:
+                continue
+            if candidate in repo_names:
+                return candidate
+            matches = owner_repos.get(candidate, set())
+            if len(matches) == 1:
+                return next(iter(matches))
+            logger.warning(
+                "[PreCheck] contract %s %s=%r does not resolve to one repo",
+                path, field, raw_provider,
+            )
+
+        owner = contract.get("owner")
+        if owner is None or owner == "":
+            logger.warning(
+                "[PreCheck] contract %s has no resolvable provider or owner",
+                path,
+            )
+            return ""
+        if not isinstance(owner, str):
+            logger.warning(
+                "[PreCheck] contract %s owner must be str, got %s",
+                path, type(owner).__name__,
+            )
+            return ""
+        matches = owner_repos.get(owner.strip(), set())
+        if len(matches) == 1:
+            return next(iter(matches))
+        logger.warning(
+            "[PreCheck] contract %s owner=%r maps to %d repos; "
+            "provider unresolved",
+            path, owner, len(matches),
+        )
+        return ""
 
     normalized: list[dict] = []
-    for path, metadata in paths.items():
-        if not isinstance(path, str) or not isinstance(metadata, dict):
+    for contract in raw_contracts:
+        path = contract.get("path")
+        if not isinstance(path, str) or not path.strip():
+            logger.warning(
+                "[PreCheck] skipping contract with invalid path: %r", path,
+            )
             continue
-        contract = dict(metadata)
+        path = path.strip()
+
+        raw_method = contract.get("method")
+        if raw_method is None or raw_method == "":
+            method = "GET"
+        elif isinstance(raw_method, str) and raw_method.strip():
+            method = raw_method.strip().upper()
+        else:
+            logger.warning(
+                "[PreCheck] skipping contract %s with invalid method: %r",
+                path, raw_method,
+            )
+            continue
+        if method.lower() not in _PRECHECK_HTTP_METHODS:
+            logger.warning(
+                "[PreCheck] skipping contract %s with unsupported method %r",
+                path, method,
+            )
+            continue
+
         contract["path"] = path
+        contract["method"] = method
+        contract["provider"] = _resolve_provider(contract, path)
         normalized.append(contract)
     return normalized
 
@@ -23482,6 +23631,7 @@ class ContainerOrchestrator:
         repos = consensus.get("repos", [])
         contracts = _normalize_precheck_api_contracts(
             consensus.get("api_contracts", []),
+            repos,
         )
 
         if not repos:
@@ -23634,9 +23784,14 @@ class ContainerOrchestrator:
         self._pending_precheck_api_errors = []
         api_errors = []
         for contract in contracts:
-            path = contract.get("path", "")
-            method = contract.get("method", "GET").upper()
-            provider = contract.get("provider", "")
+            path = contract.get("path")
+            method = contract.get("method")
+            provider = contract.get("provider")
+            if not all(
+                isinstance(value, str) and value
+                for value in (path, method, provider)
+            ):
+                continue
             # Find provider port
             provider_port = 0
             for repo in repos:
