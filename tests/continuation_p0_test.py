@@ -513,3 +513,61 @@ def test_payload_skips_ordinary_failed_round():
     payload = build_continuation_payload(str(p.id))
     assert payload is not None
     assert payload["source_round_id"] == str(done.id)
+
+
+# ---------------------------------------------------------------------------
+# Requirement reset scope (project 800 round-5 root cause)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.django_db
+def test_first_round_reactivates_passed_and_failed():
+    from api.models import Conversation, Project, Requirement
+    from execution.models import ExecutionRound
+    from orchestration.tasks import _reset_requirements_for_round
+    from tenants.models import Tenant
+
+    t = Tenant.objects.create(name="t", slug="req-reset-first")
+    conv = Conversation.objects.create()
+    p = Project.objects.create(name="p", tenant=t, main_conversation=conv)
+    Requirement.objects.create(conversation=conv, content="a", status="passed")
+    Requirement.objects.create(conversation=conv, content="b", status="failed")
+    Requirement.objects.create(
+        conversation=conv, content="c", status="cancelled")
+
+    n = _reset_requirements_for_round(p, Requirement, ExecutionRound)
+
+    assert n == 2
+    assert Requirement.objects.filter(
+        conversation=conv, status="active").count() == 2
+    # cancelled is never resurrected
+    assert Requirement.objects.filter(
+        conversation=conv, status="cancelled").count() == 1
+
+
+@pytest.mark.django_db
+def test_continuation_round_keeps_passed_requirements_out_of_scope():
+    """The delivered backlog must not become fresh work again."""
+    from api.models import Conversation, Project, Requirement
+    from execution.models import ExecutionRound
+    from orchestration.tasks import _reset_requirements_for_round
+    from tenants.models import Tenant
+
+    t = Tenant.objects.create(name="t", slug="req-reset-cont")
+    conv = Conversation.objects.create()
+    p = Project.objects.create(name="p", tenant=t, main_conversation=conv)
+    ExecutionRound.objects.create(
+        project=p, tenant=t, round_number=1, status="completed",
+    )
+    Requirement.objects.create(conversation=conv, content="old", status="passed")
+    Requirement.objects.create(
+        conversation=conv, content="broken", status="failed")
+    Requirement.objects.create(conversation=conv, content="new", status="active")
+
+    n = _reset_requirements_for_round(p, Requirement, ExecutionRound)
+
+    assert n == 1  # only the failed one
+    assert Requirement.objects.filter(
+        conversation=conv, status="passed").count() == 1
+    # work set = the genuinely new requirement + the failed one
+    assert Requirement.objects.filter(
+        conversation=conv, status="active").count() == 2

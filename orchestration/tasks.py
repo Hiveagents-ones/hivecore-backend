@@ -779,18 +779,27 @@ async def _execute_a2a_async(
     tenant_id = str(execution_round.tenant_id)
     project_id = str(project.id)
 
-    # Reset passed/failed requirements back to active so the container
-    # API can fetch them (it filters by status='active').
-    # Do NOT reset 'cancelled' — those were deliberately removed by the user.
+    # Reset requirements back to active so the container API can fetch
+    # them (it filters by status='active').  Do NOT reset 'cancelled' —
+    # those were deliberately removed by the user.
+    #
+    # Continuation rounds keep already-passed requirements as 'passed':
+    # their code is restored from the previous round's tarball, so
+    # re-activating them made every incremental round re-execute the
+    # whole backlog. Project 800 round 5 proved the cost — one new
+    # requirement ("change the banner copy") drowned among 18 restored
+    # ones, the planner burned its budget on regression work and the
+    # actual ask was never implemented. Regression protection does not
+    # depend on this reset: it runs off _passed_reqs_snapshot in
+    # plan-critique plus the restored acceptance map.
     if project.main_conversation_id:
         from api.models import Requirement
-        reset_count = Requirement.objects.filter(
-            conversation_id=project.main_conversation_id,
-            status__in=["passed", "failed"],
-        ).update(status="active")
+        reset_count = _reset_requirements_for_round(
+            project, Requirement, ExecutionRound,
+        )
         if reset_count:
             logger.info(
-                "Reset %d passed/failed requirements to active for conv %s",
+                "Reset %d requirements to active for conv %s",
                 reset_count, project.main_conversation_id,
             )
 
@@ -3262,6 +3271,49 @@ def _update_requirement_statuses(execution_round, acceptance: dict) -> None:
             )
     except Exception as exc:
         logger.warning("Failed to update requirement statuses: %s", exc)
+
+
+def _reset_requirements_for_round(project, requirement_model, round_model):
+    """Re-activate the requirements this round should actually work on.
+
+    First rounds (and any project without a completed round behind it)
+    resurrect both ``passed`` and ``failed`` requirements — nothing is
+    restored into the workspace, so everything must be built.
+
+    Continuation rounds resurrect ``failed`` only: passed work already
+    exists in the restored repos, and re-activating it makes the planner
+    treat the entire delivered backlog as fresh work, starving the
+    round's actual new requirement (project 800 round 5).
+
+    Args:
+        project (`api.models.Project`):
+            Project owning the conversation whose requirements are reset.
+        requirement_model (`type`):
+            The ``Requirement`` model class (passed in to keep this
+            module import-light).
+        round_model (`type`):
+            The ``ExecutionRound`` model class.
+
+    Returns:
+        `int`:
+            Number of requirement rows re-activated.
+    """
+    is_continuation = round_model.objects.filter(
+        project=project, status="completed",
+    ).exists()
+    statuses = ["failed"] if is_continuation else ["passed", "failed"]
+    logger.info(
+        "[requirements] reset scope=%s (continuation=%s) for project %s",
+        statuses, is_continuation, project.id,
+    )
+    return (
+        requirement_model.objects
+        .filter(
+            conversation_id=project.main_conversation_id,
+            status__in=statuses,
+        )
+        .update(status="active")
+    )
 
 
 def _deduct_ecs_cost(execution_round) -> None:
