@@ -225,7 +225,7 @@ def test_stop_api_claim_blocks_extension_before_task_starts(
     session.full_clean(exclude=["preview_config"])
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_broker_failure_returns_error_and_periodic_cleanup_recovers(
     preview_rows,
 ):
@@ -248,6 +248,9 @@ def test_broker_failure_returns_error_and_periodic_cleanup_recovers(
     force_authenticate(request, user=user)
 
     with patch(
+        "execution.preview_tasks.reload_caddy_task.delay",
+        side_effect=RuntimeError("broker unavailable"),
+    ), patch(
         "execution.preview_views.stop_preview_task.delay",
         side_effect=RuntimeError("broker unavailable"),
     ):
