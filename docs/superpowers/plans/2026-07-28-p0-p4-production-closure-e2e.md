@@ -85,7 +85,7 @@ Open the current delivery URL from the project API/UI and record the announcemen
 
 Expected: one visible frontend-engineer identity, zero raw `Agent-800-*`/`Agent 800-*`/`008-1agent`, and exactly one announcement component.
 
-### Task 3: Execute Round 8 deterministic User Gate
+### Task 3: Execute the next production round (expected Round 12) deterministic User Gate
 
 **Files:**
 - Reference: `orchestration/container_orchestrator.py:368-420`
@@ -246,7 +246,7 @@ Pass only when the action evidence is structured, externally reproducible, and t
 - Test: `frontend/src/pages/ProjectShell/stages/deliver/ScheduleCard.test.tsx`
 
 **Interfaces:**
-- Consumes: completed Round 8 and scheduled-round state.
+- Consumes: the completed next production round and scheduled-round state.
 - Produces: browser evidence that every user-facing project surface renders and behaves correctly.
 
 - [ ] **Step 1: Sweep all routes at desktop viewport**
