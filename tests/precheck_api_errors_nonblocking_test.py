@@ -196,3 +196,67 @@ def test_no_errors_empty_stash():
     ), (
         f"no api_unreachable should be in issues; got {issues!r}"
     )
+
+
+def test_legacy_empty_paths_survives_initial_and_rerun_precheck():
+    """A remembered ``{"paths": {}}`` contract must stay a no-API spec."""
+    orch = _build_orch()
+    consensus = {
+        "repos": [{
+            "name": "frontend", "port": 5173,
+            "framework": "Vite", "agents": ["Agent-1"], "health": "",
+        }],
+        "api_contracts": {"paths": {}},
+    }
+    fake_exec = _make_curl_sequence([0, 0])
+
+    with patch(
+        "asyncio.create_subprocess_exec", side_effect=fake_exec,
+    ):
+        initial_issues = asyncio.run(
+            orch._pre_acceptance_check(consensus, service_url=None),
+        )
+        rerun_issues = asyncio.run(
+            orch._pre_acceptance_check(consensus, service_url=None),
+        )
+
+    assert initial_issues == []
+    assert rerun_issues == []
+    assert orch._pending_precheck_api_errors == []
+
+
+def test_legacy_paths_contract_is_probed_like_current_list_shape():
+    """Legacy path metadata must retain its method/provider semantics."""
+    orch = _build_orch()
+    consensus = {
+        "repos": [{
+            "name": "backend", "port": 8080,
+            "framework": "Express", "agents": ["Agent-1"], "health": "",
+        }],
+        "api_contracts": {
+            "paths": {
+                "/api/v1/legacy": {
+                    "method": "POST",
+                    "provider": "backend",
+                },
+            },
+        },
+    }
+    fake_exec = _make_curl_sequence([0, 22])
+
+    with patch(
+        "asyncio.create_subprocess_exec", side_effect=fake_exec,
+    ):
+        issues = asyncio.run(
+            orch._pre_acceptance_check(consensus, service_url=None),
+        )
+
+    assert issues == []
+    assert len(orch._pending_precheck_api_errors) == 1
+    error = orch._pending_precheck_api_errors[0]
+    assert error.get("type") == "api_unreachable"
+    assert error.get("service") == "backend"
+    assert error.get("path") == "/api/v1/legacy"
+    assert error.get("method") == "POST"
+    assert error.get("port") == 8080
+    assert error.get("agents") == ["Agent-1"]

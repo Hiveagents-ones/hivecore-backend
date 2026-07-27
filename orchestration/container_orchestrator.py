@@ -2128,6 +2128,36 @@ _FRONTEND_API_CALL_PATTERN = (
 )
 
 
+def _normalize_precheck_api_contracts(
+    api_contracts: object,
+) -> list[dict]:
+    """Normalize current and legacy contract shapes for PreCheck.
+
+    Consensus uses a flat list of contract dictionaries, while persisted
+    projects may still contain the on-disk ``{"paths": {...}}`` shape.
+    PreCheck runs for both the initial acceptance and every re-validation,
+    so it must consume either representation without iterating dict keys as
+    contract objects.
+    """
+    if isinstance(api_contracts, list):
+        return [entry for entry in api_contracts if isinstance(entry, dict)]
+    if not isinstance(api_contracts, dict):
+        return []
+
+    paths = api_contracts.get("paths")
+    if not isinstance(paths, dict):
+        return []
+
+    normalized: list[dict] = []
+    for path, metadata in paths.items():
+        if not isinstance(path, str) or not isinstance(metadata, dict):
+            continue
+        contract = dict(metadata)
+        contract["path"] = path
+        normalized.append(contract)
+    return normalized
+
+
 def _check_contract_drift(
     repos_dir: str,
     api_contracts: list[dict] | None,
@@ -23450,7 +23480,9 @@ class ContainerOrchestrator:
         # targeted action_items instead.
         self._pending_precheck_env_issues = []
         repos = consensus.get("repos", [])
-        contracts = consensus.get("api_contracts", [])
+        contracts = _normalize_precheck_api_contracts(
+            consensus.get("api_contracts", []),
+        )
 
         if not repos:
             return issues
@@ -23680,7 +23712,7 @@ class ContainerOrchestrator:
                 self.workspace, "repo_dir", None,
             ) or getattr(self, "_shared_dir", "/workspace/delivery")
             drift = _check_contract_drift(
-                repos_dir, consensus.get("api_contracts", []),
+                repos_dir, contracts,
             )
             if drift:
                 logger.warning(
