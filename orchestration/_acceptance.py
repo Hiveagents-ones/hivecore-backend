@@ -46,6 +46,15 @@ _LOOP_RC = -2
 _LOOP_WINDOW = 10      # sliding window size
 _LOOP_THRESHOLD = 3    # same pattern N times = loop
 
+# The orchestrator Docker image installs Playwright globally with npm and
+# downloads the matching browser revision into this shared cache.  Acceptance
+# probes must use these absolute paths together; a delivery repo may contain a
+# different local Playwright version that would otherwise shadow the image CLI.
+_GLOBAL_NODE_BINARY = "/usr/local/bin/node"
+_GLOBAL_PLAYWRIGHT_CLI = "/usr/local/lib/node_modules/playwright/cli.js"
+_GLOBAL_PLAYWRIGHT_MODULE = "/usr/local/lib/node_modules/playwright"
+_PLAYWRIGHT_BROWSERS_PATH = "/opt/playwright-browsers"
+
 
 # -----------------------------------------------------------------------
 # Helpers
@@ -4316,16 +4325,15 @@ class AcceptanceValidator:
     async def _check_playwright(self) -> str:
         """Deterministic check: is Playwright + Chromium available?
 
-        Runs ``npx playwright test --version`` and a quick browser launch
-        test.  Returns a prompt snippet telling the LLM exactly what is
+        Runs the image's global Playwright CLI and module by absolute path,
+        then performs a quick browser launch test against the image's browser
+        cache.  Returns a prompt snippet telling the LLM exactly what is
         available so it does NOT waste turns installing.
         """
-        repo_dir = self.workspace.repo_dir
-
         # Ensure we find the globally-installed Playwright + browsers
         pw_env = {
             **os.environ,
-            "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
+            "PLAYWRIGHT_BROWSERS_PATH": _PLAYWRIGHT_BROWSERS_PATH,
             "NODE_PATH": "/usr/local/lib/node_modules",
         }
 
@@ -4338,11 +4346,12 @@ class AcceptanceValidator:
         import glob as _glob
         if not os.path.isfile("/opt/google/chrome/chrome"):
             chrome_bins = _glob.glob(
-                "/opt/playwright-browsers/chromium-*/chrome-linux*/chrome"
+                f"{_PLAYWRIGHT_BROWSERS_PATH}/"
+                "chromium-*/chrome-linux*/chrome"
             )
             if not chrome_bins:
                 chrome_bins = _glob.glob(
-                    "/opt/playwright-browsers/*/chrome"
+                    f"{_PLAYWRIGHT_BROWSERS_PATH}/*/chrome"
                 )
             if chrome_bins:
                 chrome_bin = chrome_bins[0]
@@ -4421,10 +4430,11 @@ class AcceptanceValidator:
         # 1. Check playwright CLI
         try:
             proc = await asyncio.create_subprocess_exec(
-                "npx", "playwright", "--version",
+                _GLOBAL_NODE_BINARY,
+                _GLOBAL_PLAYWRIGHT_CLI,
+                "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=repo_dir,
                 env=pw_env,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
@@ -4441,7 +4451,7 @@ class AcceptanceValidator:
 
         # 2. Quick browser launch test
         test_script = (
-            "const {chromium}=require('playwright');"
+            "const {chromium}=require(process.argv[1]);"
             "(async()=>{"
             "try{const b=await chromium.launch({headless:true});"
             "await b.close();console.log('OK')}"
@@ -4450,10 +4460,12 @@ class AcceptanceValidator:
         )
         try:
             proc = await asyncio.create_subprocess_exec(
-                "node", "-e", test_script,
+                _GLOBAL_NODE_BINARY,
+                "-e",
+                test_script,
+                _GLOBAL_PLAYWRIGHT_MODULE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=repo_dir,
                 env=pw_env,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
