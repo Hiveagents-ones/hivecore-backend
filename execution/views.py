@@ -2547,8 +2547,16 @@ class OrchestratorCallbackView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        # Idempotency: skip if already completed / failed
+        # Idempotency: terminal callbacks must not replay result processing,
+        # billing settlement, or artifact creation.  A failed round can become
+        # terminal before its container callback arrives (for example, when a
+        # round-preflight gate is rejected), so cleanup still has to be retried
+        # before returning.
         if execution_round.status in ("completed", "failed", "cancelled"):
+            if execution_round.status == "failed" and not preview_ready:
+                self._cleanup_failed_container(
+                    execution_round.ecs_context or {},
+                )
             logger.info(
                 "[OrchestratorCallback] Already %s, ignoring: %s",
                 execution_round.status, execution_round_id,
@@ -2659,41 +2667,58 @@ class OrchestratorCallbackView(APIView):
         if container_group_id and not preview_ready and not result.get("success"):
             # Only delete on failure; on success, preview_decision_task
             # handles container lifecycle (keep for preview or stop).
-            # Skip delete if container is in standby (KEEP_ALIVE=1) — lets
-            # POST /re-accept work on failed rounds.
-            if not self._container_in_standby(ecs_context):
-                import os as _os
-                try:
-                    keep_minutes = int(
-                        _os.environ.get("KEEP_FAILED_CONTAINER_MINUTES", "0")
-                    )
-                except ValueError:
-                    keep_minutes = 0
-                if keep_minutes > 0:
-                    from execution.tasks import delete_eci_container_delayed
-                    delete_eci_container_delayed.apply_async(
-                        args=[container_group_id],
-                        countdown=keep_minutes * 60,
-                    )
-                    logger.info(
-                        "[OrchestratorCallback] Scheduled delete of %s in %dm "
-                        "(KEEP_FAILED_CONTAINER_MINUTES)",
-                        container_group_id, keep_minutes,
-                    )
-                else:
-                    self._delete_eci_container(container_group_id)
-            else:
-                logger.info(
-                    "[OrchestratorCallback] Container %s in standby, "
-                    "skipping delete (POST /shutdown to exit)",
-                    container_group_id,
-                )
+            self._cleanup_failed_container(ecs_context)
 
         logger.info(
             "[OrchestratorCallback] Completed: %s success=%s",
             execution_round_id, result.get("success"),
         )
         return Response({"status": "ok"})
+
+    def _cleanup_failed_container(self, ecs_context: dict) -> None:
+        """Best-effort cleanup for a failed round's container.
+
+        This operation is intentionally retryable: duplicate terminal
+        callbacks may call it again so a transient cloud deletion failure
+        does not permanently leak the container.
+        """
+        container_group_id = ecs_context.get(
+            "container_group_id",
+            ecs_context.get("task_arn", ""),
+        )
+        if not container_group_id:
+            return
+
+        # Skip delete if container is in standby (KEEP_ALIVE=1) — lets
+        # POST /re-accept work on failed rounds.
+        if self._container_in_standby(ecs_context):
+            logger.info(
+                "[OrchestratorCallback] Container %s in standby, "
+                "skipping delete (POST /shutdown to exit)",
+                container_group_id,
+            )
+            return
+
+        import os as _os
+        try:
+            keep_minutes = int(
+                _os.environ.get("KEEP_FAILED_CONTAINER_MINUTES", "0")
+            )
+        except ValueError:
+            keep_minutes = 0
+        if keep_minutes > 0:
+            from execution.tasks import delete_eci_container_delayed
+            delete_eci_container_delayed.apply_async(
+                args=[container_group_id],
+                countdown=keep_minutes * 60,
+            )
+            logger.info(
+                "[OrchestratorCallback] Scheduled delete of %s in %dm "
+                "(KEEP_FAILED_CONTAINER_MINUTES)",
+                container_group_id, keep_minutes,
+            )
+        else:
+            self._delete_eci_container(container_group_id)
 
     @staticmethod
     def _container_in_standby(ecs_context: dict) -> bool:
