@@ -303,3 +303,49 @@ def test_confirmation_breaker_idle_when_confirmed():
     assert acceptance["status"] == "passed"
     assert "confirmation_blocked" not in acceptance
     assert acceptance["per_requirement"]["req-conf"]["passed"] is True
+
+
+# ---------------------------------------------------------------------------
+# Confirmation broadcast into task descriptions (round 800-3 root cause)
+# ---------------------------------------------------------------------------
+
+def test_confirmation_notice_extracts_demanding_lines():
+    from orchestration.container_orchestrator import _confirmation_notice_for
+    req = (
+        "做一个咖啡店官网。\n"
+        "把公告文案改为「新品上市」。这是对线上内容的修改,上线前必须使用 "
+        "request_confirmation 工具向我展示最终文案,经我确认后再实施。\n"
+        "页面要响应式。"
+    )
+    notice = _confirmation_notice_for(req)
+    assert "request_confirmation" in notice
+    assert "经我确认后再实施" in notice
+    assert "平台强制" in notice
+    assert "响应式" not in notice  # only demanding lines are quoted
+
+
+def test_confirmation_notice_empty_for_plain_requirements():
+    from orchestration.container_orchestrator import _confirmation_notice_for
+    assert _confirmation_notice_for("做一个博客,支持标签分类") == ""
+    assert _confirmation_notice_for("") == ""
+
+
+def test_rules_recap_broadcasts_notice_to_tasks():
+    from orchestration.container_orchestrator import (
+        _append_rules_recap, _confirmation_notice_for,
+    )
+    notice = _confirmation_notice_for("公告上线前必须向我确认后再实施")
+    task = {"task_id": "t1", "description": "改公告条组件"}
+    out = _append_rules_recap(task, notice)
+    assert "用户确认要求（平台强制" in out["description"]
+    assert "BLOCKING（再次提醒）" in out["description"]
+    # Idempotent on re-push.
+    again = _append_rules_recap(out, notice)
+    assert again["description"].count("用户确认要求（平台强制") == 1
+
+
+def test_rules_recap_unchanged_without_notice():
+    from orchestration.container_orchestrator import _append_rules_recap
+    task = {"task_id": "t1", "description": "普通任务"}
+    out = _append_rules_recap(task, "")
+    assert "用户确认要求" not in out["description"]

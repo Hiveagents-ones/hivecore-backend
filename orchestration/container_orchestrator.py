@@ -323,12 +323,61 @@ _MANAGER_R2_COLLABORATIVE_INSTRUCTION = (
 )
 
 
-def _append_rules_recap(task: dict) -> dict:
+# P4 confirmation broadcast: task decomposition rewrites requirement
+# text and demonstrably drops process constraints (project 800 r1-r3:
+# "须经用户确认" never reached any subtask description, so neither the
+# agent BLOCKING rule nor the plan-critic 5b rule ever saw a trigger
+# word). Detection is mechanical — same intent as the acceptance
+# guardrail regex — and the notice is broadcast to EVERY task of the
+# round: cheap, 100% recall, and it re-arms the downstream defenses.
+_CONFIRMATION_REQ_RE = re.compile(
+    r"request_confirmation|向我确认|向用户确认|需.{0,3}(?:我|用户).{0,3}确认"
+    r"|经(?:我|用户).{0,3}(?:确认|同意)|征得.{0,6}同意|确认后(?:再|才)"
+    r"|获得.{0,4}确认|(?:我|用户)确认后",
+)
+
+
+def _confirmation_notice_for(requirement_text: str) -> str:
+    """Build the per-task confirmation broadcast for this round.
+
+    Extracts the requirement lines that demand user confirmation and
+    wraps them in a hard notice. Empty string when nothing matches —
+    tasks then carry no extra text.
+    """
+    if not requirement_text:
+        return ""
+    hits = [
+        line.strip()
+        for line in re.split(r"[\n。]", requirement_text)
+        if line.strip() and _CONFIRMATION_REQ_RE.search(line)
+    ]
+    if not hits:
+        return ""
+    quoted = "\n".join(f"> {h}" for h in hits[:5])[:800]
+    return (
+        "\n\n---\n"
+        "⚠️ **用户确认要求（平台强制,与你的任务相关时必须遵守）**：\n"
+        "本项目需求中包含以下必须【先经用户确认再实施】的内容：\n"
+        f"{quoted}\n"
+        "凡你的任务涉及上述内容，实施改动**之前**必须调用 "
+        "`request_confirmation` MCP 工具，把拟定内容展示给用户并等待"
+        "回复；回复 yes 才能实施，no 则不得实施。验收侧有确定性守卫：\n"
+        "跳过确认 = 对应需求判 FAIL 且整轮不得通过（partial），无论"
+        "实现质量。plan 中也必须显式包含该确认步骤。\n"
+    )
+
+
+def _append_rules_recap(task: dict, confirmation_notice: str = "") -> dict:
     """v107.1 C — append blocking-rules recap to task.description.
 
     Only appended if not already present (idempotent; safe against
     board re-push scenarios).  Returns a new dict; caller should
     replace the original.
+
+    Args:
+        task: Task dict whose description gets the recap.
+        confirmation_notice: Optional per-round confirmation broadcast
+            from :func:`_confirmation_notice_for` (P4).
     """
     if not isinstance(task, dict):
         return task
@@ -346,7 +395,10 @@ def _append_rules_recap(task: dict) -> dict:
     desc = task.get("description") or ""
     if "BLOCKING（再次提醒）" in desc:
         return task
-    return {**task, "description": desc + _TASK_RULES_RECAP}
+    new_desc = desc + _TASK_RULES_RECAP
+    if confirmation_notice and "用户确认要求（平台强制" not in new_desc:
+        new_desc += confirmation_notice
+    return {**task, "description": new_desc}
 
 
 # ── v126 T7: plan-critique integration helpers ──────────────────────
@@ -4390,7 +4442,10 @@ class _A2AExecutor:
         Returns:
             Updated board state dict, or None on failure.
         """
-        tasks = [_append_rules_recap(t) for t in tasks]
+        _conf_notice = _confirmation_notice_for(
+            getattr(self, "requirement", "") or "",
+        )
+        tasks = [_append_rules_recap(t, _conf_notice) for t in tasks]
         client = await self._get_http_client(agent_url)
         try:
             resp = await client.post(
@@ -4502,7 +4557,10 @@ class _A2AExecutor:
         Returns:
             Insert result dict, or None on failure.
         """
-        tasks = [_append_rules_recap(t) for t in tasks]
+        _conf_notice = _confirmation_notice_for(
+            getattr(self, "requirement", "") or "",
+        )
+        tasks = [_append_rules_recap(t, _conf_notice) for t in tasks]
         client = await self._get_http_client(agent_url)
         try:
             resp = await client.post(
