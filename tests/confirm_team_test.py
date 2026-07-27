@@ -133,3 +133,111 @@ def test_confirm_team_does_not_overwrite_existing_main_conversation():
     assert resp.status_code == 200, resp.content
     project.refresh_from_db()
     assert project.main_conversation_id == original_main.id
+
+
+@pytest.mark.django_db
+def test_confirm_team_reestimates_plan_missing_current_requirements():
+    """A non-empty plan must not hide requirements saved after that plan."""
+    project, conv, req1, req2 = _make_project_with_requirements()
+    req1.role = "前端工程师"
+    req1.save(update_fields=["role"])
+    req2.role = "后端工程师"
+    req2.save(update_fields=["role"])
+    _set_team_plan(project, [
+        {
+            "name": "前端工程师",
+            "brief": "搭建页面与交互",
+            "assigned_requirement_ids": [str(req1.id)],
+        },
+    ])
+    refreshed_plan = [
+        {
+            "name": "前端工程师",
+            "brief": "搭建页面与交互",
+            "assigned_requirement_ids": [str(req1.id)],
+        },
+        {
+            "name": "后端工程师",
+            "brief": "实现接口与数据",
+            "assigned_requirement_ids": [str(req2.id)],
+        },
+    ]
+
+    client = APIClient()
+    client.force_authenticate(user=None)
+    with _bypass_tenant_filter(), patch(
+        "api.team_estimator.estimate_team",
+        return_value={"roles": refreshed_plan, "error": ""},
+    ) as estimate_team:
+        resp = client.post(
+            f"/api/v1/projects/{project.id}/confirm-team/",
+            {"conversation_id": str(conv.id)},
+            format="json",
+        )
+
+    assert resp.status_code == 200, resp.content
+    estimate_team.assert_called_once_with([
+        {
+            "id": str(req1.id),
+            "content": "login page",
+            "role": "前端工程师",
+        },
+        {
+            "id": str(req2.id),
+            "content": "dashboard",
+            "role": "后端工程师",
+        },
+    ])
+    project.refresh_from_db()
+    assert sorted(
+        project.team_members.values_list("agent_name", flat=True),
+    ) == ["前端工程师", "后端工程师"]
+    assert project.team_plan == refreshed_plan
+
+
+@pytest.mark.django_db
+def test_confirm_team_repairs_incomplete_inline_estimate_coverage():
+    """The refreshed plan must cover every current active requirement."""
+    project, conv, req1, req2 = _make_project_with_requirements()
+    req1.role = "前端工程师"
+    req1.save(update_fields=["role"])
+    req2.role = "后端工程师"
+    req2.save(update_fields=["role"])
+    _set_team_plan(project, [
+        {
+            "name": "前端工程师",
+            "brief": "旧计划",
+            "assigned_requirement_ids": [str(req1.id)],
+        },
+    ])
+
+    client = APIClient()
+    client.force_authenticate(user=None)
+    with _bypass_tenant_filter(), patch(
+        "api.team_estimator.estimate_team",
+        return_value={
+            "roles": [{
+                "name": "前端工程师",
+                "brief": "只实现了前端估算",
+                "assigned_requirement_ids": [str(req1.id)],
+            }],
+            "error": "",
+        },
+    ):
+        resp = client.post(
+            f"/api/v1/projects/{project.id}/confirm-team/",
+            {"conversation_id": str(conv.id)},
+            format="json",
+        )
+
+    assert resp.status_code == 200, resp.content
+    project.refresh_from_db()
+    assigned_ids = {
+        str(req_id)
+        for member in project.team_members.all()
+        for req_id in member.profile_json["assigned_requirements"]
+    }
+    assert assigned_ids == {str(req1.id), str(req2.id)}
+    assert sorted(
+        project.team_members.values_list("agent_name", flat=True),
+    ) == ["前端工程师", "后端工程师"]

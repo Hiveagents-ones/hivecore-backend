@@ -71,12 +71,12 @@ def test_confirm_team_writes_flat_fields(bypass_tenant_filter):
     conv = Conversation.objects.create(project=project)
     project.main_conversation = conv
     project.save(update_fields=["main_conversation"])
-    Requirement.objects.create(conversation=conv, content="x")
+    requirement = Requirement.objects.create(conversation=conv, content="x")
     project.team_plan = [
         {
             "name": "后端工程师",
             "brief": "负责所有后端接口",
-            "assigned_requirement_ids": [],
+            "assigned_requirement_ids": [str(requirement.id)],
             "persona_candidates": [],
         },
     ]

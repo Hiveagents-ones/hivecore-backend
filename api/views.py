@@ -418,8 +418,10 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         """Confirm team based on Project.team_plan estimated during chat-stream.
 
         Reads roles from ``Project.team_plan`` (populated by the in-stream
-        team_estimator). Falls back to a single "通用工程师" role owning all
-        requirements when team_plan is empty (estimator failed).
+        team_estimator). Empty plans and plans that do not cover every active
+        requirement in the current conversation are re-estimated inline.
+        Falls back to a single "通用工程师" role owning all requirements when
+        the estimator fails.
 
         Body:
             {"conversation_id": "<uuid>"}  # optional; used to maintain
@@ -465,29 +467,73 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         # as empty so we go through the fallback path on legacy projects.
         roles = [r for r in roles if isinstance(r, dict) and r.get("name")]
 
+        # A non-empty team_plan may still belong to an earlier requirement
+        # snapshot.  This happens when the launch request reaches
+        # confirm-team before the asynchronous chat estimator persists the
+        # plan for the latest requirement batch.  Always compare the plan to
+        # the current main-conversation rows before accepting it.
+        target_conversation_id = project.main_conversation_id
+        if (
+            target_conversation_id is None
+            and conversation_id
+            and project.conversations.filter(id=conversation_id).exists()
+        ):
+            target_conversation_id = conversation_id
+
+        req_qs = Requirement.objects.filter(
+            status=Requirement.RequirementStatus.ACTIVE,
+        )
+        if target_conversation_id is not None:
+            req_qs = req_qs.filter(
+                conversation_id=target_conversation_id,
+            )
+        else:
+            req_qs = req_qs.filter(
+                conversation__in=project.conversations.all(),
+            )
+
+        req_objs = list(req_qs.values('id', 'content', 'role'))
+        estimator_input = [
+            {
+                'id': str(r['id']),
+                'content': r['content'],
+                'role': r['role'] or '',
+            }
+            for r in req_objs if r['content']
+        ]
+        current_req_ids = {r['id'] for r in estimator_input}
+        covered_req_ids = {
+            str(req_id)
+            for role in roles
+            for req_id in (role.get('assigned_requirement_ids') or [])
+        }
+        stale_team_plan = bool(current_req_ids - covered_req_ids)
+        if stale_team_plan:
+            logger.warning(
+                "[confirm_team] stale team_plan for project %s: "
+                "missing current requirement ids %s; re-estimating",
+                project.id,
+                sorted(current_req_ids - covered_req_ids),
+            )
+            roles = []
+
         if not roles:
-            # team_plan empty — either chat_stream never finished (e.g. user
-            # submitted requirements via `extract_requirements` API instead
-            # of chat-stream), or the in-stream estimator failed. Run the
-            # LLM team estimator inline so multi-agent projects don't
-            # silently degrade to a single "通用工程师" role.
+            # team_plan is empty/stale — either chat_stream never finished
+            # (e.g. user submitted requirements via `extract_requirements`
+            # API instead of chat-stream), the asynchronous estimator has not
+            # persisted the latest batch yet, or estimation failed. Run the
+            # LLM estimator inline so multi-agent projects do not silently
+            # degrade to a stale single-role plan.
             #
             # CRITICAL: the reverse-FK accessor for Conversation -> Project
             # is `conversations` (plural), NOT `conversation_set`. Requirement
             # has no `requirement_id` field; use `id` (DB PK).
-            req_objs = list(
-                Requirement.objects
-                .filter(conversation__in=project.conversations.all())
-                .values('id', 'content')
-            )
-            estimator_input = [
-                {'id': str(r['id']), 'content': r['content']}
-                for r in req_objs if r['content']
-            ]
-
             if estimator_input:
                 try:
-                    from api.team_estimator import estimate_team
+                    from api.team_estimator import (
+                        _fixup_coverage,
+                        estimate_team,
+                    )
                     estimate = estimate_team(estimator_input)
                     inline_roles = estimate.get('roles', []) or []
                 except Exception as exc:
@@ -501,7 +547,16 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     if isinstance(r, dict) and r.get("name")
                 ]
                 if inline_roles:
-                    roles = inline_roles
+                    roles, fixed_ids = _fixup_coverage(
+                        inline_roles,
+                        estimator_input,
+                    )
+                    if fixed_ids:
+                        logger.warning(
+                            "[confirm_team] inline estimate missed "
+                            "requirements %s; coverage repaired",
+                            fixed_ids,
+                        )
                     # Persist so a later /confirm_team retry doesn't re-call
                     # the LLM and so downstream readers (e.g. WorkSpace
                     # team-plan display) see the same shape.
@@ -517,6 +572,9 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     "brief": "负责完成所有需求",
                     "assigned_requirement_ids": all_req_ids,
                 }]
+                if stale_team_plan:
+                    project.team_plan = roles
+                    project.save(update_fields=['team_plan', 'updated_at'])
 
         # Enforce the tier quota (``max_agents_per_project`` was declared
         # in tier_config but never checked anywhere). Excess roles are
