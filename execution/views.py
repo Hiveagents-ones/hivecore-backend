@@ -401,6 +401,14 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
                 and answer_str != 'yes'
             ):
                 round_obj.fail('用户拒绝了执行前确认')
+                # The immutable rejected entry above is the evidence.  A
+                # terminal round must not retain a contradictory active
+                # ``pending`` slot that a later recovery could mistake for
+                # an actionable confirmation.
+                ctx = dict(round_obj.ecs_context or {})
+                if ctx.pop('user_gate', None) is not None:
+                    round_obj.ecs_context = ctx
+                    round_obj.save(update_fields=['ecs_context', 'updated_at'])
             else:
                 round_obj.resume_from_waiting()
 

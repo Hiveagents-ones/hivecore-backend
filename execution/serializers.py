@@ -71,6 +71,7 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
     total_llm_calls = serializers.SerializerMethodField()
     acceptance_report_url = serializers.SerializerMethodField()
     user_gate = serializers.SerializerMethodField()
+    user_gate_history = serializers.SerializerMethodField()
 
     class Meta:
         model = ExecutionRound
@@ -81,6 +82,7 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
             'round_number',
             'status',
             'user_gate',
+            'user_gate_history',
             'started_at',
             'completed_at',
             'duration_seconds',
@@ -124,6 +126,17 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
         if obj.status != 'waiting_user':
             return None
         return (obj.ecs_context or {}).get('user_gate') or None
+
+    def get_user_gate_history(self, obj) -> list[dict]:
+        """Expose immutable confirmation evidence to the orchestrator.
+
+        A restarted container may miss the Redis reply event after Django has
+        committed the answer and cleared the active slot.  The detail API is
+        its durable recovery boundary, so return the append-only history even
+        after the round leaves ``waiting_user``.
+        """
+        history = (obj.ecs_context or {}).get('user_gate_history') or []
+        return history if isinstance(history, list) else []
 
     def get_acceptance_report_url(self, obj) -> str | None:
         """Get acceptance report CDN URL.

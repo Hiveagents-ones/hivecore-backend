@@ -321,6 +321,7 @@ def test_matching_round_preflight_no_records_evidence_without_resuming_workers()
     er.refresh_from_db()
     assert er.status == "failed"
     assert er.ecs_context["user_gate_history"][0]["answer"] == "no"
+    assert "user_gate" not in er.ecs_context
 
 
 @pytest.mark.django_db

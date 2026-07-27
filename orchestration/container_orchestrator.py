@@ -11013,6 +11013,25 @@ class ContainerOrchestrator:
                     "status": "pending",
                 })
 
+        # A gated fix round is part of the same execution round, not a new
+        # board-local confirmation.  Reuse the persisted central approval
+        # identity so sidecars receive the same complete token as the first
+        # dispatch (normal, ungated fix rounds keep their old behavior).
+        if _confirmation_question_for(self.requirement):
+            gate = await self._await_round_preflight()
+            if gate is None:
+                round_result["acceptance"] = {
+                    "status": "failed",
+                    "score": 0,
+                    "recommendations": ["用户拒绝了执行前确认"],
+                }
+                round_result["skill_install_report"] = (
+                    self._build_skill_install_report()
+                )
+                round_result["agent_usage"] = list(self.executor._agent_usage)
+                return round_result
+            self._attach_round_preflight_approval(agent_tasks_map, gate)
+
         # Clear previous round's completed tasks from agent boards
         # to prevent task ID conflicts (e.g. req-1667 from round N
         # still exists as "completed" when round N+1 pushes the same ID).
@@ -12714,6 +12733,44 @@ class ContainerOrchestrator:
         """
         from hivecore_core.ones.task_board import TaskItem
 
+        # A requirement-level confirmation is a round-owned write barrier,
+        # not a board-dispatch detail.  Consensus can create skills and the
+        # scaffold worker can initialize/push a repository, so neither may
+        # start before the exact persisted ``yes``.  This short-lived watcher
+        # only resolves the central gate; board runtime replies get their own
+        # watcher after workers exist, preventing an exception in planning or
+        # scaffold setup from leaking a Redis subscription.
+        preflight_reply_task: asyncio.Task | None = None
+        if _confirmation_question_for(self.requirement):
+            preflight_reply_task = asyncio.create_task(
+                self._user_gate_watcher()
+            )
+
+            async def _stop_preflight_watcher() -> None:
+                if preflight_reply_task is None:
+                    return
+                preflight_reply_task.cancel()
+                try:
+                    await preflight_reply_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+            await asyncio.sleep(0)
+            try:
+                gate = await self._await_round_preflight()
+            except BaseException:
+                await _stop_preflight_watcher()
+                raise
+            if gate is None:
+                await _stop_preflight_watcher()
+                self.sse.on_progress(
+                    phase='executing',
+                    message='用户拒绝执行前确认，未启动任何 Agent 或交付流程',
+                )
+                return []
+            await _stop_preflight_watcher()
+            preflight_reply_task = None
+
         nodes = graph_data.get("nodes", [])
         node_ids = {n.get("node_id", "") for n in nodes}
         dep_map: dict[str, set[str]] = {}
@@ -13959,11 +14016,9 @@ class ContainerOrchestrator:
                 "status": "pending",
             })
 
-        # A requirement-level confirmation is owned by this orchestrator,
-        # before any board is pushed or executed.  The reply watcher must
-        # already be subscribed because there is deliberately no sidecar
-        # task to discover for this gate.
-        preflight_reply_task: asyncio.Task | None = None
+        # The entry barrier above has already covered consensus, skill
+        # creation and scaffold execution.  Keep this dispatch seam so every
+        # board task still receives the exact approved token.
 
         async def _push_board(aid: str, task_list: list[dict]) -> None:
             inst = self._agent_instances.get(aid)
@@ -15350,15 +15405,64 @@ class ContainerOrchestrator:
         }
         if self.api_client is None:
             raise RuntimeError('round preflight requires backend API client')
-        response = await self.api_client.mark_round_waiting_user(
-            self.execution_round_id,
-            agent_id=proposed['agent_id'],
-            task_id=proposed['task_id'],
-            request_id=request_id,
-            question=question,
-            scope=proposed['scope'],
-            question_digest=digest,
-        )
+        # Redis is a delivery accelerator, not the state authority.  Before
+        # creating a fresh request, recover a matching completed/pending
+        # identity from Django's durable history/active slot.  This closes
+        # the window where Django committed ``yes`` but the process restarted
+        # (or Redis dropped the event) before this waiter consumed it.
+        response = None
+        snapshot = None
+        get_round = getattr(self.api_client, 'get_execution_round', None)
+        if callable(get_round):
+            try:
+                snapshot = await get_round(self.execution_round_id)
+            except Exception:
+                logger.warning(
+                    'round preflight recovery snapshot failed',
+                    exc_info=True,
+                )
+        if isinstance(snapshot, dict):
+            history = snapshot.get('user_gate_history') or []
+            if isinstance(history, list):
+                for entry in reversed(history):
+                    if not isinstance(entry, dict):
+                        continue
+                    if (
+                        entry.get('scope') != 'round_preflight'
+                        or entry.get('execution_round_id')
+                        != str(self.execution_round_id)
+                        or entry.get('question_digest') != digest
+                    ):
+                        continue
+                    answer = str(entry.get('answer', '')).strip().lower()
+                    recovered = {
+                        **entry,
+                        'execution_round_id': str(self.execution_round_id),
+                        'state': 'approved' if answer == 'yes' else 'rejected',
+                        'answer': answer,
+                    }
+                    self._round_preflight_gate = recovered
+                    if answer == 'yes':
+                        return recovered
+                    return None
+            active = dict(snapshot.get('user_gate') or {})
+            if (
+                active.get('scope') == 'round_preflight'
+                and active.get('question_digest') == digest
+                and active.get('execution_round_id')
+                == str(self.execution_round_id)
+            ):
+                response = {'gate': active}
+        if response is None:
+            response = await self.api_client.mark_round_waiting_user(
+                self.execution_round_id,
+                agent_id=proposed['agent_id'],
+                task_id=proposed['task_id'],
+                request_id=request_id,
+                question=question,
+                scope=proposed['scope'],
+                question_digest=digest,
+            )
         if response is None:
             # The internal callback may have raced a previous orchestrator
             # process. Read the sole persisted active slot and fail closed
@@ -15403,7 +15507,49 @@ class ContainerOrchestrator:
             'task_id': proposed['task_id'],
         })
         try:
-            reply = await self._round_preflight_reply
+            async def _wait_for_durable_reply() -> dict[str, Any]:
+                """Wait for Redis, periodically reconciling committed history."""
+                if not callable(get_round):
+                    return await self._round_preflight_reply
+                raw_interval = (getattr(self, 'config', {}) or {}).get(
+                    'user_gate_history_poll_seconds', 3.0,
+                )
+                try:
+                    interval = max(float(raw_interval), 0.01)
+                except (TypeError, ValueError):
+                    interval = 3.0
+                while True:
+                    try:
+                        return await asyncio.wait_for(
+                            asyncio.shield(self._round_preflight_reply),
+                            timeout=interval,
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                    try:
+                        durable = await get_round(self.execution_round_id)
+                    except Exception:
+                        logger.warning(
+                            'round preflight history poll failed',
+                            exc_info=True,
+                        )
+                        continue
+                    for entry in reversed(
+                        (durable or {}).get('user_gate_history') or [],
+                    ):
+                        if not isinstance(entry, dict):
+                            continue
+                        if (
+                            entry.get('execution_round_id')
+                            != str(self.execution_round_id)
+                            or entry.get('scope') != 'round_preflight'
+                            or entry.get('request_id') != request_id
+                            or entry.get('question_digest') != digest
+                        ):
+                            continue
+                        return {'answer': entry.get('answer', '')}
+
+            reply = await _wait_for_durable_reply()
             answer = str(reply.get('answer', '')).strip().lower()
             if answer != 'yes':
                 self._round_preflight_gate = {
@@ -15435,7 +15581,13 @@ class ContainerOrchestrator:
             return self._round_preflight_gate
         except BaseException as exc:
             if not self._round_preflight_result.done():
-                self._round_preflight_result.set_exception(exc)
+                if isinstance(exc, asyncio.CancelledError):
+                    # Cancellation is expected during round teardown.  Mark
+                    # the shared join future cancelled rather than storing a
+                    # never-retrieved CancelledError exception.
+                    self._round_preflight_result.cancel()
+                else:
+                    self._round_preflight_result.set_exception(exc)
             raise
 
     def _resolve_round_preflight_reply(self, data: dict) -> bool:
@@ -15538,7 +15690,6 @@ class ContainerOrchestrator:
                             continue
                         if request_id in seen_request_ids:
                             continue
-                        seen_request_ids.add(request_id)
                         # A reply already merged in means it's resolved.
                         if "user_gate_reply" in meta:
                             continue
@@ -15547,6 +15698,31 @@ class ContainerOrchestrator:
                             "[user-gate] agent %s blocked on confirmation "
                             "(task=%s req=%s)", aid, task_id, request_id,
                         )
+                        if not self.api_client:
+                            continue
+                        response = await self.api_client.mark_round_waiting_user(
+                            self.execution_round_id,
+                            agent_id=aid,
+                            task_id=task_id,
+                            request_id=request_id,
+                            question=question,
+                            scope="task_runtime",
+                            question_digest=question_digest or "",
+                        )
+                        active_gate = dict((response or {}).get("gate") or {})
+                        if (
+                            active_gate.get("execution_round_id")
+                            != str(self.execution_round_id)
+                            or active_gate.get("request_id") != request_id
+                            or active_gate.get("scope") != "task_runtime"
+                            or active_gate.get("question_digest")
+                            != question_digest
+                        ):
+                            # A 409, transport failure, or another active
+                            # gate must stay retryable.  Never expose an SSE
+                            # card/audit entry for a request Django did not
+                            # make the sole active identity.
+                            continue
                         try:
                             self.sse.on_user_gate_request(
                                 question, aid, task_id, request_id,
@@ -15555,26 +15731,20 @@ class ContainerOrchestrator:
                             logger.warning(
                                 "[user-gate] SSE emit failed", exc_info=True,
                             )
-                        if self.api_client:
-                            await self.api_client.mark_round_waiting_user(
-                                self.execution_round_id,
-                                agent_id=aid,
-                                task_id=task_id,
-                                request_id=request_id,
-                                question=question,
-                            )
-                            self._append_user_gate_log({
-                                "event": "requested",
-                                "execution_round_id": str(
-                                    self.execution_round_id
-                                ),
-                                "scope": "task_runtime",
-                                "request_id": request_id,
-                                "question_digest": question_digest,
-                                "agent_id": aid,
-                                "task_id": task_id,
-                                "question": question[:500],
-                            })
+                            continue
+                        self._append_user_gate_log({
+                            "event": "requested",
+                            "execution_round_id": str(
+                                self.execution_round_id
+                            ),
+                            "scope": "task_runtime",
+                            "request_id": request_id,
+                            "question_digest": question_digest,
+                            "agent_id": aid,
+                            "task_id": task_id,
+                            "question": question[:500],
+                        })
+                        seen_request_ids.add(request_id)
         except asyncio.CancelledError:
             raise
 
