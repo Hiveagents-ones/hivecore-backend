@@ -17936,30 +17936,66 @@ class ContainerOrchestrator:
         _templates = {a["template"] for a in unique_agents if a.get("template")}
         _deployable_cats = sorted(_templates & _DEPLOYABLE_TEMPLATES)
         _team_constraint = ""
-        if len(_deployable_cats) >= 2:
-            _cats_list = "、".join(_deployable_cats)
-            _locked_architecture = bool(
-                self.config.get("_consensus_locked_from_memory")
-                or (
-                    is_fix_round
-                    and self.config.get("_incremental_round", False)
+        _locked_topology = ""
+        _locked_service_name = ""
+        _locked_repo_name = ""
+        _locked_artifact_root = ""
+        _locked_runner_ids: set[str] = set()
+        _locked_architecture = bool(
+            self.config.get("_consensus_locked_from_memory")
+            or (
+                is_fix_round
+                and self.config.get("_incremental_round", False)
+            )
+        )
+        _locked_repo_count = len(
+            (
+                self.config.get("_original_consensus") or {}
+            ).get("repos", [])
+        )
+        if _locked_architecture and _locked_repo_count == 1:
+            _locked_topology = _locked_service_topology_kind(
+                _locked_services,
+                _deployable_cats,
+                config_map,
+            )
+        if _locked_topology == "single_service":
+            _locked_service_name = str(next(iter(
+                (_locked_services or {}).get("services", {}),
+            )))
+            _locked_repo_name = str(
+                (
+                    (
+                        self.config.get("_original_consensus") or {}
+                    ).get("repos", [{}])[0]
+                    or {}
+                ).get("name")
+                or _locked_service_name
+            )
+            _locked_artifact_root = (
+                _locked_repo_name
+                if _locked_repo_name == _locked_service_name
+                else f"{_locked_repo_name}/{_locked_service_name}"
+            )
+            _locked_service = (
+                (_locked_services or {}).get("services", {}).get(
+                    _locked_service_name,
+                    {},
                 )
             )
-            _locked_topology = ""
-            _locked_repo_count = len(
-                (
-                    self.config.get("_original_consensus") or {}
-                ).get("repos", [])
-            )
+            _locked_runner_ids = {
+                str(runner)
+                for runner in (
+                    (_locked_service or {}).get("service_runners") or []
+                )
+                if runner
+            }
+        if len(_deployable_cats) >= 2:
+            _cats_list = "、".join(_deployable_cats)
             if (
                 _locked_architecture
                 and _locked_repo_count == 1
             ):
-                _locked_topology = _locked_service_topology_kind(
-                    _locked_services,
-                    _deployable_cats,
-                    config_map,
-                )
                 if not _locked_topology:
                     raise RuntimeError(
                         "Locked single-repo service topology is invalid; "
@@ -17967,9 +18003,6 @@ class ContainerOrchestrator:
                         "services.json"
                     )
             if _locked_topology == "single_service":
-                _locked_service_name = str(next(iter(
-                    (_locked_services or {}).get("services", {}),
-                )))
                 _team_constraint = (
                     "**已锁定的单仓库单服务约束（MUST）**：\n"
                     f"- 团队包含 {len(_deployable_cats)} 种工程专长"
@@ -19022,6 +19055,7 @@ class ContainerOrchestrator:
                     # If submit_plan called, validate and return.
                     if submit_plan_data is not None:
                         sts = submit_plan_data.get("subtasks")
+                        plan_validation_error = ""
                         valid = (
                             isinstance(sts, list)
                             and all(isinstance(s, dict) for s in sts)
@@ -19035,6 +19069,39 @@ class ContainerOrchestrator:
                                 for s in sts
                             )
                         )
+                        _locked_submit_context = bool(
+                            self.config.get("_consensus_locked_from_memory")
+                            or (
+                                is_fix_round
+                                and self.config.get(
+                                    "_incremental_round",
+                                    False,
+                                )
+                            )
+                        )
+                        if (
+                            valid
+                            and _locked_submit_context
+                            and label in config_map
+                        ):
+                            locked_submit_issues = _fast_reject_check(
+                                {label: submit_plan_data},
+                                consensus,
+                                config_map,
+                                services=_locked_services,
+                                allow_locked_monorepo=True,
+                            )
+                            if locked_submit_issues:
+                                valid = False
+                                plan_validation_error = (
+                                    "Locked single-service plan validation "
+                                    "failed:\n- "
+                                    + "\n- ".join(
+                                        locked_submit_issues[:8],
+                                    )
+                                    + "\n请仅修正这些边界问题后重新调用 "
+                                    "submit_plan。"
+                                )
                         if valid:
                             return submit_plan_data
                         # Schema-invalid: retry within iteration budget.
@@ -19058,7 +19125,7 @@ class ContainerOrchestrator:
                             tool_results.append({
                                 "type": "tool_result",
                                 "tool_use_id": submit_plan_block.id,
-                                "content": (
+                                "content": plan_validation_error or (
                                     "subtasks 必须是 list-of-dict 且非空。"
                                     "请重新调用 submit_plan,确保 subtasks "
                                     "是非空的对象数组。"
@@ -19292,36 +19359,10 @@ class ContainerOrchestrator:
                         f"{_tg}\n"
                     )
 
-            prompt += (
-                "## 创建执行计划\n\n"
-                "基于团队共识，使用 submit_plan 工具提交你的详细执行计划。\n"
-                + _template_guidance +
-                "规则：\n"
-                "- 根据共识中你的角色和仓库，规划你应负责的需求\n"
-                "- 预分配仅供参考，你应根据共识自主判断\n"
-                "- 如果某个需求属于你的仓库但未预分配给你，也应规划\n"
-                "- 跨仓库需求由各相关 Agent 各自规划己方部分\n"
-                "- 具体列出文件路径\n"
-                "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
-                "- 声明对其他 Agent 的依赖（dependencies_on_others）\n"
-                "- 如果你的子任务需要特殊 skill 才能完成"
-                "（例如 django-orm-basics、playwright-e2e、"
-                "tailwind-tokens），在该子任务里填写 suggested_skills "
-                "字段（kebab-case 名称数组，可选）。注意：这只是建议；"
-                "skills 安装需要用户审批后才可用，"
-                "不要假定提交后立即生效。\n"
-                + _scaffold_hint +
-                "- **粒度约束**：\n"
-                "  - 第一个子任务仅限：创建项目骨架"
-                "（构建工具配置、目录结构、空入口文件）\n"
-                "  - 禁止在第一个子任务中实现业务逻辑、"
-                "创建模型、编写路由\n"
-                "  - 每个子任务涉及的文件不超过 8 个。"
-                "超过请拆成多个子任务\n"
-                "  - 每个子任务应有明确的、可独立验证的交付物\n"
+            _locked_agent_guidance = ""
+            _final_validation_rules = (
                 "- 最后一个子任务必须是自验证：\n"
-                "  (a) **第一步**：写 /workspace/shared/"
-                "startup_{你的agent_id}.json\n"
+                f"  (a) **第一步**：写 /workspace/shared/startup_{aid}.json\n"
                 "  (b) 安装依赖 + 运行 build — "
                 "**build 必须通过**，失败则修复代码重试\n"
                 "  (c) 用 nohup 启动服务并 curl 健康端点：\n"
@@ -19338,6 +19379,98 @@ class ContainerOrchestrator:
                 "`cat /tmp/svc.log`，不要盲目重启\n"
                 "  build 未通过或端点 404 未修复不得标记完成。"
                 "禁止写测试文件\n"
+            )
+            _planning_granularity_rules = (
+                "- **粒度约束**：\n"
+                "  - 第一个子任务仅限：创建项目骨架"
+                "（构建工具配置、目录结构、空入口文件）\n"
+                "  - 禁止在第一个子任务中实现业务逻辑、"
+                "创建模型、编写路由\n"
+                "  - 每个子任务涉及的文件不超过 8 个。"
+                "超过请拆成多个子任务\n"
+                "  - 每个子任务应有明确的、可独立验证的交付物\n"
+            )
+            if _locked_topology == "single_service":
+                _locked_agent_guidance = (
+                    "\n## 锁定单服务的计划边界（违反将硬停止）\n\n"
+                    f"- 唯一仓库是 {_locked_repo_name}，唯一服务是 "
+                    f"{_locked_service_name}；仓库文件路径必须以 "
+                    f"{_locked_artifact_root}/ 开头，shared 文件必须使用 "
+                    "shared/... 相对路径，禁止 /workspace/... 绝对路径\n"
+                    f"- 每个 subtask 的 target_service 必须是 "
+                    f"{_locked_service_name}\n"
+                    "- deployment_effect 只能是 none 或 "
+                    "modify_existing，禁止 add_service\n"
+                )
+                if aid in _locked_runner_ids:
+                    _locked_agent_guidance += (
+                        "- 你是唯一 service_runner；只有你可以修改现有"
+                        "运行时代码、构建配置并启动服务\n"
+                        f"- 唯一允许的启动清单是 "
+                        f"shared/startup_{aid}.json\n"
+                    )
+                    _final_validation_rules = (
+                        _final_validation_rules.replace(
+                            f"写 /workspace/shared/startup_{aid}.json",
+                            "在 files 数组中只写相对路径 "
+                            f"shared/startup_{aid}.json；执行时再写 "
+                            f"/workspace/shared/startup_{aid}.json",
+                        )
+                    )
+                else:
+                    # A specialty template normally describes the service it
+                    # owns.  In a remembered one-service topology this agent
+                    # is only a collaborator, so the normal backend/frontend
+                    # builder guidance would directly contradict the locked
+                    # runtime boundary and repeatedly produce phantom servers.
+                    _template_guidance = ""
+                    _locked_agent_guidance += (
+                        "- 你不是 service_runner；你只能协作静态数据或"
+                        "文档，例如 "
+                        f"{_locked_artifact_root}/public/api/beans.json、"
+                        f"{_locked_artifact_root}/docs/*.md、图片资源；"
+                        "shared 静态文件必须使用 deployment_effect=none\n"
+                        "- 禁止规划 server、API server、后端路由、独立"
+                        "运行时代码、package/依赖清单或第二个服务进程\n"
+                        "- 禁止写 startup manifest，禁止安装/构建/启动"
+                        "服务；不要把自验证写成服务启动\n"
+                    )
+                    _planning_granularity_rules = (
+                        "- **协作者粒度约束**：\n"
+                        "  - 第一个子任务直接处理分配到的静态数据或文档，"
+                        "不得创建项目骨架\n"
+                        "  - 每个子任务涉及的文件不超过 8 个，超过请拆分\n"
+                        "  - 每个子任务应有明确、可独立验证的静态交付物\n"
+                    )
+                    _final_validation_rules = (
+                        "- 最后一个子任务只验证你负责的静态数据或文档："
+                        "检查文件存在、JSON 可解析且字段满足契约；"
+                        "不得写 startup manifest，不得安装、构建或启动"
+                        "任何服务\n"
+                    )
+
+            prompt += (
+                "## 创建执行计划\n\n"
+                "基于团队共识，使用 submit_plan 工具提交你的详细执行计划。\n"
+                + _template_guidance
+                + _locked_agent_guidance +
+                "规则：\n"
+                "- 根据共识中你的角色和仓库，规划你应负责的需求\n"
+                "- 预分配仅供参考，你应根据共识自主判断\n"
+                "- 如果某个需求属于你的仓库但未预分配给你，也应规划\n"
+                "- 跨仓库需求由各相关 Agent 各自规划己方部分\n"
+                "- 具体列出文件路径\n"
+                "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
+                "- 声明对其他 Agent 的依赖（dependencies_on_others）\n"
+                "- 如果你的子任务需要特殊 skill 才能完成"
+                "（例如 django-orm-basics、playwright-e2e、"
+                "tailwind-tokens），在该子任务里填写 suggested_skills "
+                "字段（kebab-case 名称数组，可选）。注意：这只是建议；"
+                "skills 安装需要用户审批后才可用，"
+                "不要假定提交后立即生效。\n"
+                + _scaffold_hint
+                + _planning_granularity_rules
+                + _final_validation_rules
             )
             system_prompt = (
                 f"你是 {role}。基于团队圆桌共识，"
@@ -20026,12 +20159,40 @@ class ContainerOrchestrator:
                                 f"{_tg}\n"
                             )
 
+                    _locked_review_guidance = ""
+                    if _locked_topology == "single_service":
+                        _locked_review_guidance = (
+                            "\n## 锁定单服务的修订边界（违反将硬停止）\n\n"
+                            f"- 仓库文件路径必须以 {_locked_artifact_root}/"
+                            "开头，shared 文件只用 shared/... 相对路径\n"
+                            f"- target_service 必须是 "
+                            f"{_locked_service_name}；deployment_effect "
+                            "只能是 none 或 modify_existing\n"
+                        )
+                        if _aid in _locked_runner_ids:
+                            _locked_review_guidance += (
+                                "- 你是唯一 service_runner；启动清单只能是 "
+                                f"shared/startup_{_aid}.json\n"
+                            )
+                        else:
+                            _tmpl_guidance = ""
+                            _locked_review_guidance += (
+                                "- 你不是 service_runner；只能保留静态数据"
+                                "或文档，例如 "
+                                f"{_locked_artifact_root}/public/api/beans.json\n"
+                                "- 禁止规划 server、API server、后端路由、"
+                                "运行时代码、依赖清单或第二个服务进程\n"
+                                "- 禁止写 startup manifest，禁止安装、构建"
+                                "或启动服务\n"
+                            )
+
                     _prompt = (
                         f"## 团队架构共识\n\n"
                         f"```json\n{consensus_json}\n```\n\n"
                         f"## 团队完整分工\n\n{team_plan_text}"
                         f"## ⚠️ 文件冲突\n\n{conflict_text}\n"
                         + _tmpl_guidance
+                        + _locked_review_guidance
                         + "\n## 你的任务\n\n"
                         "审阅以上团队完整分工。如果你发现：\n"
                         "- 你计划修改的文件已经由负责该仓库的 "
@@ -20069,24 +20230,92 @@ class ContainerOrchestrator:
                                     data = block.input
                                     if isinstance(data, str):
                                         data = json.loads(data)
+                                    data = (
+                                        _unwrap_tool_input(data)
+                                        if isinstance(data, dict)
+                                        else data
+                                    )
+                                    if (
+                                        _locked_topology
+                                        == "single_service"
+                                        and isinstance(data, dict)
+                                    ):
+                                        _review_issues = _fast_reject_check(
+                                            {_aid: data},
+                                            consensus,
+                                            config_map,
+                                            services=_locked_services,
+                                            allow_locked_monorepo=True,
+                                        )
+                                        if _review_issues:
+                                            _validation_message = (
+                                                "Locked single-service "
+                                                "revised plan validation "
+                                                "failed:\n- "
+                                                + "\n- ".join(
+                                                    _review_issues[:8],
+                                                )
+                                                + "\n请仅修正这些边界问题"
+                                                "后重新调用 "
+                                                "submit_revised_plan。"
+                                            )
+                                            _messages.append({
+                                                "role": "assistant",
+                                                "content": list(
+                                                    resp.content,
+                                                ),
+                                            })
+                                            _messages.append({
+                                                "role": "user",
+                                                "content": [
+                                                    {
+                                                        "type": "tool_result",
+                                                        "tool_use_id": (
+                                                            response_block.id
+                                                        ),
+                                                        "content": (
+                                                            _validation_message
+                                                            if response_block.id
+                                                            == block.id
+                                                            else (
+                                                                "同一轮只接受一个 "
+                                                                "submit_revised_plan；"
+                                                                "请合并后重新提交。"
+                                                            )
+                                                        ),
+                                                        "is_error": True,
+                                                    }
+                                                    for response_block
+                                                    in resp.content
+                                                    if response_block.type
+                                                    == "tool_use"
+                                                ],
+                                            })
+                                            break
                                     return _aid, _role, data
-                            # No tool_use — retry with reminder
-                            _txt = " ".join(
-                                b.text for b in resp.content
-                                if b.type == "text"
-                            )
+                            else:
+                                # No tool_use — retry with reminder.
+                                _txt = " ".join(
+                                    b.text for b in resp.content
+                                    if b.type == "text"
+                                )
+                                if _attempt < 2:
+                                    _messages.append({
+                                        "role": "assistant",
+                                        "content": _txt[:2000],
+                                    })
+                                    _messages.append({
+                                        "role": "user",
+                                        "content": (
+                                            "你没有调用 submit_revised_plan "
+                                            "工具。请必须调用它来提交。"
+                                        ),
+                                    })
+                                    continue
+                                return _aid, _role, None
+                            # A tool was used but failed the locked-service
+                            # validation above. Retry with its tool_result.
                             if _attempt < 2:
-                                _messages.append({
-                                    "role": "assistant",
-                                    "content": _txt[:2000],
-                                })
-                                _messages.append({
-                                    "role": "user",
-                                    "content": (
-                                        "你没有调用 submit_revised_plan "
-                                        "工具。请必须调用它来提交。"
-                                    ),
-                                })
                                 continue
                             return _aid, _role, None
                         except Exception as exc:

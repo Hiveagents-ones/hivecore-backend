@@ -309,6 +309,106 @@ class TestRunConsensus:
         assert plans is not None
         assert plans["agent-fe"]["subtasks"][0]["id"] == "implement"
 
+    def test_single_agent_locked_service_gets_runner_guidance(self, orch):
+        """A remembered one-agent service still gets locked path rules."""
+        nodes = [_work_nodes_2agents()[0]]
+        config_map = {
+            "agent-fe": {
+                **_config_map_2agents()["agent-fe"],
+                "template": "code-frontend",
+            },
+        }
+        memory = {
+            "project_spec": {
+                "repos": [{"name": "frontend", "port": 5173}],
+                "api_contracts": [],
+                "shared_env": {},
+            },
+            "services": {
+                "services": {
+                    "frontend": {
+                        "framework": "code-frontend",
+                        "port": 5173,
+                        "service_runners": ["agent-fe"],
+                    },
+                },
+                "api_contracts": [],
+            },
+            "contracts": [],
+        }
+        plan_prompts: list[str] = []
+
+        async def mock_create(**kwargs):
+            tool_names = {
+                tool.get("name", "")
+                for tool in kwargs.get("tools", [])
+                if isinstance(tool, dict)
+            }
+            if "submit_plan" in tool_names:
+                plan_prompts.append(str(kwargs.get("messages", [])))
+                return SimpleNamespace(content=[SimpleNamespace(
+                    type="tool_use",
+                    name="submit_plan",
+                    id="single-locked-plan",
+                    input={
+                        "subtasks": [{
+                            "id": "implement",
+                            "description": "修改现有前端服务",
+                            "parent_requirements": ["req-frontend"],
+                            "files": ["frontend/src/App.tsx"],
+                            "target_service": "frontend",
+                            "deployment_effect": "modify_existing",
+                        }],
+                        "estimated_files": ["frontend/src/App.tsx"],
+                    },
+                )])
+            if "submit_revised_plan" in tool_names:
+                return SimpleNamespace(content=[SimpleNamespace(
+                    type="tool_use",
+                    name="submit_revised_plan",
+                    id="single-locked-review",
+                    input={
+                        "changes_made": "无调整",
+                        "subtasks": [{
+                            "id": "implement",
+                            "description": "修改现有前端服务",
+                            "parent_requirements": ["req-frontend"],
+                            "files": ["frontend/src/App.tsx"],
+                            "target_service": "frontend",
+                            "deployment_effect": "modify_existing",
+                        }],
+                        "estimated_files": ["frontend/src/App.tsx"],
+                    },
+                )])
+            prompt = kwargs.get("messages", [{}])[-1].get("content", "")
+            if "检查 2 类致命问题" in str(prompt):
+                return self._make_response('{"pass": true}')
+            return self._make_response("")
+
+        with (
+            patch(
+                "orchestration._consensus_memory.load_consensus_decisions",
+                return_value=memory,
+            ),
+            patch(
+                "orchestration._consensus_memory.save_consensus_decisions",
+                return_value=True,
+            ),
+            patch("anthropic.AsyncAnthropic") as mock_client,
+        ):
+            instance = mock_client.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+            spec, plans = asyncio.get_event_loop().run_until_complete(
+                orch._run_consensus(nodes, config_map, _LLM_CONFIG),
+            )
+
+        assert [repo["name"] for repo in spec["repos"]] == ["frontend"]
+        assert plans["agent-fe"]["subtasks"][0]["id"] == "implement"
+        assert len(plan_prompts) == 1
+        assert "锁定单服务的计划边界" in plan_prompts[0]
+        assert "你是唯一 service_runner" in plan_prompts[0]
+
     def test_raises_on_incomplete_llm_config(self, orch):
         """v105 P5.14: incomplete LLM config must HARD_STOP the round.
 
@@ -638,7 +738,7 @@ class TestRunConsensus:
         memory = {
             "project_spec": {
                 "repos": [{
-                    "name": "frontend",
+                    "name": "main",
                     "framework": "",
                     "port": 3000,
                 }],
@@ -665,10 +765,16 @@ class TestRunConsensus:
             "shared_env": {},
         }
         plan_calls = 0
+        backend_plan_attempts = 0
+        backend_review_attempts = 0
         prompts: list[str] = []
+        plan_prompts_by_system: dict[str, str] = {}
+        review_prompts_by_system: dict[str, str] = {}
+        backend_plan_messages: list[str] = []
+        backend_review_messages: list[str] = []
 
         async def mock_create(**kwargs):
-            nonlocal plan_calls
+            nonlocal plan_calls, backend_plan_attempts, backend_review_attempts
             prompts.append(str(kwargs.get("messages", [])))
             tool_names = {
                 tool.get("name", "")
@@ -677,6 +783,18 @@ class TestRunConsensus:
             }
             if "submit_plan" in tool_names:
                 plan_calls += 1
+                system = str(kwargs.get("system", ""))
+                messages_text = str(kwargs.get("messages", []))
+                plan_prompts_by_system[system] = messages_text
+                is_backend = "后端工程师" in system
+                if is_backend:
+                    backend_plan_attempts += 1
+                    backend_plan_messages.append(messages_text)
+                files = (
+                    ["main/frontend/src/server/api/beans.ts"]
+                    if is_backend and backend_plan_attempts == 1
+                    else ["main/frontend/public/api/beans.json"]
+                )
                 return SimpleNamespace(content=[SimpleNamespace(
                     type="tool_use",
                     name="submit_plan",
@@ -686,15 +804,69 @@ class TestRunConsensus:
                             "id": "sub-1",
                             "description": "协作维护同一部署产物",
                             "parent_requirements": ["req-frontend"],
-                            "files": ["frontend/public/api/beans.json"],
+                            "files": files,
                             "target_service": "frontend",
                             "deployment_effect": "modify_existing",
                         }],
-                        "estimated_files": [
-                            "frontend/public/api/beans.json",
-                        ],
+                        "estimated_files": files,
                     },
                 )])
+            if "submit_revised_plan" in tool_names:
+                system = str(kwargs.get("system", ""))
+                messages_text = str(kwargs.get("messages", []))
+                review_prompts_by_system[system] = messages_text
+                is_backend = "后端工程师" in system
+                if is_backend:
+                    backend_review_attempts += 1
+                    backend_review_messages.append(messages_text)
+                    if backend_review_attempts == 2:
+                        previous_assistant = kwargs["messages"][-2][
+                            "content"
+                        ]
+                        previous_results = kwargs["messages"][-1][
+                            "content"
+                        ]
+                        tool_ids = {
+                            block.id
+                            for block in previous_assistant
+                            if block.type == "tool_use"
+                        }
+                        result_ids = {
+                            result["tool_use_id"]
+                            for result in previous_results
+                            if result["type"] == "tool_result"
+                        }
+                        assert result_ids == tool_ids
+                files = (
+                    ["main/frontend/src/server/review.ts"]
+                    if is_backend and backend_review_attempts == 1
+                    else ["main/frontend/public/api/beans.json"]
+                )
+                blocks = [SimpleNamespace(
+                    type="tool_use",
+                    name="submit_revised_plan",
+                    id=f"single-review-{len(review_prompts_by_system)}",
+                    input={
+                        "changes_made": "保持锁定服务边界",
+                        "subtasks": [{
+                            "id": "sub-1",
+                            "description": "协作维护同一部署产物",
+                            "parent_requirements": ["req-frontend"],
+                            "files": files,
+                            "target_service": "frontend",
+                            "deployment_effect": "modify_existing",
+                        }],
+                        "estimated_files": files,
+                    },
+                )]
+                if is_backend and backend_review_attempts == 1:
+                    blocks.append(SimpleNamespace(
+                        type="tool_use",
+                        name="submit_revised_plan",
+                        id="single-review-duplicate",
+                        input=blocks[0].input,
+                    ))
+                return SimpleNamespace(content=blocks)
             if "submit_consensus" in tool_names:
                 return self._make_tool_response({
                     "has_conflicts": False,
@@ -727,10 +899,55 @@ class TestRunConsensus:
                 ),
             )
 
-        assert [repo["name"] for repo in spec["repos"]] == ["frontend"]
-        assert plan_calls == 2
+        assert [repo["name"] for repo in spec["repos"]] == ["main"]
+        assert plan_calls == 3
+        assert backend_plan_attempts == 2
+        assert len(backend_plan_messages) == 2
+        assert "is_error" in backend_plan_messages[1]
+        assert "新增独立部署代码" in backend_plan_messages[1]
+        assert backend_review_attempts == 2
+        assert len(backend_review_messages) == 2
+        assert "is_error" in backend_review_messages[1]
+        assert "新增独立部署代码" in backend_review_messages[1]
         assert any("已锁定的单仓库单服务约束" in p for p in prompts)
         assert all("必须拆成 ≥2 个不同仓库" not in p for p in prompts)
+        frontend_prompt = next(
+            prompt
+            for system, prompt in plan_prompts_by_system.items()
+            if "前端工程师" in system
+        )
+        backend_prompt = next(
+            prompt
+            for system, prompt in plan_prompts_by_system.items()
+            if "后端工程师" in system
+        )
+        assert "仓库文件路径必须以 main/frontend/ 开头" in frontend_prompt
+        assert "你是唯一 service_runner" in frontend_prompt
+        assert "shared/startup_agent-fe.json" in frontend_prompt
+        assert (
+            "files 数组中只写相对路径 shared/startup_agent-fe.json"
+            in frontend_prompt
+        )
+        assert (
+            "**第一步**：写 /workspace/shared/startup_agent-fe.json"
+            not in frontend_prompt
+        )
+        assert "仓库文件路径必须以 main/frontend/ 开头" in backend_prompt
+        assert "main/frontend/public/api/beans.json" in backend_prompt
+        assert "shared 静态文件必须使用 deployment_effect=none" in backend_prompt
+        assert "你不是 service_runner" in backend_prompt
+        assert "禁止规划 server" in backend_prompt
+        assert "禁止写 startup manifest" in backend_prompt
+        assert "你是后端服务的构建者" not in backend_prompt
+        assert "第一个子任务仅限：创建项目骨架" not in backend_prompt
+        backend_review_prompt = next(
+            prompt
+            for system, prompt in review_prompts_by_system.items()
+            if "后端工程师" in system
+        )
+        assert "你不是 service_runner" in backend_review_prompt
+        assert "禁止规划 server" in backend_review_prompt
+        assert "你是后端服务的构建者" not in backend_review_prompt
 
     def test_locked_architecture_hard_stops_when_agent_plan_drops(
         self,
