@@ -30,7 +30,7 @@ def test_b1_board_persists_on_add_task(tmp_path):
     assert data["tasks"]["t1"]["description"] == "test task"
 
 
-def test_b1_board_restores_from_disk(tmp_path):
+def test_b1_board_requeues_interrupted_task_after_process_restart(tmp_path):
     persist = tmp_path / "agent_boards" / "前端开发.json"
     persist.parent.mkdir(parents=True)
     persist.write_text(json.dumps({
@@ -63,9 +63,9 @@ def test_b1_board_restores_from_disk(tmp_path):
     )
     assert "t7" in board.tasks
     assert board.tasks["t7"].description == "resumed task"
-    assert board.tasks["t7"].status == TaskItemStatus.IN_PROGRESS
-    assert board.current_task_id == "t7"
-    assert board.status == "working"
+    assert board.tasks["t7"].status == TaskItemStatus.PENDING
+    assert board.current_task_id is None
+    assert board.status == "idle"
 
 
 def test_b1_no_persist_path_keeps_in_memory(tmp_path):

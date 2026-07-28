@@ -3,6 +3,7 @@
 incremental flags and backend payload builder."""
 from __future__ import annotations
 
+import inspect
 import subprocess
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ from orchestration._continuation import (
     build_continuation_notes,
     build_continuation_payload,
     build_repos_tarball,
+    migrate_locked_legacy_manifests,
     offload_continuation_payload,
     resolve_continuation_payload,
     restore_artifact_files,
@@ -164,6 +166,51 @@ def test_tarball_restore_partial_topology(tmp_path):
 def test_tarball_restore_download_failure(tmp_path):
     ws = SimpleNamespace(_delivery_repos={"main": str(tmp_path / "m.git")})
     assert restore_repos_tarball(ws, "k", download=lambda k: None) is False
+
+
+def test_locked_continuation_migrates_legacy_startup_manifests(tmp_path):
+    """Locked rounds remove inherited command authority before cloning."""
+    bare = tmp_path / "main.git"
+    _seed_bare(bare, {
+        "index.html": "<h1>kept</h1>",
+        "startup_manifest.json": '{"services": [{"name": "legacy"}]}',
+        "startup.json": '{"application": "user-owned"}',
+    })
+    ws = SimpleNamespace(_delivery_repos={"main": str(bare)})
+
+    assert migrate_locked_legacy_manifests(ws) == 1
+
+    clone = tmp_path / "verify_migrated"
+    result = _git(["clone", str(bare), str(clone)], cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (clone / "index.html").read_text(encoding="utf-8") == (
+        "<h1>kept</h1>"
+    )
+    assert not (clone / "startup_manifest.json").exists()
+    assert (clone / "startup.json").read_text(encoding="utf-8") == (
+        '{"application": "user-owned"}'
+    )
+    log = _git(["log", "-1", "--pretty=%s"], cwd=clone).stdout.strip()
+    assert log == "chore(runtime): migrate legacy startup manifest"
+
+
+def test_locked_continuation_manifest_migration_is_idempotent(tmp_path):
+    bare = tmp_path / "main.git"
+    _seed_bare(bare, {"index.html": "<h1>kept</h1>"})
+    ws = SimpleNamespace(_delivery_repos={"main": str(bare)})
+
+    assert migrate_locked_legacy_manifests(ws) == 0
+
+
+def test_locked_manifest_migration_runs_after_consensus_before_clones():
+    from orchestration.container_orchestrator import ContainerOrchestrator
+
+    src = inspect.getsource(ContainerOrchestrator._execute_task_graph)
+    consensus_at = src.index("_, consensus_plans = await self._run_consensus")
+    migration_at = src.index("migrate_locked_legacy_manifests")
+    scaffold_clone_at = src.index("scaffold_dir = self.workspace.create_agent_clone")
+
+    assert consensus_at < migration_at < scaffold_clone_at
 
 
 # ---------------------------------------------------------------------------

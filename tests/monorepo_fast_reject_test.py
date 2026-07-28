@@ -601,6 +601,44 @@ def test_locked_runtime_artifacts_accept_exact_structured_manifest(tmp_path):
     ]
 
 
+def test_locked_runtime_ignores_user_owned_startup_json(tmp_path):
+    """Generic application config is not a locked runner manifest."""
+    orchestrator = _locked_runtime_orchestrator(tmp_path)
+    (tmp_path / "startup_frontend-agent.json").write_text(
+        json.dumps({
+            "services": [{"name": "frontend", "port": 5173}],
+        }),
+        encoding="utf-8",
+    )
+    clone = tmp_path / "agent-clone"
+    clone.mkdir()
+    (clone / "startup.json").write_text(
+        json.dumps({"application": "user-owned"}),
+        encoding="utf-8",
+    )
+    orchestrator.workspace._clones = {"frontend-agent": str(clone)}
+
+    assert orchestrator._validate_locked_runtime_artifacts() == [
+        {"name": "frontend", "port": 5173},
+    ]
+
+
+def test_locked_runtime_rejects_initializer_authority_drift(tmp_path):
+    orchestrator = _locked_runtime_orchestrator(tmp_path)
+    orchestrator.config["_locked_services_snapshot"]["services"][
+        "frontend"
+    ]["initializer_agent"] = "frontend-agent"
+    services_path = tmp_path / "services.json"
+    current = json.loads(services_path.read_text(encoding="utf-8"))
+    current["services"]["frontend"]["initializer_agent"] = (
+        "backend-collaborator"
+    )
+    services_path.write_text(json.dumps(current), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="topology changed"):
+        orchestrator._validate_locked_runtime_topology()
+
+
 def test_locked_runtime_artifacts_reject_mixed_flat_manifest(tmp_path):
     """An extra legacy command cannot hide beside a correct manifest."""
     orchestrator = _locked_runtime_orchestrator(tmp_path)

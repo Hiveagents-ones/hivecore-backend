@@ -250,7 +250,7 @@ _REPO_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
 
 
 # v115-2a: task-level retry with exponential backoff
-_V115_RETRY_BACKOFF = [60, 120]  # seconds between retry 1 → 2
+_V115_RETRY_BACKOFF = [0, 0]  # retry while the sidecar board loop is alive
 _V115_MAX_RETRIES = 2
 
 
@@ -433,6 +433,44 @@ def _append_rules_recap(
     return new_task
 
 
+def _merge_artifact_success(
+    current: bool | None,
+    declared: object,
+) -> bool | None:
+    """Merge explicit artifact outcomes with failure as a sticky state."""
+    if current is False:
+        return False
+    if isinstance(declared, bool):
+        return declared
+    return current
+
+
+def _finalize_node_execution_result(
+    output: dict[str, Any],
+    *,
+    artifact_success: bool | None,
+    terminal_state: str,
+) -> None:
+    """Resolve node success without promoting an explicit failed artifact."""
+    if output.get("error"):
+        output["success"] = False
+        return
+    if terminal_state and terminal_state != "completed":
+        output["success"] = False
+        output["error"] = f"Task ended: {terminal_state}"
+        return
+    if artifact_success is not None:
+        output["success"] = artifact_success
+        if not artifact_success:
+            output["error"] = "Agent artifact reported failure"
+        return
+    if terminal_state == "completed":
+        output["success"] = True
+        return
+    if output.get("artifacts") or output.get("output_text"):
+        output["success"] = True
+
+
 # ── v126 T7: plan-critique integration helpers ──────────────────────
 
 # Problem 6: iteration threshold past which the plan tool loop must
@@ -520,6 +558,112 @@ def _bidirectional_back_edges(
         expanded.add((src, dst))
         expanded.add((dst, src))
     return expanded
+
+
+def _dependency_failure_closure(
+    failed_task_id: str,
+    dependents_map: dict[str, list[tuple[str, str]]],
+) -> list[tuple[str, str]]:
+    """Return every downstream task invalidated by failure.
+
+    Args:
+        failed_task_id (`str`):
+            The terminal failed or cancelled task id.
+        dependents_map (`dict`):
+            Lowercase dependency id to ``(task_id, agent_id)`` dependents.
+
+    Returns:
+        `list[tuple[str, str]]`:
+            Downstream tasks in breadth-first order, deduplicated without
+            returning the source task even if malformed input contains a
+            cycle.
+    """
+    source_key = str(failed_task_id or "").lower()
+    queue = [source_key]
+    seen = {source_key}
+    invalidated: list[tuple[str, str]] = []
+
+    while queue:
+        current = queue.pop(0)
+        for task_id, agent_id in dependents_map.get(current, []):
+            task_key = str(task_id or "").lower()
+            if not task_key or task_key in seen:
+                continue
+            seen.add(task_key)
+            invalidated.append((task_id, agent_id))
+            queue.append(task_key)
+
+    return invalidated
+
+
+def _pending_dependency_keys(
+    task_id: str,
+    dependency_map: dict[str, set[str]],
+    completed: set[str],
+) -> set[str]:
+    """Return canonical dependency ids that must finish before a board task.
+
+    Board execution is sequential but a failed task may be redispatched with
+    the same id.  Therefore same-agent ordering cannot safely be inferred from
+    list position: every dependency edge must remain explicitly blocked until
+    its completion callback is observed.
+    """
+    completed_keys = {str(item or "").lower() for item in completed}
+    return {
+        str(dep_id or "").lower()
+        for dep_id in dependency_map.get(task_id, set())
+        if dep_id and str(dep_id).lower() not in completed_keys
+    }
+
+
+def _reset_board_retry_tracking(
+    task_id: str,
+    seen_task_ids: set[str],
+    completed_task_ids: set[str],
+    task_results: list[dict],
+) -> None:
+    """Forget a failed attempt so a same-id retry can emit a new result."""
+    seen_task_ids.discard(task_id)
+    completed_task_ids.discard(task_id)
+    task_results[:] = [
+        result for result in task_results
+        if result.get("board_task_id") != task_id
+    ]
+
+
+def _merge_board_summary_results(
+    current_results: list[dict],
+    summary_results: object,
+) -> list[dict]:
+    """Merge a sidecar summary without losing stable board task identity."""
+    merged = [dict(item) for item in current_results if isinstance(item, dict)]
+    positions = {
+        str(item.get("board_task_id") or item.get("task_id") or ""): index
+        for index, item in enumerate(merged)
+        if item.get("board_task_id") or item.get("task_id")
+    }
+    if not isinstance(summary_results, list):
+        return merged
+    for raw_item in summary_results:
+        if not isinstance(raw_item, dict):
+            continue
+        item = dict(raw_item)
+        task_id = str(
+            item.get("board_task_id") or item.get("task_id") or ""
+        )
+        if task_id:
+            item["board_task_id"] = task_id
+        if task_id in positions:
+            # Stream artifacts can carry fields absent from the compact
+            # sidecar summary.  Keep them while accepting new summary fields.
+            combined = item
+            combined.update(merged[positions[task_id]])
+            merged[positions[task_id]] = combined
+        else:
+            if task_id:
+                positions[task_id] = len(merged)
+            merged.append(item)
+    return merged
 
 
 # ── Cycle-negotiation roundtable ──────────────────────────────────────
@@ -1880,6 +2024,30 @@ def _build_verify_delivery_description(
         "6. 不要手工 force push，也不要覆盖其他 Agent 的提交；board"
         " 收尾流程会统一提交并安全集成交付。\n"
     )
+
+
+def _build_verify_delivery_task(
+    repo_names: list[str],
+    agent_id: str,
+    work_tasks: list[dict],
+    completed: set[str],
+) -> tuple[dict, set[str]]:
+    """Build a verify task that cannot overtake unfinished agent work."""
+    completed_keys = {str(item or "").lower() for item in completed}
+    dependencies = {
+        str(task.get("task_id") or "")
+        for task in work_tasks
+        if task.get("task_id")
+        and str(task.get("task_id")).lower() not in completed_keys
+    }
+    task = {
+        "task_id": f"{agent_id}/task-verify-deliver",
+        "description": _build_verify_delivery_description(
+            repo_names, agent_id,
+        ),
+        "status": "blocked" if dependencies else "pending",
+    }
+    return task, dependencies
 
 
 def _inject_integration_verify_subtask(
@@ -4791,6 +4959,8 @@ class _A2AExecutor:
         }
 
         self.sse.on_agent_status(node_id, agent_role, "working", "Starting...")
+        artifact_success: bool | None = None
+        terminal_state = ""
 
         try:
             # Get or create httpx client
@@ -4833,6 +5003,10 @@ class _A2AExecutor:
 
                 if isinstance(inner, TaskStatusUpdateEvent):
                     state = inner.status.state.value
+                    if state in (
+                        "completed", "failed", "canceled", "cancelled",
+                    ):
+                        terminal_state = state
                     msg_text = ""
                     if inner.status.message and inner.status.message.parts:
                         for part in inner.status.message.parts:
@@ -4851,12 +5025,17 @@ class _A2AExecutor:
                     output["artifacts"].append(art_data)
                     if art_data.get("data"):
                         output["usage"] = art_data["data"].get("usage", {})
+                        artifact_success = _merge_artifact_success(
+                            artifact_success,
+                            art_data["data"].get("success"),
+                        )
                     self.sse.on_agent_artifact(
                         node_id, agent_role, art_data.get("data", {})
                     )
 
                 elif isinstance(inner, Task):
                     state = inner.status.state.value
+                    terminal_state = state
                     output["success"] = state == "completed"
                     # Extract text from Task status message
                     if inner.status and inner.status.message:
@@ -4891,8 +5070,11 @@ class _A2AExecutor:
                         if hasattr(root, "text"):
                             output["output_text"] += root.text
 
-            if not output["error"] and (output["artifacts"] or output["output_text"]):
-                output["success"] = True
+            _finalize_node_execution_result(
+                output,
+                artifact_success=artifact_success,
+                terminal_state=terminal_state,
+            )
 
         except Exception as exc:
             logger.exception("[%s] A2A request failed", agent_role)
@@ -5148,6 +5330,7 @@ class _A2AExecutor:
         output: dict[str, Any],
         seen_task_ids: set[str],
         on_task_complete: Any,
+        on_task_failed: Any = None,
         interval: float = 15.0,
         max_duration: float = 1800.0,
     ) -> None:
@@ -5173,6 +5356,9 @@ class _A2AExecutor:
                 Task ids already surfaced to the orchestrator.
             on_task_complete (`Any`):
                 ``async (task_id, data) -> None`` completion callback.
+            on_task_failed (`Any`):
+                ``async (task_id, data) -> bool`` failure callback.  A true
+                return value means the task was redispatched for retry.
             interval (`float`, optional):
                 Seconds between reconcile passes.
             max_duration (`float`, optional):
@@ -5196,6 +5382,7 @@ class _A2AExecutor:
                     output=output,
                     seen_task_ids=seen_task_ids,
                     on_task_complete=on_task_complete,
+                    on_task_failed=on_task_failed,
                 )
             except Exception:
                 logger.warning(
@@ -5230,15 +5417,16 @@ class _A2AExecutor:
         output: dict[str, Any],
         seen_task_ids: set[str],
         on_task_complete: Any,
+        on_task_failed: Any = None,
     ) -> dict[str, int]:
         """Reconcile orchestrator progress against the agent's task board.
 
         The task board is the source of truth; the A2A event stream is only
-        an accelerator.  For every task the board marks ``completed`` that
-        the orchestrator has not yet surfaced, a recovered result is
-        synthesized, appended to ``output["task_results"]`` and pushed
-        through *on_task_complete*.  A permanently silent stream can no
-        longer desync progress because the board is polled directly.
+        an accelerator.  For every terminal task that the orchestrator has
+        not yet surfaced, a recovered result is synthesized and appended to
+        ``output["task_results"]``.  Completed tasks are pushed through
+        *on_task_complete*; failed tasks are pushed through *on_task_failed*
+        so retry and dependency cancellation still run after a disconnect.
 
         Args:
             agent_url (`str`):
@@ -5256,6 +5444,9 @@ class _A2AExecutor:
                 place as new completed tasks are reconciled.
             on_task_complete (`Any`):
                 ``async (task_id, data) -> None`` completion callback.
+            on_task_failed (`Any`):
+                ``async (task_id, data) -> bool`` failure callback.  A true
+                return value means the task was redispatched for retry.
 
         Returns:
             `dict[str, int]`:
@@ -5295,7 +5486,49 @@ class _A2AExecutor:
                 )
                 if on_task_complete:
                     await on_task_complete(tid, recovered)
-            elif status not in ("failed", "cancelled"):
+            elif status in ("failed", "cancelled"):
+                if tid in seen_task_ids:
+                    continue
+                recovered = {
+                    "board_task_id": tid,
+                    "success": False,
+                    "delivered": False,
+                    "elapsed_seconds": 0.0,
+                    "usage": {},
+                    "error": str(
+                        t.get("error")
+                        or f"Task reached terminal board state: {status}"
+                    ),
+                    "recovered_on_reconnect": True,
+                    "board_status": status,
+                }
+                output["task_results"].append(recovered)
+                seen_task_ids.add(tid)
+                self._board_task_completed.add(tid)
+                retry_scheduled = False
+                if on_task_failed:
+                    retry_scheduled = bool(
+                        await on_task_failed(tid, recovered)
+                    )
+                if retry_scheduled:
+                    _reset_board_retry_tracking(
+                        tid,
+                        seen_task_ids,
+                        self._board_task_completed,
+                        output["task_results"],
+                    )
+                    stats["pending"] += 1
+                    logger.info(
+                        "[%s] Reconciled failed task %s and scheduled retry",
+                        agent_role, tid,
+                    )
+                    continue
+                stats["recovered"] += 1
+                logger.info(
+                    "[%s] Reconciled %s task %s from board",
+                    agent_role, status, tid,
+                )
+            else:
                 stats["pending"] += 1
         return stats
 
@@ -5310,6 +5543,7 @@ class _A2AExecutor:
         on_task_complete: Any,
         all_done: asyncio.Event,
         interval: float,
+        on_task_failed: Any = None,
     ) -> None:
         """Periodically reconcile the board while the stream is consumed.
 
@@ -5335,6 +5569,9 @@ class _A2AExecutor:
                 Signalled when the board reports no pending tasks.
             interval (`float`):
                 Seconds between reconciliation passes.
+            on_task_failed (`Any`):
+                ``async (task_id, data) -> bool`` failure callback.  A true
+                return value means the task was redispatched for retry.
         """
         while not all_done.is_set():
             try:
@@ -5350,6 +5587,7 @@ class _A2AExecutor:
                     output=output,
                     seen_task_ids=seen_task_ids,
                     on_task_complete=on_task_complete,
+                    on_task_failed=on_task_failed,
                 )
             except Exception:  # pylint: disable=broad-except
                 logger.warning(
@@ -5488,6 +5726,8 @@ class _A2AExecutor:
         http_client = None
         _consecutive_fails = 0
         _seen_task_ids: set[str] = set()
+        _processed_generation = 0
+        _last_disconnect_generation = 0
 
         while _consecutive_fails <= max_reconnects:
             try:
@@ -5519,12 +5759,6 @@ class _A2AExecutor:
                         ),
                     ),
                 )
-                _seen_task_ids = {
-                    r.get("board_task_id", "")
-                    for r in output["task_results"]
-                    if r.get("board_task_id")
-                }
-
                 # Recover from artifacts lost during streaming
                 # disconnects: on reconnect, reconcile against the
                 # agent's taskboard and fire callbacks for any tasks
@@ -5533,14 +5767,16 @@ class _A2AExecutor:
                 # transient disconnect permanently desyncs
                 # orchestrator progress and cross-agent deps.
                 if _consecutive_fails > 0:
-                    await self._reconcile_board(
+                    reconnect_stats = await self._reconcile_board(
                         agent_url=agent_url,
                         agent_role=agent_role,
                         agent_id=agent_id,
                         output=output,
                         seen_task_ids=_seen_task_ids,
                         on_task_complete=on_task_complete,
+                        on_task_failed=on_task_failed,
                     )
+                    _processed_generation += reconnect_stats["recovered"]
 
                 # v117-B2: re-push in-flight tasks before resuming stream so
                 # the agent's persistent board (v117-B1) is fully synced.
@@ -5582,6 +5818,7 @@ class _A2AExecutor:
                         on_task_complete=on_task_complete,
                         all_done=_all_done,
                         interval=RECONCILE_INTERVAL,
+                        on_task_failed=on_task_failed,
                     )
                 )
                 try:
@@ -5674,6 +5911,7 @@ class _A2AExecutor:
                                 output["task_results"].append(data)
                                 if board_tid:
                                     _seen_task_ids.add(board_tid)
+                                    _processed_generation += 1
                                     # Mark this task as completed so the
                                     # exit-time flush doesn't double-emit
                                     # a cancel signal for it.
@@ -5759,13 +5997,23 @@ class _A2AExecutor:
                                     if task_success and on_task_complete:
                                         await on_task_complete(board_tid, data)
                                     elif not task_success and on_task_failed:
-                                        await on_task_failed(board_tid, data)
+                                        retry_scheduled = await on_task_failed(
+                                            board_tid, data,
+                                        )
+                                        if retry_scheduled:
+                                            _reset_board_retry_tracking(
+                                                board_tid,
+                                                _seen_task_ids,
+                                                self._board_task_completed,
+                                                output["task_results"],
+                                            )
 
                             elif art_id == "board-summary":
                                 data = art_data.get("data", {})
                                 output["usage"] = data.get("usage", {})
-                                output["task_results"] = (
-                                    data.get("task_results", output["task_results"])
+                                output["task_results"] = _merge_board_summary_results(
+                                    output["task_results"],
+                                    data.get("task_results"),
                                 )
 
                         elif isinstance(inner, Task):
@@ -5784,6 +6032,31 @@ class _A2AExecutor:
                     _watchdog.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await _watchdog
+
+                # A short-lived stream can finish before the periodic
+                # watchdog's first poll.  Reconcile once synchronously so
+                # cancelled tasks and any final artifact lost at stream
+                # shutdown still trigger their terminal callbacks.
+                final_stats = await self._reconcile_board(
+                    agent_url=agent_url,
+                    agent_role=agent_role,
+                    agent_id=agent_id,
+                    output=output,
+                    seen_task_ids=_seen_task_ids,
+                    on_task_complete=on_task_complete,
+                    on_task_failed=on_task_failed,
+                )
+                if final_stats["pending"] > 0:
+                    logger.info(
+                        "[%s] Final reconcile found %d pending task(s); "
+                        "re-entering board execution",
+                        agent_role, final_stats["pending"],
+                    )
+                    if http_client:
+                        await http_client.aclose()
+                        http_client = None
+                    await asyncio.sleep(1)
+                    continue
 
                 # Streaming ended normally — no reconnect needed
                 break
@@ -5808,21 +6081,18 @@ class _A2AExecutor:
                 )
                 if reconnectable and _consecutive_fails < max_reconnects:
                     # Reset counter if streaming made genuine progress
-                    _current_ids = {
-                        r.get("board_task_id", "")
-                        for r in output["task_results"]
-                        if r.get("board_task_id")
-                    }
-                    _genuinely_new = _current_ids - _seen_task_ids
-                    if _genuinely_new:
+                    if _processed_generation > _last_disconnect_generation:
+                        new_progress = (
+                            _processed_generation
+                            - _last_disconnect_generation
+                        )
                         logger.info(
                             "[%s] Streaming progressed (%d new "
-                            "task(s): %s), resetting reconnect "
+                            "processed task event(s)), resetting reconnect "
                             "counter",
-                            agent_role, len(_genuinely_new),
-                            ", ".join(list(_genuinely_new)[:3]),
+                            agent_role, new_progress,
                         )
-                        _seen_task_ids = _current_ids
+                        _last_disconnect_generation = _processed_generation
                         _consecutive_fails = 0
                     elif isinstance(exc, _StreamIdleTimeout):
                         # An idle timeout is only a *failure* if the agent
@@ -5878,6 +6148,7 @@ class _A2AExecutor:
                         output=output,
                         seen_task_ids=_seen_task_ids,
                         on_task_complete=on_task_complete,
+                        on_task_failed=on_task_failed,
                     )
                 break
 
@@ -5946,8 +6217,11 @@ class _RequirementWatcherContext:
     node_agent: dict[str, str]               # node_id -> agent_id
     agent_tasks_map: dict[str, list[dict]]   # agent_id -> [task dicts]
     dependents_map: dict[str, list[tuple[str, str]]]
+    failure_dependents_map: dict[str, list[tuple[str, str]]]
     cross_blocks: dict[str, set[str]]
     completed: set[str]
+    verify_tasks: dict[str, str]             # verifier agent -> active task id
+    runtime_verify_lock: asyncio.Lock = dc_field(default_factory=asyncio.Lock)
 
     # Known requirement state — populated on first change event
     known_requirement_ids: set[str] = dc_field(default_factory=set)
@@ -6801,9 +7075,23 @@ class ContainerOrchestrator:
             ),
         )
 
+    def _set_cached_task_status(
+        self,
+        agent_id: str,
+        task_id: str,
+        status: str,
+    ) -> bool:
+        """Mirror a live task-board transition into the dispatch cache."""
+        cache = getattr(self, "_task_dispatch_cache", None) or {}
+        task = cache.get((agent_id, task_id))
+        if not isinstance(task, dict):
+            return False
+        task["status"] = status
+        return True
+
     async def _redispatch_task_v115(
         self, agent_id: str, task_id: str,
-    ) -> None:
+    ) -> bool:
         """v115-2a: re-send a task after retry backoff via push_tasks_to_agent.
 
         Looks up the agent URL from ``self._agent_instances`` and the original
@@ -6815,6 +7103,10 @@ class ContainerOrchestrator:
                 The agent role ID that owns the task.
             task_id (`str`):
                 The board task ID to retry.
+
+        Returns:
+            `bool`:
+                True only when the task was accepted by the live board.
         """
         inst = self._agent_instances.get(agent_id)
         if not inst:
@@ -6822,14 +7114,14 @@ class ContainerOrchestrator:
                 "[v115-2a] redispatch %s/%s: no agent instance found, skip",
                 agent_id, task_id,
             )
-            return
+            return False
         agent_url = getattr(inst, "url", None)
         if not agent_url:
             logger.warning(
                 "[v115-2a] redispatch %s/%s: agent instance has no URL, skip",
                 agent_id, task_id,
             )
-            return
+            return False
         task_dict = self._task_dispatch_cache.get((agent_id, task_id))
         if not task_dict:
             logger.warning(
@@ -6837,7 +7129,7 @@ class ContainerOrchestrator:
                 "(task built before cache was populated?), skip",
                 agent_id, task_id,
             )
-            return
+            return False
         # v140 — force-reset status to "pending" before re-pushing.
         # Original cached `status` may be "blocked" (set at consensus
         # time when cross-agent deps existed).  Those deps were
@@ -6863,17 +7155,20 @@ class ContainerOrchestrator:
                     "[v115-2a] redispatched task %s/%s to %s",
                     agent_id, task_id, agent_url,
                 )
+                return True
             else:
                 logger.warning(
                     "[v115-2a] push_tasks_to_agent returned None for "
                     "%s/%s (agent may be unreachable)",
                     agent_id, task_id,
                 )
+                return False
         except Exception as _e:
             logger.warning(
                 "[v115-2a] push_tasks_to_agent raised for %s/%s: %s",
                 agent_id, task_id, _e,
             )
+            return False
 
     async def _invoke_agent_for_plan(
         self,
@@ -7095,6 +7390,19 @@ class ContainerOrchestrator:
         board_done: set = getattr(
             getattr(self, "executor", None), "_board_task_completed", set(),
         ) or set()
+        live_board = await self.executor.get_agent_taskboard(agent_url)
+        if live_board is None:
+            logger.warning(
+                "[v117-B2] reconnect: live board unavailable for %s; "
+                "skip re-push to avoid overwriting unknown task states",
+                agent_id,
+            )
+            return 0
+        live_status = {
+            str(task.get("task_id") or ""): str(task.get("status") or "")
+            for task in (live_board.get("tasks") or [])
+            if isinstance(task, dict) and task.get("task_id")
+        }
         pending = []
         for key, task in cache.items():
             if not isinstance(key, tuple) or len(key) != 2:
@@ -7102,13 +7410,31 @@ class ContainerOrchestrator:
             cached_agent_id, _task_id = key
             if cached_agent_id != agent_id:
                 continue
-            # Skip tasks we've confirmed completed
-            if isinstance(task, dict) and task.get("status") == "completed":
+            cached_status = (
+                str(task.get("status") or "")
+                if isinstance(task, dict)
+                else ""
+            )
+            # Preserve all explicit terminal cache states.  The executor's
+            # historical `_board_task_completed` set means "terminal for
+            # shutdown flush", so it can also contain failed/cancelled ids.
+            if cached_status in (
+                "completed", "failed", "cancelled", "canceled",
+            ):
                 continue
             if _task_id in board_done:
                 if isinstance(task, dict):
                     task["status"] = "completed"
                 continue
+            if _task_id in live_status:
+                if isinstance(task, dict):
+                    task["status"] = live_status[_task_id]
+                continue
+            if isinstance(task, dict):
+                if cached_status in (
+                    "in_progress", "running", "working",
+                ):
+                    task["status"] = "pending"
             pending.append(task)
         if not pending:
             return 0
@@ -14033,6 +14359,21 @@ class ContainerOrchestrator:
                 work_nodes, config_map, llm_config,
                 acceptance_feedback=self.config.get("acceptance_feedback"),
             )
+            if isinstance(
+                self.config.get("_locked_services_snapshot"), dict,
+            ):
+                from orchestration import _continuation as continuation_module
+
+                migrated = (
+                    continuation_module.migrate_locked_legacy_manifests(
+                        self.workspace,
+                    )
+                )
+                logger.info(
+                    "[continuation] locked runtime migrated %d legacy "
+                    "startup manifest(s) before agent clones",
+                    migrated,
+                )
 
         if scaffold_node and not skip_scaffold:
             nid = scaffold_node["node_id"]
@@ -14513,16 +14854,12 @@ class ContainerOrchestrator:
             if not agent_id:
                 continue
 
-            # Determine initial status: if all deps are completed or belong
-            # to the same agent (same board will order them), start as pending.
-            # If any dep is from a different agent and not yet completed, block.
-            deps = dep_map.get(nid, set())
-            cross_agent_deps = {
-                d for d in deps
-                if d not in completed
-                and node_agent.get(d) and node_agent[d] != agent_id
-            }
-            initial_status = "blocked" if cross_agent_deps else "pending"
+            # Every unmet dependency starts blocked, including same-agent
+            # edges.  List ordering alone is unsafe because a failed task can
+            # be redispatched with the same id while the sidecar advances to
+            # another pending row.
+            unmet_deps = _pending_dependency_keys(nid, dep_map, completed)
+            initial_status = "blocked" if unmet_deps else "pending"
 
             req_text = node.get("requirement", "")
             if isinstance(req_text, dict):
@@ -14589,6 +14926,12 @@ class ContainerOrchestrator:
             self.config.get("_original_consensus") or {},
             config_map,
         )
+        _all_work_tasks = [
+            task
+            for task_list in agent_tasks_map.values()
+            for task in task_list
+        ]
+        _verify_dependencies: dict[str, set[str]] = {}
         for aid, task_list in agent_tasks_map.items():
             if not task_list:
                 continue
@@ -14602,13 +14945,15 @@ class ContainerOrchestrator:
             repo_names = _verify_repos.get(aid)
             if not repo_names:
                 continue
-            task_list.append({
-                "task_id": f"{aid}/task-verify-deliver",
-                "description": _build_verify_delivery_description(
-                    repo_names, aid,
-                ),
-                "status": "pending",
-            })
+            verify_task, verify_deps = _build_verify_delivery_task(
+                repo_names, aid, _all_work_tasks, completed,
+            )
+            verify_id = verify_task["task_id"]
+            task_list.append(verify_task)
+            node_agent[verify_id] = aid
+            self._task_dispatch_cache[(aid, verify_id)] = verify_task
+            if verify_deps:
+                _verify_dependencies[verify_id] = verify_deps
 
         # The entry barrier above has already covered consensus, skill
         # creation and scaffold execution.  Keep this dispatch seam so every
@@ -14635,8 +14980,9 @@ class ContainerOrchestrator:
             )
         logger.info("Pushed tasks to %d agent board(s)", len(agent_tasks_map))
 
-        # --- Build cross-agent dependency index ---
-        # For each node, which nodes in OTHER agents are blocking it?
+        # --- Build dependency index ---
+        # For each node, which nodes are blocking it?  This includes
+        # same-agent edges so retries cannot race their downstream work.
         # When a node completes, look up who to unblock.
         #   dependents_map[completed_nid] = [(blocked_nid, blocked_agent_id)]
         #
@@ -14650,43 +14996,80 @@ class ContainerOrchestrator:
         def _ckey(s: str) -> str:
             return (s or "").lower()
 
+        task_owner_by_key = {
+            _ckey(task_id): agent_id
+            for task_id, agent_id in node_agent.items()
+        }
+
+        def _task_owner(task_id: str) -> str:
+            """Resolve ownership, including watcher-inserted runtime tasks."""
+            task_key = _ckey(task_id)
+            cached_owner = task_owner_by_key.get(task_key, "")
+            if cached_owner:
+                return cached_owner
+            for candidate_id, candidate_owner in node_agent.items():
+                if _ckey(candidate_id) == task_key:
+                    task_owner_by_key[task_key] = candidate_owner
+                    return candidate_owner
+            return ""
+
         dependents_map: dict[str, list[tuple[str, str]]] = {}
+        failure_dependents_map: dict[str, list[tuple[str, str]]] = {}
         remaining_nodes = {n["node_id"]: n for n in work_nodes}
         for nid, agent_id in node_agent.items():
             for dep_nid in dep_map.get(nid, set()):
-                dep_agent = node_agent.get(dep_nid, "")
-                if dep_agent and dep_agent != agent_id:
-                    dependents_map.setdefault(_ckey(dep_nid), []).append(
-                        (nid, agent_id)
-                    )
+                failure_dependents_map.setdefault(
+                    _ckey(dep_nid), [],
+                ).append((nid, agent_id))
+                dependents_map.setdefault(_ckey(dep_nid), []).append(
+                    (nid, agent_id)
+                )
+        for verify_id, verify_deps in _verify_dependencies.items():
+            verify_agent = node_agent[verify_id]
+            for dep_nid in verify_deps:
+                failure_dependents_map.setdefault(
+                    _ckey(dep_nid), [],
+                ).append((verify_id, verify_agent))
+                dependents_map.setdefault(_ckey(dep_nid), []).append(
+                    (verify_id, verify_agent)
+                )
 
-        # Track which tasks are still blocked by cross-agent deps.
+        # Track which tasks are still blocked by any dependency.  The
+        # historical variable name is retained because watcher context and
+        # rollback helpers share it.
         # Key: blocked_nid (lowercase), Value: set of dep nids
-        # (lowercase) from other agents not yet completed.
+        # (lowercase) not yet completed.
         cross_blocks: dict[str, set[str]] = {}
         for nid, agent_id in node_agent.items():
-            deps = dep_map.get(nid, set())
-            x_deps = {
-                _ckey(d) for d in deps
-                if d not in completed
-                and node_agent.get(d, agent_id) != agent_id
-            }
+            if nid in _verify_dependencies:
+                x_deps = {
+                    _ckey(dep_id)
+                    for dep_id in _verify_dependencies[nid]
+                }
+            else:
+                x_deps = _pending_dependency_keys(nid, dep_map, completed)
             if x_deps:
                 cross_blocks[_ckey(nid)] = x_deps
 
-        # --- Callbacks for board-mode per-task completion ---
+        # Activity timestamp shared by completion/failure callbacks and the
+        # phantom-dependency watchdog.  It must be created before callbacks
+        # are passed to ``execute_board`` so real progress resets the timer.
+        _last_recv_at = [time.monotonic()]
+        _dependency_cancelled: set[str] = set()
+        _terminal_failure_recorded: set[str] = set()
 
-        # Track which agents have emitted their terminal verify-deliver.
-        # Once all have, we cancel any remaining blocked tasks so agent
-        # board loops can exit cleanly — without this, one stale blocked
-        # task leaves its board loop waiting forever and the
-        # asyncio.gather below never returns.
-        _verify_delivered: set[str] = set()
+        # --- Callbacks for board-mode per-task completion ---
 
         async def _on_board_task_complete(
             board_task_id: str, data: dict,
         ) -> None:
             """Called when an agent completes a board task."""
+            _last_recv_at[0] = time.monotonic()
+            task_owner = _task_owner(board_task_id)
+            if task_owner:
+                self._set_cached_task_status(
+                    task_owner, board_task_id, "completed",
+                )
             completed.add(board_task_id)
             self.sse.on_topology_update(board_task_id, "completed")
             if board_task_id in self.task_board.global_tasks:
@@ -14696,69 +15079,7 @@ class ContainerOrchestrator:
             self._accumulate_usage(data.get("usage", {}))
             self._check_requirement_completion(board_task_id, completed)
 
-            # If this is the terminal verify-deliver for an agent,
-            # remember it.  When every agent has reached that point, we
-            # cancel all remaining blocked tasks to let their board
-            # loops exit.
-            if board_task_id.endswith("/task-verify-deliver"):
-                aid_prefix = board_task_id.split("/task-verify-deliver")[0]
-                _verify_delivered.add(aid_prefix)
-                # Match case-insensitively: LLM sometimes shortens or
-                # lowercases agent ids in fine-deps and in board task
-                # ids, so the aid_prefix can drift from the expected
-                # spawn-time id.
-                _lower_delivered = {
-                    x.lower() for x in _verify_delivered
-                }
-                expected_lower = {
-                    b.lower() for b in _verify_repos
-                }
-                if (
-                    expected_lower
-                    and expected_lower.issubset(_lower_delivered)
-                ):
-                    logger.info(
-                        "All %d agents emitted verify-deliver; "
-                        "cancelling remaining blocked tasks",
-                        len(expected_lower),
-                    )
-                    for _aid, _inst in list(
-                        self._agent_instances.items(),
-                    ):
-                        if not _inst:
-                            continue
-                        try:
-                            _board = (
-                                await self.executor.get_agent_taskboard(
-                                    _inst.url,
-                                )
-                            )
-                        except Exception:
-                            continue
-                        if not _board:
-                            continue
-                        for _t in _board.get("tasks", []):
-                            if _t.get("status") == "blocked":
-                                _tid = _t.get("task_id", "")
-                                if not _tid or _tid == "_meta":
-                                    continue
-                                try:
-                                    await self.executor.update_agent_task(
-                                        _inst.url, _tid,
-                                        status="cancelled",
-                                    )
-                                    logger.info(
-                                        "Cancelled stale blocked task "
-                                        "%s on %s",
-                                        _tid, _aid,
-                                    )
-                                except Exception as _exc:
-                                    logger.warning(
-                                        "Failed to cancel %s on %s: %s",
-                                        _tid, _aid, _exc,
-                                    )
-
-            # Unblock dependent tasks on OTHER agents.  Both map and
+            # Unblock dependent tasks on any agent.  Both map and
             # set are canonicalised to lowercase — see the build site
             # for rationale.
             _completed_lower = _ckey(board_task_id)
@@ -14789,19 +15110,35 @@ class ContainerOrchestrator:
                                     break
                                 await asyncio.sleep(1)
                             if ok:
+                                self._set_cached_task_status(
+                                    blocked_aid, blocked_nid, "pending",
+                                )
                                 cross_blocks.pop(_blocked_key, None)
                             else:
                                 logger.error(
                                     "Failed to unblock %s on %s "
-                                    "after 3 attempts — will retry "
-                                    "on next task completion",
+                                    "after 3 PATCH attempts; falling back "
+                                    "to an idempotent task redispatch",
                                     blocked_nid, blocked_aid,
                                 )
-                                # Re-add the dep so next completion
-                                # triggers another unblock attempt
-                                cross_blocks[_blocked_key].add(
-                                    "__retry__"
+                                redispatched = (
+                                    await self._redispatch_task_v115(
+                                        blocked_aid, blocked_nid,
+                                    )
                                 )
+                                cross_blocks.pop(_blocked_key, None)
+                                if not redispatched:
+                                    await _on_board_task_failed(
+                                        blocked_nid,
+                                        {
+                                            "success": False,
+                                            "error": (
+                                                "Could not transition task "
+                                                "from blocked to pending"
+                                            ),
+                                            "usage": {},
+                                        },
+                                    )
                         else:
                             cross_blocks.pop(_blocked_key, None)
 
@@ -14817,24 +15154,16 @@ class ContainerOrchestrator:
                         "removed/modified — inserting rollback",
                         board_task_id,
                     )
-                    asyncio.create_task(
-                        self._insert_rollback_task(
-                            rb_info["agent_id"],
-                            board_task_id,
-                            rb_info.get("requirement_content", ""),
-                            str(data.get("output", ""))[:300],
-                            self._watcher_ctx,
-                        )
+                    await self._insert_rollback_task(
+                        rb_info["agent_id"],
+                        board_task_id,
+                        rb_info.get("requirement_content", ""),
+                        str(data.get("output", ""))[:300],
+                        self._watcher_ctx,
                     )
 
             # Emit per-node output for downstream consumption
-            node = remaining_nodes.get(board_task_id, {})
-            aids = (
-                node.get("assigned_agent_ids")
-                or node.get("agent_ids")
-                or []
-            )
-            agent_role = aids[0] if aids else ""
+            agent_role = _task_owner(board_task_id)
             all_outputs.append({
                 "node_id": board_task_id,
                 "agent_role": agent_role,
@@ -14847,16 +15176,24 @@ class ContainerOrchestrator:
 
         async def _on_board_task_failed(
             board_task_id: str, data: dict,
-        ) -> None:
+        ) -> bool:
             """Called when an agent fails a board task."""
+            _last_recv_at[0] = time.monotonic()
             # v115-2a: retry with exponential backoff before accepting failure
-            node = remaining_nodes.get(board_task_id, {})
-            aids = (
-                node.get("assigned_agent_ids")
-                or node.get("agent_ids")
-                or []
+            agent_role = _task_owner(board_task_id)
+            cancelled_status = str(data.get("board_status") or "") in (
+                "cancelled", "canceled",
             )
-            agent_role = aids[0] if aids else ""
+            if (
+                cancelled_status
+                and _ckey(board_task_id) in _dependency_cancelled
+            ):
+                logger.info(
+                    "Task %s cancellation was already propagated from an "
+                    "upstream dependency",
+                    board_task_id,
+                )
+                return False
             # v115-2c: distinguish orchestrator-owned DAG tasks from
             # sidecar-internal infra tasks (e.g. "supervisor-port_3000",
             # created by the agent's own supervisor to poll a service
@@ -14870,7 +15207,8 @@ class ContainerOrchestrator:
             # next HINT / _reconcile_board pass) own them, rather than
             # recording a spurious hard round failure.
             _owned = (
-                board_task_id in remaining_nodes
+                bool(agent_role)
+                or board_task_id in remaining_nodes
                 or (agent_role
                     and (agent_role, board_task_id)
                     in self._task_dispatch_cache)
@@ -14883,10 +15221,10 @@ class ContainerOrchestrator:
                     agent_role or "<no-agent>", board_task_id,
                     str(data.get("error", ""))[:200],
                 )
-                return
+                return False
             retry_key = (agent_role, board_task_id)
             attempt = self._task_retry_counts.get(retry_key, 0)
-            if attempt < _V115_MAX_RETRIES:
+            if not cancelled_status and attempt < _V115_MAX_RETRIES:
                 delay = _V115_RETRY_BACKOFF[attempt]
                 logger.warning(
                     "[v115-2a] task %s/%s failed (attempt %d/%d), "
@@ -14897,14 +15235,60 @@ class ContainerOrchestrator:
                     str(data.get("error", ""))[:200],
                 )
                 self._task_retry_counts[retry_key] = attempt + 1
-                await asyncio.sleep(delay)
-                await self._redispatch_task_v115(agent_role, board_task_id)
-                return
+                if delay:
+                    await asyncio.sleep(delay)
+                redispatched = await self._redispatch_task_v115(
+                    agent_role, board_task_id,
+                )
+                if redispatched:
+                    return True
+                logger.error(
+                    "[v115-2a] task %s/%s retry dispatch failed; "
+                    "treating original failure as terminal",
+                    agent_role,
+                    board_task_id,
+                )
             # Retries exhausted → fall through to existing failure handling
+            terminal_key = _ckey(board_task_id)
+            if terminal_key in _terminal_failure_recorded:
+                logger.info(
+                    "Task %s terminal failure was already recorded",
+                    board_task_id,
+                )
+                return False
+            _terminal_failure_recorded.add(terminal_key)
+            terminal_status = "cancelled" if cancelled_status else "failed"
+            terminal_inst = self._agent_instances.get(agent_role)
+            if terminal_inst:
+                terminalized = False
+                for terminal_attempt in range(3):
+                    terminal_result = await self.executor.update_agent_task(
+                        terminal_inst.url,
+                        board_task_id,
+                        status=terminal_status,
+                        error=str(data.get("error", ""))[:500],
+                    )
+                    if terminal_result is not None:
+                        terminalized = True
+                        break
+                    if terminal_attempt < 2:
+                        await asyncio.sleep(1)
+                if not terminalized:
+                    logger.error(
+                        "Could not terminalize task %s on %s after 3 "
+                        "attempts; watchdog remains the final safety net",
+                        board_task_id,
+                        agent_role,
+                    )
             # v115-2b: record for next-round plan injection
             self._record_task_failure(
                 agent_role, board_task_id,
                 str(data.get("error", ""))[:500],
+            )
+            self._set_cached_task_status(
+                agent_role,
+                board_task_id,
+                terminal_status,
             )
 
             self.sse.on_topology_update(board_task_id, "failed")
@@ -14922,6 +15306,79 @@ class ContainerOrchestrator:
                 "usage": data.get("usage", {}),
                 "error": str(data.get("error", ""))[:2000],
             })
+
+            terminal_verb = "was cancelled" if cancelled_status else "failed"
+            failure_reason = (
+                f"Dependency {board_task_id} {terminal_verb}: "
+                f"{str(data.get('error', ''))[:500]}"
+            )
+            completed_lower = {_ckey(task_id) for task_id in completed}
+            for blocked_nid, blocked_aid in _dependency_failure_closure(
+                board_task_id,
+                failure_dependents_map,
+            ):
+                blocked_key = _ckey(blocked_nid)
+                if (
+                    blocked_key in completed_lower
+                    or blocked_key in _dependency_cancelled
+                ):
+                    continue
+                blocked_inst = self._agent_instances.get(blocked_aid)
+                if not blocked_inst:
+                    logger.error(
+                        "Cannot cancel dependency-invalidated task %s: "
+                        "agent %s is missing",
+                        blocked_nid,
+                        blocked_aid,
+                    )
+                    continue
+                cancelled = False
+                for cancel_attempt in range(3):
+                    result = await self.executor.update_agent_task(
+                        blocked_inst.url,
+                        blocked_nid,
+                        status="cancelled",
+                    )
+                    if result is not None:
+                        cancelled = True
+                        break
+                    if cancel_attempt < 2:
+                        await asyncio.sleep(1)
+                if not cancelled:
+                    logger.error(
+                        "Failed to cancel dependency-invalidated task %s "
+                        "on %s after 3 attempts",
+                        blocked_nid,
+                        blocked_aid,
+                    )
+                    continue
+                _dependency_cancelled.add(blocked_key)
+                self._set_cached_task_status(
+                    blocked_aid, blocked_nid, "cancelled",
+                )
+                cross_blocks.pop(blocked_key, None)
+                self.sse.on_topology_update(blocked_nid, "failed")
+                if blocked_nid in self.task_board.global_tasks:
+                    self.task_board.global_tasks[blocked_nid].fail(
+                        failure_reason[:200]
+                    )
+                all_outputs.append({
+                    "node_id": blocked_nid,
+                    "agent_role": blocked_aid,
+                    "success": False,
+                    "output_text": "",
+                    "artifacts": [],
+                    "usage": {},
+                    "error": failure_reason,
+                })
+                logger.warning(
+                    "Cancelled %s on %s because upstream dependency %s "
+                    "failed",
+                    blocked_nid,
+                    blocked_aid,
+                    board_task_id,
+                )
+            return False
 
         # --- Execute: board mode per agent, concurrently ---
         board_coros = []
@@ -14987,8 +15444,14 @@ class ContainerOrchestrator:
                     node_agent=node_agent,
                     agent_tasks_map=agent_tasks_map,
                     dependents_map=dependents_map,
+                    failure_dependents_map=failure_dependents_map,
                     cross_blocks=cross_blocks,
                     completed=completed,
+                    verify_tasks={
+                        aid: f"{aid}/task-verify-deliver"
+                        for aid in _verify_repos
+                        if f"{aid}/task-verify-deliver" in node_agent
+                    },
                 )
                 # Build initial requirement task mapping from graph metadata
                 for nid, tasks_list in agent_tasks_map.items():
@@ -15049,21 +15512,6 @@ class ContainerOrchestrator:
             _STALL_WINDOW = int(
                 os.environ.get("WATCHDOG_STALL_SECONDS", "600"),
             )
-            _last_recv_at = [time.monotonic()]
-
-            _orig_on_board_task_complete = _on_board_task_complete
-
-            async def _on_board_task_complete_wrapped(
-                board_task_id: str, data: dict,
-            ) -> None:
-                _last_recv_at[0] = time.monotonic()
-                await _orig_on_board_task_complete(
-                    board_task_id, data,
-                )
-
-            # Re-bind callback in the coroutines we already built by
-            # patching the _seen_task_ids hook is impractical; instead
-            # run the watchdog purely based on taskboard polling.
 
             async def _watchdog_loop() -> None:
                 while True:
@@ -15105,12 +15553,19 @@ class ContainerOrchestrator:
                                 if t.get("status") == "pending"
                                 and t.get("task_id") != "_meta"
                             ]
+                            _active = [
+                                t for t in _tasks
+                                if t.get("status") in (
+                                    "in_progress", "running", "working",
+                                )
+                                and t.get("task_id") != "_meta"
+                            ]
                             _blocked = [
                                 t.get("task_id", "") for t in _tasks
                                 if t.get("status") == "blocked"
                                 and t.get("task_id") != "_meta"
                             ]
-                            if _pending:
+                            if _pending or _active:
                                 all_stalled = False
                                 break
                             if _blocked:
@@ -15135,6 +15590,9 @@ class ContainerOrchestrator:
                                             _inst.url, _tid,
                                             status="cancelled",
                                         )
+                                    )
+                                    self._set_cached_task_status(
+                                        _aid, _tid, "cancelled",
                                     )
                                     logger.warning(
                                         "[Watchdog] cancelled %s "
@@ -15419,6 +15877,8 @@ class ContainerOrchestrator:
                 agents_missing_manifest.append(aid)
 
         if not agents_missing_manifest:
+            if isinstance(locked_snapshot, dict):
+                self._validate_locked_runtime_artifacts()
             logger.info(
                 "[PostVerify] All %d agent(s) have manifests, "
                 "no fallback needed",
@@ -15470,7 +15930,16 @@ class ContainerOrchestrator:
                         ),
                         timeout=_verify_timeout,
                     )
-                    success = result.get("success", False)
+                    expected_manifest = os.path.join(
+                        self._shared_dir, f"startup_{_aid}.json",
+                    )
+                    artifact_ready = (
+                        not isinstance(locked_snapshot, dict)
+                        or os.path.isfile(expected_manifest)
+                    )
+                    success = bool(
+                        result.get("success", False) and artifact_ready
+                    )
                     logger.info(
                         "[PostVerify] Agent %s verify %s",
                         _aid, "OK" if success else "FAILED",
@@ -15501,6 +15970,21 @@ class ContainerOrchestrator:
                 "[PostVerify] Fallback complete for %d agent(s)",
                 len(verify_coros),
             )
+
+        if isinstance(locked_snapshot, dict):
+            missing_after_fallback = [
+                aid for aid in board_agents
+                if not os.path.isfile(os.path.join(
+                    self._shared_dir, f"startup_{aid}.json",
+                ))
+            ]
+            if missing_after_fallback:
+                raise RuntimeError(
+                    "Locked post-board verification did not produce "
+                    "authoritative runner manifests: "
+                    + ", ".join(missing_after_fallback)
+                )
+            self._validate_locked_runtime_artifacts()
 
     # ------------------------------------------------------------------
     # AA Chat Loop (PokeBall execution-time chat)
@@ -16615,6 +17099,142 @@ class ContainerOrchestrator:
         ctx.known_requirement_ids = {str(r["id"]) for r in current_reqs}
         ctx.known_requirements = {str(r["id"]): r for r in current_reqs}
 
+    async def _insert_runtime_task_with_verify_barrier(
+        self,
+        agent_id: str,
+        task_dict: dict,
+        ctx: "_RequirementWatcherContext",
+    ) -> bool:
+        """Serialize runtime insertions through the active verify chain."""
+        async with ctx.runtime_verify_lock:
+            return await self._insert_runtime_task_with_verify_barrier_locked(
+                agent_id,
+                task_dict,
+                ctx,
+            )
+
+    async def _insert_runtime_task_with_verify_barrier_locked(
+        self,
+        agent_id: str,
+        task_dict: dict,
+        ctx: "_RequirementWatcherContext",
+    ) -> bool:
+        """Insert watcher work while keeping every delivery verifier behind it."""
+        task_id = str(task_dict.get("task_id") or "")
+        task_inst = self._agent_instances.get(agent_id)
+        if not task_id or not task_inst:
+            return False
+
+        task_key = task_id.lower()
+        ctx.node_agent[task_id] = agent_id
+        self._task_dispatch_cache[(agent_id, task_id)] = task_dict
+        prepared: list[tuple[str, str]] = []
+
+        async def _release_prepared() -> None:
+            for verify_id, verify_agent in prepared:
+                verify_key = verify_id.lower()
+                blockers = ctx.cross_blocks.get(verify_key)
+                if blockers is not None:
+                    blockers.discard(task_key)
+                    if not blockers:
+                        ctx.cross_blocks.pop(verify_key, None)
+                        verify_inst = self._agent_instances.get(verify_agent)
+                        if verify_inst:
+                            await self.executor.update_agent_task(
+                                verify_inst.url,
+                                verify_id,
+                                status="pending",
+                            )
+                for dependency_index in (
+                    ctx.dependents_map,
+                    ctx.failure_dependents_map,
+                ):
+                    entries = dependency_index.get(task_key, [])
+                    dependency_index[task_key] = [
+                        entry for entry in entries
+                        if entry != (verify_id, verify_agent)
+                    ]
+                    if not dependency_index[task_key]:
+                        dependency_index.pop(task_key, None)
+
+        for verify_agent, current_verify_id in list(ctx.verify_tasks.items()):
+            verify_inst = self._agent_instances.get(verify_agent)
+            if not verify_inst:
+                await _release_prepared()
+                ctx.node_agent.pop(task_id, None)
+                self._task_dispatch_cache.pop((agent_id, task_id), None)
+                return False
+
+            cached_verify = self._task_dispatch_cache.get(
+                (verify_agent, current_verify_id),
+            )
+            if not isinstance(cached_verify, dict):
+                await _release_prepared()
+                ctx.node_agent.pop(task_id, None)
+                self._task_dispatch_cache.pop((agent_id, task_id), None)
+                return False
+            safe_task_id = task_id.replace("/", "-")
+            verify_id = (
+                f"{verify_agent}/runtime-{safe_task_id}"
+                "/task-verify-deliver"
+            )
+            replacement_verify = {
+                **cached_verify,
+                "task_id": verify_id,
+                "status": "blocked",
+            }
+            inserted_verify = await self.executor.insert_tasks_to_agent(
+                verify_inst.url,
+                [replacement_verify],
+                after_task_id=None,
+            )
+            if inserted_verify is None:
+                await _release_prepared()
+                ctx.node_agent.pop(task_id, None)
+                self._task_dispatch_cache.pop((agent_id, task_id), None)
+                return False
+            ctx.verify_tasks[verify_agent] = verify_id
+            ctx.node_agent[verify_id] = verify_agent
+            self._task_dispatch_cache[(verify_agent, verify_id)] = (
+                replacement_verify
+            )
+
+            verify_key = verify_id.lower()
+            edge = (verify_id, verify_agent)
+            inherited_blockers = set(
+                ctx.cross_blocks.get(current_verify_id.lower(), set())
+            )
+            inherited_blockers.add(task_key)
+            completed_keys = {
+                str(completed_id or "").lower()
+                for completed_id in ctx.completed
+            }
+            active_blockers = inherited_blockers - completed_keys
+            ctx.cross_blocks[verify_key] = active_blockers
+            for blocker_key in inherited_blockers:
+                for dependency_index in (
+                    ctx.dependents_map,
+                    ctx.failure_dependents_map,
+                ):
+                    entries = dependency_index.setdefault(blocker_key, [])
+                    if edge not in entries:
+                        entries.append(edge)
+            prepared.append(edge)
+
+        inserted_task = await self.executor.insert_tasks_to_agent(
+            task_inst.url,
+            [task_dict],
+            after_task_id=None,
+        )
+        if inserted_task is None:
+            await _release_prepared()
+            ctx.node_agent.pop(task_id, None)
+            self._task_dispatch_cache.pop((agent_id, task_id), None)
+            return False
+
+        ctx.agent_tasks_map.setdefault(agent_id, []).append(task_dict)
+        return True
+
     async def _handle_new_requirements(
         self,
         new_reqs: list[dict],
@@ -16654,12 +17274,18 @@ class ContainerOrchestrator:
             }
 
             try:
-                await self.executor.insert_tasks_to_agent(
-                    inst.url, [task_dict], after_task_id=None,
+                inserted = await self._insert_runtime_task_with_verify_barrier(
+                    target_agent_id,
+                    task_dict,
+                    ctx,
                 )
+                if not inserted:
+                    raise RuntimeError(
+                        f"Could not insert runtime task {task_id} behind "
+                        "the delivery verification barrier"
+                    )
                 # Track mapping
                 ctx.requirement_task_map.setdefault(req_id, []).append(task_id)
-                ctx.node_agent[task_id] = target_agent_id
                 logger.info(
                     "Inserted task %s on agent %s for new requirement",
                     task_id, target_agent_id,
@@ -16857,13 +17483,19 @@ class ContainerOrchestrator:
         }
 
         try:
-            await self.executor.insert_tasks_to_agent(
-                inst.url, [task_dict], after_task_id=None,
+            inserted = await self._insert_runtime_task_with_verify_barrier(
+                target_agent_id,
+                task_dict,
+                ctx,
             )
+            if not inserted:
+                raise RuntimeError(
+                    f"Could not insert runtime task {new_task_id} behind "
+                    "the delivery verification barrier"
+                )
             ctx.requirement_task_map.setdefault(req_id, []).append(
                 new_task_id,
             )
-            ctx.node_agent[new_task_id] = target_agent_id
         except Exception:
             logger.exception(
                 "Failed to insert updated task for requirement %s", req_id,
@@ -16905,10 +17537,16 @@ class ContainerOrchestrator:
         }
 
         try:
-            await self.executor.insert_tasks_to_agent(
-                inst.url, [task_dict], after_task_id=None,
+            inserted = await self._insert_runtime_task_with_verify_barrier(
+                agent_id,
+                task_dict,
+                ctx,
             )
-            ctx.node_agent[rollback_id] = agent_id
+            if not inserted:
+                raise RuntimeError(
+                    f"Could not insert runtime rollback {rollback_id} "
+                    "behind the delivery verification barrier"
+                )
             logger.info(
                 "Inserted rollback task %s on agent %s",
                 rollback_id, agent_id,
@@ -23731,6 +24369,9 @@ class ContainerOrchestrator:
             runners = service.get("service_runners")
             signature[str(name)] = {
                 "port": service.get("port"),
+                "initializer_agent": str(
+                    service.get("initializer_agent") or ""
+                ),
                 "service_runners": tuple(sorted(
                     str(runner)
                     for runner in runners
@@ -24001,10 +24642,16 @@ class ContainerOrchestrator:
                         pass
 
         # 4. Agent workspace manifests (any json with startup in name)
+        locked_runtime = isinstance(
+            self.config.get("_locked_services_snapshot"), dict,
+        )
+        agent_manifest_names = ["startup_manifest.json"]
+        if not locked_runtime:
+            agent_manifest_names.append("startup.json")
         for clone_id, clone_path in self.workspace._clones.items():
             for candidate in [
-                os.path.join(clone_path, "startup_manifest.json"),
-                os.path.join(clone_path, "startup.json"),
+                os.path.join(clone_path, name)
+                for name in agent_manifest_names
             ]:
                 if os.path.isfile(candidate) and candidate not in seen_paths:
                     seen_paths.add(candidate)
@@ -24018,7 +24665,7 @@ class ContainerOrchestrator:
                 for sub in os.listdir(clone_path):
                     sub_path = os.path.join(clone_path, sub)
                     if os.path.isdir(sub_path):
-                        for name in ("startup_manifest.json", "startup.json"):
+                        for name in agent_manifest_names:
                             candidate = os.path.join(sub_path, name)
                             if os.path.isfile(candidate) and candidate not in seen_paths:
                                 seen_paths.add(candidate)

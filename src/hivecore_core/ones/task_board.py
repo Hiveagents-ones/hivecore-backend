@@ -115,11 +115,20 @@ class AgentTaskBoard:
         self.current_task_id = data.get("current_task_id")
         self.status = data.get("status", "idle")
         tasks_raw = data.get("tasks", {}) or {}
+        recovered_interrupted_task = False
         for tid, t in tasks_raw.items():
+            loaded_status = TaskItemStatus(t["status"])
+            if loaded_status == TaskItemStatus.IN_PROGRESS:
+                # A newly constructed board has no live worker attached to a
+                # persisted in-progress row.  Requeue it so the restarted
+                # sidecar can execute it instead of preserving a phantom
+                # working state forever.
+                loaded_status = TaskItemStatus.PENDING
+                recovered_interrupted_task = True
             self.tasks[tid] = TaskItem(
                 task_id=t["task_id"],
                 description=t["description"],
-                status=TaskItemStatus(t["status"]),
+                status=loaded_status,
                 assigned_to=t.get("assigned_to"),
                 parent_task_id=t.get("parent_task_id"),
                 output=t.get("output"),
@@ -130,6 +139,9 @@ class AgentTaskBoard:
                     if t.get("updated_at") else datetime.now(timezone.utc),
                 metadata=t.get("metadata", {}),
             )
+        if recovered_interrupted_task:
+            self.current_task_id = None
+            self.status = "idle"
 
     def _persist(self) -> None:
         """v117-B1: atomic JSON write. No-op if persist_path not set."""

@@ -461,6 +461,94 @@ def _run_git(args: list[str], cwd: str) -> "subprocess.CompletedProcess":
     )
 
 
+def migrate_locked_legacy_manifests(workspace: Any) -> int:
+    """Remove inherited pre-runner manifests from restored bare repos.
+
+    Locked service topology gives startup authority exclusively to the
+    current round's ``/workspace/shared/startup_<runner>.json`` fragments.
+    Older deliveries may still track a repository-root
+    ``startup_manifest.json``.  Commit its removal in
+    the freshly restored bare repos before agent clones are created, so the
+    obsolete command source cannot reappear in agent or acceptance clones.
+
+    Args:
+        workspace (`Any`):
+            ``WorkspaceManager`` instance (uses ``_delivery_repos``).
+
+    Returns:
+        `int`:
+            Number of legacy manifest files removed across all repositories.
+
+    Raises:
+        RuntimeError:
+            When a repository containing legacy manifests cannot be migrated.
+    """
+    repos: dict[str, str] = getattr(workspace, "_delivery_repos", {}) or {}
+    removed_total = 0
+
+    with tempfile.TemporaryDirectory(prefix="hc_locked_manifest_") as tmp:
+        for name, bare_path in repos.items():
+            clone_dir = os.path.join(tmp, f"clone_{name}")
+            clone = _run_git(["clone", bare_path, clone_dir], cwd=tmp)
+            if clone.returncode != 0:
+                raise RuntimeError(
+                    "Locked continuation manifest migration could not clone "
+                    f"repo {name}: {clone.stderr.strip()[:300]}"
+                )
+
+            removed_here = 0
+            for filename in ("startup_manifest.json",):
+                path = os.path.join(clone_dir, filename)
+                if not os.path.lexists(path):
+                    continue
+                if os.path.isdir(path) and not os.path.islink(path):
+                    raise RuntimeError(
+                        "Locked continuation legacy manifest path is a "
+                        f"directory: {name}/{filename}"
+                    )
+                os.remove(path)
+                removed_here += 1
+
+            if not removed_here:
+                continue
+
+            add = _run_git(["add", "-A"], cwd=clone_dir)
+            if add.returncode != 0:
+                raise RuntimeError(
+                    "Locked continuation manifest migration could not stage "
+                    f"repo {name}: {add.stderr.strip()[:300]}"
+                )
+            commit = _run_git(
+                [
+                    "-c", "user.email=agent@hivecore.local",
+                    "-c", "user.name=HiveCore Agent",
+                    "commit", "-m",
+                    "chore(runtime): migrate legacy startup manifest",
+                ],
+                cwd=clone_dir,
+            )
+            if commit.returncode != 0:
+                raise RuntimeError(
+                    "Locked continuation manifest migration could not commit "
+                    f"repo {name}: {commit.stderr.strip()[:300]}"
+                )
+            push = _run_git(["push", "origin", "HEAD:main"], cwd=clone_dir)
+            if push.returncode != 0:
+                raise RuntimeError(
+                    "Locked continuation manifest migration could not push "
+                    f"repo {name}: {push.stderr.strip()[:300]}"
+                )
+            removed_total += removed_here
+            logger.info(
+                "[continuation] repo '%s' migrated %d legacy startup "
+                "manifest(s)",
+                name,
+                removed_here,
+            )
+
+    return removed_total
+
+
 def restore_artifact_files(
     workspace: Any,
     artifacts: list[dict],
