@@ -1143,8 +1143,11 @@ def test_round_preflight_approval_token_binds_every_board_task():
     orchestrator = _orchestrator()
     gate = {
         "request_id": "req-a", "question_digest": "digest-a",
-        "answer": "yes", "execution_round_id": "round-a",
+        "answer": "yes", "state": "approved",
+        "execution_round_id": "round-a",
     }
+    executor = type("_Executor", (), {"confirmation_approval": {}})()
+    orchestrator.executor = executor
     boards = {
         "agent-a": [{"task_id": "a1", "metadata": {}}, {"task_id": "a2"}],
         "agent-b": [{"task_id": "b1", "metadata": {}}],
@@ -1159,6 +1162,106 @@ def test_round_preflight_approval_token_binds_every_board_task():
             assert metadata["user_gate_preflight_approved"] == "true"
             assert "本轮平台预检已由用户统一批准" in item["description"]
             assert "不得再次调用" in item["description"]
+    assert executor.confirmation_approval == gate
+
+
+@pytest.mark.parametrize(
+    "approval",
+    [
+        {},
+        {
+            "execution_round_id": "round-a",
+            "request_id": "req-a",
+            "question_digest": "wrong",
+            "answer": "yes",
+            "state": "approved",
+        },
+        {
+            "execution_round_id": "round-a",
+            "request_id": "req-a",
+            "question_digest": "unused",
+            "answer": "no",
+            "state": "rejected",
+        },
+        {
+            "execution_round_id": "round-a",
+            "question_digest": "unused",
+            "answer": "yes",
+            "state": "approved",
+        },
+    ],
+)
+def test_runtime_task_does_not_inherit_invalid_preflight_token(approval):
+    from orchestration import container_orchestrator as co
+
+    question = "请确认是否允许团队按以下要求实施；确认前不会修改代码"
+    task = co._append_rules_recap(
+        {"task_id": "runtime-task", "description": "verify port"},
+        "用户确认要求（平台强制）",
+        question,
+        approval,
+    )
+
+    metadata = task["metadata"]
+    assert metadata["user_gate_preflight_required"] == "true"
+    assert "user_gate_preflight_approved" not in metadata
+    assert "user_gate_preflight_request_id" not in metadata
+
+
+@pytest.mark.asyncio
+async def test_runtime_insert_after_round_approval_inherits_preflight_token():
+    """Supervisor/runtime tasks inserted after approval stay executable."""
+    from orchestration import container_orchestrator as co
+
+    question = "请确认是否允许团队按以下要求实施；确认前不会修改代码"
+    digest = hashlib.sha256(question.encode("utf-8")).hexdigest()
+    executor = co._A2AExecutor(_SSE(), execution_round_id="round-a")
+    executor.confirmation_notice = "用户确认要求（平台强制）"
+    executor.confirmation_question = question
+    executor.confirmation_approval = {
+        "execution_round_id": "round-a",
+        "request_id": "req-a",
+        "question_digest": digest,
+        "answer": "yes",
+        "state": "approved",
+    }
+    posted = {}
+
+    class _Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"inserted": 1}
+
+    class _Client:
+        async def post(self, url, json):
+            posted["url"] = url
+            posted["json"] = json
+            return _Response()
+
+    async def _client(_agent_url):
+        return _Client()
+
+    executor._get_http_client = _client
+    result = await executor.insert_tasks_to_agent(
+        "http://agent-a",
+        [{
+            "task_id": "supervisor-port_5173",
+            "description": "verify the frontend port",
+            "status": "pending",
+        }],
+        after_task_id="frontend-task",
+    )
+
+    assert result == {"inserted": 1}
+    task = posted["json"]["tasks"][0]
+    metadata = task["metadata"]
+    assert metadata["user_gate_preflight_required"] == "true"
+    assert metadata["user_gate_preflight_approved"] == "true"
+    assert metadata["execution_round_id"] == "round-a"
+    assert metadata["user_gate_preflight_request_id"] == "req-a"
+    assert metadata["user_gate_preflight_question_digest"] == digest
 
 
 @pytest.mark.asyncio

@@ -393,6 +393,7 @@ def _append_rules_recap(
     task: dict,
     confirmation_notice: str = "",
     confirmation_question: str = "",
+    confirmation_approval: dict[str, Any] | None = None,
 ) -> dict:
     """v107.1 C — append blocking-rules recap to task.description.
 
@@ -404,6 +405,9 @@ def _append_rules_recap(
         task: Task dict whose description gets the recap.
         confirmation_notice: Optional per-round confirmation broadcast
             from :func:`_confirmation_notice_for` (P4).
+        confirmation_approval: Approved round-preflight identity. Runtime
+            tasks inserted after the initial dispatch must inherit this
+            token or the sidecar will correctly reject them as stale.
     """
     if not isinstance(task, dict):
         return task
@@ -429,6 +433,27 @@ def _append_rules_recap(
         new_meta = dict(meta)
         new_meta["user_gate_preflight_required"] = "true"
         new_meta["user_gate_preflight_question"] = confirmation_question
+        approval = confirmation_approval or {}
+        expected_digest = hashlib.sha256(
+            confirmation_question.encode("utf-8"),
+        ).hexdigest()
+        if (
+            str(approval.get("answer", "")).lower() == "yes"
+            and str(approval.get("state", "")).lower() == "approved"
+            and approval.get("execution_round_id")
+            and approval.get("request_id")
+            and approval.get("question_digest") == expected_digest
+        ):
+            new_meta.update({
+                "user_gate_preflight_approved": "true",
+                "execution_round_id": str(
+                    approval["execution_round_id"],
+                ),
+                "user_gate_preflight_request_id": str(
+                    approval["request_id"],
+                ),
+                "user_gate_preflight_question_digest": expected_digest,
+            })
         new_task["metadata"] = new_meta
     return new_task
 
@@ -4879,6 +4904,7 @@ class _A2AExecutor:
         # (this class has no requirement of its own).
         self.confirmation_notice = ""
         self.confirmation_question = ""
+        self.confirmation_approval: dict[str, Any] = {}
         self._httpx_clients: dict[str, Any] = {}
         # Board task description cache.  start artifact carries the
         # description but the complete artifact only has board_task_id;
@@ -5121,6 +5147,7 @@ class _A2AExecutor:
         tasks = [
             _append_rules_recap(
                 t, self.confirmation_notice, self.confirmation_question,
+                self.confirmation_approval,
             )
             for t in tasks
         ]
@@ -5238,6 +5265,7 @@ class _A2AExecutor:
         tasks = [
             _append_rules_recap(
                 t, self.confirmation_notice, self.confirmation_question,
+                self.confirmation_approval,
             )
             for t in tasks
         ]
@@ -16693,6 +16721,9 @@ class ContainerOrchestrator:
         gate: dict[str, Any],
     ) -> None:
         """Stamp the central approval token onto every dispatched task."""
+        executor = getattr(self, "executor", None)
+        if hasattr(executor, "confirmation_approval"):
+            executor.confirmation_approval = dict(gate)
         for task_list in agent_tasks_map.values():
             for task in task_list:
                 metadata = dict(task.get('metadata') or {})
