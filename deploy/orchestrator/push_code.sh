@@ -85,10 +85,12 @@ AGENT_SRC=""
 # whose ../deploy points at main branch but we want feat-branch agent files.
 if [ -n "${PUSH_AGENT_SRC:-}" ] && [ -d "$PUSH_AGENT_SRC/agent_server" ]; then
     AGENT_SRC="$PUSH_AGENT_SRC"
-elif [ -d deploy/agent/agent_server ]; then
-    AGENT_SRC="deploy/agent"
+elif [ -d "../hive_runtime/agent/agent_server" ]; then
+    AGENT_SRC="../hive_runtime/agent"
 elif [ -d "../deploy/agent/agent_server" ]; then
     AGENT_SRC="../deploy/agent"
+elif [ -d deploy/agent/agent_server ]; then
+    AGENT_SRC="deploy/agent"
 elif [ -d "$BUILD_CTX/deploy/agent/agent_server" ]; then
     AGENT_SRC="$BUILD_CTX/deploy/agent"
 fi
@@ -266,6 +268,7 @@ mkdir -p "$TMP_DIR/orchestrator/agent-config/hooks"
 
 AGENT_CFG_SRC=""
 for cand in \
+    "../hive_runtime/orchestrator/agent-config" \
     "../deploy/orchestrator/agent-config" \
     "deploy/orchestrator/agent-config"
 do
