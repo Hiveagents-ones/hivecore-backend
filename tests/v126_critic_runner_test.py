@@ -60,6 +60,21 @@ def test_build_critic_prompt_embeds_prior_counterexamples_for_loop():
     assert "will break because Y" in prompt
 
 
+def test_critic_treats_requirement_confirmation_as_central_preflight():
+    """Critic must not force a second board-local gate into the plan."""
+    prompt = build_critic_prompt(
+        subtask_description="修改前需向用户确认",
+        planner_output={"plan": [], "mitigations": {}, "self_score": {}},
+        passed_reqs_snapshot=[],
+        regression_playbook=[],
+        prior_counterexamples=[],
+    )
+
+    assert "中央预检" in prompt
+    assert "不得" in prompt
+    assert "计划的第一步" not in prompt
+
+
 @pytest.mark.skip(
     reason="needs source change: run_critic() is v120 two-pass (prose runner "
     "+ real anthropic SDK formatter Pass 2). Test assumes single-pass runner "

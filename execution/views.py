@@ -57,6 +57,7 @@ from .serializers import (
     ExecutionLogSerializer,
     ExecutionProgressSerializer,
     ScheduledRoundSerializer,
+    round_usage_records,
 )
 
 
@@ -126,9 +127,9 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         whose ``span_id`` is scoped to this round (prefix
         ``round_{round_id}_``, covering both the per-agent
         ``_agent_`` records from A5 and the pre-existing chunk-billing
-        ``_chunk_`` records). Falls back to all of the project's usage
-        records when no round-scoped span exists yet (e.g. legacy rounds
-        recorded before A5 landed). Records with ``agent_name ==
+        ``_chunk_`` records). Unscoped legacy records are excluded because
+        they cannot be assigned safely when project rounds overlap. Records
+        with ``agent_name ==
         "ClaudeCode (chunk)"`` (no per-agent attribution) are folded into
         a synthetic ``"团队共用"`` bucket.
 
@@ -144,17 +145,12 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
                 "cost"}], "round_total_cost"}``, where ``cost`` and
                 ``round_total_cost`` are denominated in CNY (¥), matching
                 ``UsageRecord.cost_usd`` / ``ExecutionRound.total_cost_usd``.
+                A non-zero stored round total is authoritative; otherwise the
+                total falls back to the scoped records above.
         """
         er = self.get_object()
 
-        span_prefix = f"round_{er.id}_"
-        records = UsageRecord.objects.filter(
-            tenant_id=er.tenant_id, span_id__startswith=span_prefix,
-        )
-        if not records.exists():
-            records = UsageRecord.objects.filter(
-                tenant_id=er.tenant_id, project_id=er.project_id,
-            )
+        records = round_usage_records(er)
 
         agg = {}
         for r in records:
@@ -172,9 +168,15 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
             for v in agg.values()
         ]
 
+        round_total_cost = er.total_cost_usd
+        if not round_total_cost:
+            round_total_cost = records.aggregate(
+                total_cost=Sum("cost_usd"),
+            )["total_cost"] or 0
+
         return Response({
             "agents": agents,
-            "round_total_cost": float(er.total_cost_usd or 0),
+            "round_total_cost": float(round_total_cost),
         })
 
     def get_queryset(self):
@@ -198,15 +200,14 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         """
         round_obj = self.get_object()
 
-        # Get usage stats from observability
-        usage_stats = UsageRecord.objects.filter(
-            tenant=round_obj.tenant,
-            # Match by time range if no direct FK
-            timestamp__gte=round_obj.started_at,
-        ).aggregate(
+        # Only explicit round spans are safe when rounds overlap. Legacy
+        # unscoped rows cannot be attributed by timestamp without leaking
+        # concurrent usage, so an empty queryset intentionally aggregates to
+        # zero.
+        usage_stats = round_usage_records(round_obj).aggregate(
             total_tokens=Sum('total_tokens'),
             total_cost=Sum('cost_usd'),
-        ) if round_obj.started_at else {'total_tokens': 0, 'total_cost': 0}
+        )
 
         # Get progress if exists
         progress_data = None
@@ -2182,7 +2183,34 @@ class MarkWaitingUserView(APIView):
         request_id = str(gate['request_id']).strip()
         with transaction.atomic():
             round_obj = ExecutionRound.objects.select_for_update().get(id=pk)
-            active = dict((round_obj.ecs_context or {}).get('user_gate') or {})
+            context = round_obj.ecs_context or {}
+            active = dict(context.get('user_gate') or {})
+            answered = None
+            for entry in reversed(context.get('user_gate_history') or []):
+                if not isinstance(entry, dict):
+                    continue
+                if (
+                    entry.get('execution_round_id') == str(round_obj.id)
+                    and entry.get('scope') == gate['scope']
+                    and entry.get('question_digest')
+                    == gate['question_digest']
+                    and (
+                        gate['scope'] == 'round_preflight'
+                        or entry.get('request_id') == request_id
+                    )
+                    and (
+                        str(entry.get('answer', '')).strip()
+                        or entry.get('state') in ('approved', 'rejected')
+                    )
+                ):
+                    answered = dict(entry)
+                    break
+            if answered is not None:
+                return Response({
+                    'status': round_obj.status,
+                    'note': 'already_answered',
+                    'gate': answered,
+                })
             if not request_id:
                 if round_obj.status == 'waiting_user':
                     return Response({
@@ -2210,10 +2238,31 @@ class MarkWaitingUserView(APIView):
                         'status': 'waiting_user', 'note': 'idempotent',
                         'gate': active,
                     })
-                return Response(
-                    {'error': 'another user gate is already active', 'gate': active},
-                    status=status.HTTP_409_CONFLICT,
+                replaces_stale_preflight = (
+                    active.get('scope') == 'round_preflight'
+                    and gate['scope'] == 'round_preflight'
+                    and active.get('execution_round_id') == str(round_obj.id)
+                    and active.get('request_id') != request_id
+                    and active.get('question_digest')
+                    != gate['question_digest']
                 )
+                if not replaces_stale_preflight:
+                    return Response(
+                        {
+                            'error': 'another user gate is already active',
+                            'gate': active,
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                round_obj.mark_waiting_user(gate=gate)
+                active = dict(
+                    (round_obj.ecs_context or {}).get('user_gate') or {}
+                )
+                return Response({
+                    'status': 'waiting_user',
+                    'note': 'replaced_stale_preflight',
+                    'gate': active,
+                })
 
             if round_obj.status not in ('running', 'pending'):
                 logger.info(

@@ -760,6 +760,7 @@ class WorkspaceManager:
 
         # Reuse existing clone if it has commits (continuous roundtable)
         if os.path.isdir(os.path.join(agent_root, ".git")):
+            commit_count = 0
             try:
                 result = subprocess.run(
                     ["git", "rev-list", "--count", "HEAD"],
@@ -767,16 +768,18 @@ class WorkspaceManager:
                     cwd=agent_root,
                 )
                 commit_count = int(result.stdout.strip()) if result.returncode == 0 else 0
-                if commit_count > 1:  # >1 means agent has pushed work
-                    self._setup_clone_identity(agent_root, agent_id, role)
-                    self._clones[agent_id] = agent_root
-                    logger.info(
-                        "Reusing existing clone for %s (%s): %s (%d commits)",
-                        agent_id, role, agent_root, commit_count,
-                    )
-                    return agent_root
             except Exception:
                 pass  # fall through to fresh clone
+            if commit_count > 1:  # >1 means agent has pushed work
+                self._setup_clone_identity(agent_root, agent_id, role)
+                self._finish_agent_clone(
+                    agent_root, agent_id, role, repo_names, template,
+                )
+                logger.info(
+                    "Reusing existing clone for %s (%s): %s (%d commits)",
+                    agent_id, role, agent_root, commit_count,
+                )
+                return agent_root
 
         # Clean up stale directory (no valid git or no commits)
         if os.path.exists(agent_root):
@@ -792,7 +795,6 @@ class WorkspaceManager:
                 capture_output=True, text=True, check=True, timeout=60,
             )
             self._setup_clone_identity(agent_root, agent_id, role)
-            self._inject_claude_commands(agent_root, role, agent_id, template)
         else:
             # Multi repo: each repo in a subdirectory
             os.makedirs(agent_root, exist_ok=True)
@@ -809,30 +811,49 @@ class WorkspaceManager:
                     capture_output=True, text=True, check=True, timeout=60,
                 )
                 self._setup_clone_identity(sub, agent_id, role)
-            # CLAUDE.md at agent root (above repo dirs)
-            self._inject_claude_commands(agent_root, role, agent_id, template)
 
-        self._clones[agent_id] = agent_root
-        self._agent_repos[agent_id] = repo_names
-
-        # Register this agent in each repo's access control list
-        for rname in repo_names:
-            self._update_repo_access(rname, agent_id)
-
-        # Symlink shared contracts into clone for easy agent access
-        self._link_shared_contracts(agent_root)
-
-        # In sidecar mode, rewrite git remote from local bare-repo path
-        # to git://localhost:9418/ so agents push/pull over the network
-        # instead of needing a local repos-vol mount.
-        if os.environ.get("AGENT_SIDECAR_MODE"):
-            self._rewrite_remote_to_daemon(agent_root, repo_names)
+        self._finish_agent_clone(
+            agent_root, agent_id, role, repo_names, template,
+        )
 
         logger.info(
             "Created clone for %s (%s): %s (repos: %s)",
             agent_id, role, agent_root, repo_names,
         )
         return agent_root
+
+    def _finish_agent_clone(
+        self,
+        agent_root: str,
+        agent_id: str,
+        role: str,
+        repo_names: list[str],
+        template: str,
+    ) -> None:
+        """Apply authoritative per-agent configuration to a clone."""
+        previous_repos = self._agent_repos.get(agent_id)
+        self._agent_repos[agent_id] = repo_names
+        try:
+            self._inject_claude_commands(
+                agent_root, role, agent_id, template,
+            )
+
+            for rname in repo_names:
+                self._update_repo_access(rname, agent_id)
+
+            self._link_shared_contracts(agent_root)
+
+            if os.environ.get("AGENT_SIDECAR_MODE"):
+                self._rewrite_remote_to_daemon(agent_root, repo_names)
+        except Exception:
+            self._clones.pop(agent_id, None)
+            if previous_repos is None:
+                self._agent_repos.pop(agent_id, None)
+            else:
+                self._agent_repos[agent_id] = previous_repos
+            raise
+
+        self._clones[agent_id] = agent_root
 
     def _setup_clone_identity(
         self, clone_path: str, agent_id: str, role: str,
@@ -1500,28 +1521,24 @@ class WorkspaceManager:
         # so shared-readonly-guard's `if [ "$ROLE" = "code-backend" ]` check
         # matches. Fall back to `role` for legacy paths where template is
         # empty (but read-only guard then defaults to deny-for-all).
+        settings_dir = os.path.join(clone_path, ".claude")
+        settings_path = os.path.join(
+            settings_dir, "settings.local.json",
+        )
         if os.environ.get("HIVECORE_PEER_PUSH", "1") != "0":
-            try:
-                settings_dir = os.path.join(clone_path, ".claude")
-                os.makedirs(settings_dir, exist_ok=True)
-                settings = _build_peer_comm_settings(
-                    agent_id=agent_id,
-                    agent_role=template or role,
-                )
-                settings_path = os.path.join(
-                    settings_dir, "settings.local.json",
-                )
-                with open(settings_path, "w", encoding="utf-8") as _f:
-                    json.dump(settings, _f, indent=2, ensure_ascii=False)
-                logger.debug(
-                    "[peer-comm] wrote %s (agent_id=%s role=%s)",
-                    settings_path, agent_id, role,
-                )
-            except Exception as _exc:
-                logger.warning(
-                    "[peer-comm] failed to write settings.local.json: %s",
-                    _exc,
-                )
+            os.makedirs(settings_dir, exist_ok=True)
+            settings = _build_peer_comm_settings(
+                agent_id=agent_id,
+                agent_role=template or role,
+            )
+            with open(settings_path, "w", encoding="utf-8") as _f:
+                json.dump(settings, _f, indent=2, ensure_ascii=False)
+            logger.debug(
+                "[peer-comm] wrote %s (agent_id=%s role=%s)",
+                settings_path, agent_id, role,
+            )
+        elif os.path.isfile(settings_path):
+            os.remove(settings_path)
 
         # .claude/skills/ — lifecycle skills injected per role
         all_skills = {

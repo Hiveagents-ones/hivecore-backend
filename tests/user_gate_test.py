@@ -319,6 +319,145 @@ def test_mark_waiting_rejects_same_request_with_different_digest():
 
 
 @pytest.mark.django_db
+def test_mark_waiting_replaces_stale_round_preflight_with_new_identity():
+    _t, _p, er = _make_round("ug-mark-preflight-replace")
+    factory = APIRequestFactory()
+    original = {
+        "question": "允许发布旧文案吗？",
+        "agent_id": "orchestrator",
+        "task_id": "round-preflight",
+        "request_id": "req-old",
+        "scope": "round_preflight",
+        "question_digest": "digest-old",
+    }
+    replacement = {
+        **original,
+        "question": "允许发布新文案吗？",
+        "request_id": "req-new",
+        "question_digest": "digest-new",
+    }
+    MarkWaitingUserView().post(
+        _json_request(factory.post("/internal", original, format="json")),
+        pk=str(er.id),
+    )
+
+    response = MarkWaitingUserView().post(
+        _json_request(factory.post("/internal", replacement, format="json")),
+        pk=str(er.id),
+    )
+
+    assert response.status_code == 200
+    assert response.data["gate"]["request_id"] == "req-new"
+    er.refresh_from_db()
+    assert er.status == "waiting_user"
+    assert er.ecs_context["user_gate"]["request_id"] == "req-new"
+    assert er.ecs_context["user_gate"]["question_digest"] == "digest-new"
+
+
+@pytest.mark.django_db
+def test_mark_waiting_reuses_matching_answered_history_without_second_gate():
+    """A POST racing a committed yes must not reopen the same gate."""
+    _t, _p, er = _make_round("ug-mark-history-race")
+    original = {
+        "question": "允许发布吗？",
+        "agent_id": "orchestrator",
+        "task_id": "round-preflight",
+        "request_id": "req-original",
+        "scope": "round_preflight",
+        "question_digest": "digest-same",
+    }
+    er.mark_waiting_user(gate=original)
+    er.record_user_gate_reply("yes")
+    er.resume_from_waiting()
+
+    factory = APIRequestFactory()
+    response = MarkWaitingUserView().post(
+        _json_request(factory.post(
+            "/internal",
+            {**original, "request_id": "req-racing"},
+            format="json",
+        )),
+        pk=str(er.id),
+    )
+
+    assert response.status_code == 200
+    assert response.data["note"] == "already_answered"
+    assert response.data["gate"]["request_id"] == "req-original"
+    assert response.data["gate"]["state"] == "approved"
+    er.refresh_from_db()
+    assert er.status == "running"
+    assert "user_gate" not in er.ecs_context
+    assert len(er.ecs_context["user_gate_history"]) == 1
+
+
+@pytest.mark.django_db
+def test_mark_waiting_does_not_merge_distinct_runtime_requests_by_digest():
+    """Runtime agents may independently ask the same wording."""
+    _t, _p, er = _make_round("ug-mark-runtime-history")
+    original = {
+        "question": "允许继续吗？",
+        "agent_id": "agent-a",
+        "task_id": "task-a",
+        "request_id": "runtime-a",
+        "scope": "task_runtime",
+        "question_digest": "digest-same-runtime",
+    }
+    er.mark_waiting_user(gate=original)
+    er.record_user_gate_reply("yes")
+    er.resume_from_waiting()
+
+    factory = APIRequestFactory()
+    response = MarkWaitingUserView().post(
+        _json_request(factory.post(
+            "/internal",
+            {
+                **original,
+                "agent_id": "agent-b",
+                "task_id": "task-b",
+                "request_id": "runtime-b",
+            },
+            format="json",
+        )),
+        pk=str(er.id),
+    )
+
+    assert response.status_code == 200
+    assert response.data["status"] == "waiting_user"
+    assert response.data.get("note") != "already_answered"
+    er.refresh_from_db()
+    assert er.ecs_context["user_gate"]["request_id"] == "runtime-b"
+
+
+@pytest.mark.django_db
+def test_mark_waiting_reuses_answered_runtime_request_by_request_id():
+    """An exact runtime retry remains idempotent after its reply commits."""
+    _t, _p, er = _make_round("ug-mark-runtime-exact-retry")
+    gate = {
+        "question": "允许继续吗？",
+        "agent_id": "agent-a",
+        "task_id": "task-a",
+        "request_id": "runtime-a",
+        "scope": "task_runtime",
+        "question_digest": "digest-runtime-a",
+    }
+    er.mark_waiting_user(gate=gate)
+    er.record_user_gate_reply("yes")
+    er.resume_from_waiting()
+
+    factory = APIRequestFactory()
+    response = MarkWaitingUserView().post(
+        _json_request(factory.post("/internal", gate, format="json")),
+        pk=str(er.id),
+    )
+
+    assert response.status_code == 200
+    assert response.data["note"] == "already_answered"
+    er.refresh_from_db()
+    assert er.status == "running"
+    assert "user_gate" not in er.ecs_context
+
+
+@pytest.mark.django_db
 def test_matching_round_preflight_no_records_evidence_without_resuming_workers():
     _t, _p, er = _make_round("ug-preflight-no", status="waiting_user")
     er.mark_waiting_user(gate={

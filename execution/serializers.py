@@ -13,6 +13,21 @@ from .models import (
 )
 
 
+def round_usage_records(execution_round):
+    """Return usage records that are explicitly scoped to one round.
+
+    Legacy rows without a ``round_<uuid>_`` span cannot be attributed safely
+    when projects contain overlapping or historical rounds, so callers must
+    treat an empty queryset as zero usage instead of falling back to a whole
+    project total.
+    """
+    return UsageRecord.objects.filter(
+        tenant_id=execution_round.tenant_id,
+        project_id=execution_round.project_id,
+        span_id__startswith=f'round_{execution_round.id}_',
+    )
+
+
 class ExecutionProgressSerializer(serializers.ModelSerializer):
     """Serializer for execution progress."""
 
@@ -170,20 +185,21 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
         return None
 
     def _get_usage_stats(self, obj):
-        """Get usage stats from UsageRecord as fallback.
+        """Get usage stats from records explicitly scoped to this round.
 
-        Fallback to UsageRecord when model fields are 0.
+        Stored round fields remain authoritative when non-zero.  For a zero
+        field, scoped records provide a best-effort fallback; unscoped legacy
+        project records intentionally produce zero because their round cannot
+        be identified safely.
         """
         if not hasattr(self, '_usage_stats_cache'):
             self._usage_stats_cache = {}
 
         if obj.id not in self._usage_stats_cache:
             stats = {}
-            if obj.project_id:
+            if obj.project_id and obj.tenant_id:
                 try:
-                    stats = UsageRecord.objects.filter(
-                        project_id=str(obj.project_id),
-                    ).aggregate(
+                    stats = round_usage_records(obj).aggregate(
                         total_tokens=Sum('total_tokens'),
                         total_cost=Sum('cost_usd'),
                         total_calls=Count('id'),

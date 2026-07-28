@@ -210,10 +210,11 @@ except Exception as _v121b_exc:  # noqa: BLE001
     )
 
 
-# Agent templates that imply an independent deployment unit — each
-# distinct category of these templates in a team must map to its own
-# repo in consensus.repos.  Non-deployable templates (design, research,
-# qa) share repos with the deployable team members.
+# Agent templates that imply an independent deployment unit. Distinct
+# categories normally map to distinct repos, but a locked historical
+# monorepo may keep them together when services.json gives every category
+# its own current runner and port. Non-deployable templates (design,
+# research, qa) share repos with the deployable team members.
 # Update this set when adding new deployable agent categories.
 _DEPLOYABLE_TEMPLATES = frozenset({
     "code-frontend", "code-backend", "code-mobile",
@@ -275,11 +276,10 @@ _TASK_RULES_RECAP = (
     "- 写 `fetch('/api/xxx')` 前先 edit `/workspace/shared/contracts/"
     "api_spec.json` 声明该 path。"
     "未声明的 URL 会被 PreCheck flag 进下轮 feedback。\n"
-    "- 任务/需求文本要求**先经用户确认**（含 request_confirmation / mcp__user-gate__request_confirmation、"
-    "「向我确认」「经我同意」「确认后再实施」等字样）的，必须在实施该"
-    "内容**之前**调用 `mcp__user-gate__request_confirmation` 工具（MCP 工具全名，裸名 request_confirmation 找不到）并等待用户回复；"
-    "用户回复 no 则不得实施。跳过确认=该需求被验收侧确定性守卫判 "
-    "FAIL（无论实现质量），并浪费一整个修复轮。\n"
+    "- 需求文本里的确认约束由平台在本轮入口做**一次中央预检**。"
+    "任务末尾若已有‘本轮平台预检已由用户统一批准’，不得再次调用 "
+    "`mcp__user-gate__request_confirmation` 请求同一确认；只有执行中"
+    "出现原需求之外、必须由用户新决策的事项，才允许发起运行时确认。\n"
     "- **动作类任务**（发布/上线/修改线上内容/执行外部操作）完成后"
     "**必须**在 `/workspace/shared/execution_evidence.json` 登记证据：\n"
     "  `{\"version\":\"v1\",\"actions\":[{\"req_id\":\"<需求ID>\","
@@ -367,15 +367,13 @@ def _confirmation_notice_for(requirement_text: str) -> str:
     quoted = "\n".join(f"> {h}" for h in hits[:5])[:800]
     return (
         "\n\n---\n"
-        "⚠️ **用户确认要求（平台强制,与你的任务相关时必须遵守）**：\n"
+        "⚠️ **用户确认要求（平台强制,由中央预检统一处理）**：\n"
         "本项目需求中包含以下必须【先经用户确认再实施】的内容：\n"
         f"{quoted}\n"
-        "凡你的任务涉及上述内容，实施改动**之前**必须调用 "
-        "`mcp__user-gate__request_confirmation` 工具（这是 MCP 全名，"
-        "直接用裸名 request_confirmation 会找不到），把拟定内容展示给用户并等待"
-        "回复；回复 yes 才能实施，no 则不得实施。验收侧有确定性守卫：\n"
-        "跳过确认 = 对应需求判 FAIL 且整轮不得通过（partial），无论"
-        "实现质量。plan 中也必须显式包含该确认步骤。\n"
+        "该确认由 orchestrator 在规划和写入前创建唯一中央 gate；"
+        "worker/plan/critic 不得为同一要求再次调用 "
+        "`mcp__user-gate__request_confirmation`。收到中央批准令牌后直接"
+        "实施；未收到令牌时 sidecar 必须拒绝启动任务。\n"
     )
 
 
@@ -6827,12 +6825,20 @@ class ContainerOrchestrator:
             self.executor, "confirmation_notice", "",
         )
         direct_prompt = planner_prompt
-        if confirmation_notice and confirmation_notice not in direct_prompt:
-            direct_prompt += confirmation_notice
+        gate = getattr(self, "_round_preflight_gate", None) or {}
+        preflight_approved = (
+            gate.get("state") == "approved"
+            and gate.get("answer") == "yes"
+        )
+        if confirmation_notice and preflight_approved:
+            direct_prompt += (
+                "\n\n本轮需求确认已由 orchestrator 中央预检统一批准。"
+                "该批准在正式任务分发时绑定；不要加入第二次确认步骤。"
+            )
         direct_prompt += (
             "\n\n你现在处于只读计划阶段。不得在计划阶段调用任何确认工具；"
-            "若需求要求确认，请把 `mcp__user-gate__request_confirmation` "
-            "写为计划的第一步，并只输出计划要求的 JSON。真正调用由实际执行任务完成。"
+            "计划中不得加入 `mcp__user-gate__request_confirmation`；"
+            "需求级确认由平台中央预检唯一处理。只输出计划要求的 JSON。"
         )
         node_id = (
             f"plan-critique-{agent_id}-{int(time.monotonic() * 1000)}"
@@ -9662,36 +9668,34 @@ class ContainerOrchestrator:
             "total_rounds": 0,
         }
 
-        # The deterministic confirmation is the round-entry write barrier.
-        # Planning can invoke an LLM and every following preparation phase can
-        # write files, create skills, or start workers, so none may run before
-        # the exact persisted approval is recovered.
-        preflight_reply_task: asyncio.Task | None = None
+        # Phase A-1: Fetch data from API and build TaskGraph (new mode)
+        # Or use pre-built graph_data from config (legacy mode)
+        legacy_mode = "graph_data" in self.config
+        if not legacy_mode:
+            # New-mode containers may start with an empty requirement. This
+            # fetch is the sole read-only phase allowed before the barrier; it
+            # refreshes the authoritative requirement used to derive the gate.
+            graph_data, agent_configs, llm_config = await self._fetch_and_plan()
+
+        # The deterministic confirmation is the sole pre-write barrier. Legacy
+        # mode reaches it at entry; new mode reaches it immediately after the
+        # read-only fetch above and before contract/reference/skill writes.
         if _confirmation_question_for(self.requirement):
             preflight_reply_task = asyncio.create_task(
                 self._user_gate_watcher()
             )
-
-            async def _stop_preflight_watcher() -> None:
-                if preflight_reply_task is None:
-                    return
+            await asyncio.sleep(0)
+            try:
+                gate = await self._await_round_preflight()
+            finally:
                 preflight_reply_task.cancel()
                 try:
                     await preflight_reply_task
                 except (asyncio.CancelledError, Exception):
                     pass
-
-            await asyncio.sleep(0)
-            try:
-                gate = await self._await_round_preflight()
-            except BaseException:
-                await _stop_preflight_watcher()
-                raise
-            await _stop_preflight_watcher()
-            preflight_reply_task = None
             if gate is None:
                 final_result["summary"] = (
-                    "用户拒绝执行前确认，未启动任何规划或交付流程"
+                    "用户拒绝执行前确认，未启动任何写入或交付流程"
                 )
                 self.sse.on_progress(
                     phase="failed",
@@ -9699,9 +9703,7 @@ class ContainerOrchestrator:
                 )
                 return final_result
 
-        # Phase A-1: Fetch data from API and build TaskGraph (new mode)
-        # Or use pre-built graph_data from config (legacy mode)
-        if "graph_data" in self.config:
+        if legacy_mode:
             # Legacy mode: Celery already built the graph
             graph_data = self.config["graph_data"]
             agent_configs = self.config["agent_configs"]
@@ -9709,10 +9711,6 @@ class ContainerOrchestrator:
             # Store requirements_data for topology visualization
             if self.config.get("requirements_data"):
                 self._requirements_data = self.config["requirements_data"]
-        else:
-            # New mode: fetch from API and build graph in-container
-            graph_data, agent_configs, llm_config = await self._fetch_and_plan()
-
         # peer-comm push bootstrap: seed shared/contracts/api_spec.json.
         # Placed after both mode branches so agent_configs is guaranteed set
         # (it holds the canonical role enum needed for backend-owner matching).
@@ -15807,20 +15805,37 @@ class ContainerOrchestrator:
         question = _confirmation_question_for(self.requirement)
         if not question:
             return {}
+        digest = hashlib.sha256(question.encode('utf-8')).hexdigest()
         existing = getattr(self, '_round_preflight_gate', None) or {}
         existing_result = getattr(self, '_round_preflight_result', None)
+        existing_identity_matches = (
+            existing.get('execution_round_id')
+            == str(self.execution_round_id)
+            and existing.get('scope') == 'round_preflight'
+            and existing.get('question_digest') == digest
+        )
         if (
-            existing.get('state') == 'pending'
+            existing_identity_matches
+            and existing.get('state') == 'pending'
             and existing_result is not None
             and not existing_result.done()
         ):
             # Same process duplicate/reconnect: join the first complete
             # state transition, not its raw reply payload.
             return await asyncio.shield(existing_result)
-        if existing.get('answer') == 'yes':
+        if (
+            existing_identity_matches
+            and existing.get('state') == 'approved'
+            and existing.get('answer') == 'yes'
+        ):
             return existing
-        request_id = str(existing.get('request_id') or uuid.uuid4().hex)
-        digest = hashlib.sha256(question.encode('utf-8')).hexdigest()
+        request_id = str(
+            existing.get('request_id')
+            if existing_identity_matches
+            else uuid.uuid4().hex
+        )
+        if not request_id:
+            request_id = uuid.uuid4().hex
         proposed = {
             'execution_round_id': str(self.execution_round_id),
             'scope': 'round_preflight',
@@ -15919,6 +15934,22 @@ class ContainerOrchestrator:
         if not request_id:
             raise RuntimeError('round preflight has no persisted request id')
         self._round_preflight_gate = persisted
+        persisted_answer = str(persisted.get('answer', '')).strip().lower()
+        persisted_state = str(persisted.get('state', '')).strip().lower()
+        if persisted_answer or persisted_state in ('approved', 'rejected'):
+            if persisted_answer == 'yes' and persisted_state != 'rejected':
+                self._round_preflight_gate = {
+                    **persisted,
+                    'state': 'approved',
+                    'answer': 'yes',
+                }
+                return self._round_preflight_gate
+            self._round_preflight_gate = {
+                **persisted,
+                'state': 'rejected',
+                'answer': persisted_answer or 'no',
+            }
+            return None
         self._round_preflight_reply = asyncio.get_running_loop().create_future()
         self._round_preflight_result = asyncio.get_running_loop().create_future()
         self.sse.on_user_gate_request(
@@ -17054,6 +17085,7 @@ class ContainerOrchestrator:
         # below (same path fix rounds use) and contracts/services are
         # seeded onto disk so the "preserve existing" branches reuse them.
         self.config["_consensus_locked_from_memory"] = False
+        _locked_services: dict | None = None
         if not is_fix_round and not self.config.get("reset_consensus"):
             try:
                 from orchestration._consensus_memory import (
@@ -17081,6 +17113,8 @@ class ContainerOrchestrator:
                         config_map,
                     )
                 )
+                if isinstance(_mem_services, dict):
+                    _locked_services = _mem_services
                 self.config["_original_consensus"] = _mem_spec
                 self.config["_consensus_locked_from_memory"] = True
                 try:
@@ -17745,18 +17779,41 @@ class ContainerOrchestrator:
         _team_constraint = ""
         if len(_deployable_cats) >= 2:
             _cats_list = "、".join(_deployable_cats)
-            _team_constraint = (
-                "**团队结构约束（MUST）**：\n"
-                f"- 团队中存在 {len(_deployable_cats)} 种独立部署模板"
-                f"（{_cats_list}），每类是一个**独立部署单元**\n"
-                f"- 必须分配到 **≥{len(_deployable_cats)} 个不同仓库**，"
-                "每类一个，独立 framework/port/agents，"
-                "并在 api_contracts 中定义仓库间调用约定\n"
-                "- 禁止合并为单仓库或 fullstack 框架"
-                "（不同类别 Agent 各自有独立的启动命令和端口）\n"
-                "- 你的输出若 repos 数量 < "
-                f"{len(_deployable_cats)}，将被自动拒绝并要求重新规划\n\n"
+            _locked_monorepo = bool(
+                self.config.get("_consensus_locked_from_memory")
+                and len(
+                    (
+                        self.config.get("_original_consensus") or {}
+                    ).get("repos", [])
+                ) == 1
+                and _has_independent_service_runners(
+                    _locked_services,
+                    _deployable_cats,
+                    config_map,
+                )
             )
+            if _locked_monorepo:
+                _team_constraint = (
+                    "**已锁定的单仓库多服务约束（MUST）**：\n"
+                    f"- 团队包含 {len(_deployable_cats)} 种部署模板"
+                    f"（{_cats_list}），但历史架构已锁定为单主仓库\n"
+                    "- 保留该单仓库，不要拆仓；每个服务继续使用 "
+                    "services.json 中独立的 port 和 service_runners\n"
+                    "- 在 api_contracts 中保留服务间调用约定\n\n"
+                )
+            else:
+                _team_constraint = (
+                    "**团队结构约束（MUST）**：\n"
+                    f"- 团队中存在 {len(_deployable_cats)} 种独立部署模板"
+                    f"（{_cats_list}），每类是一个**独立部署单元**\n"
+                    f"- 必须分配到 **≥{len(_deployable_cats)} 个不同仓库**，"
+                    "每类一个，独立 framework/port/agents，"
+                    "并在 api_contracts 中定义仓库间调用约定\n"
+                    "- 禁止合并为单仓库或 fullstack 框架"
+                    "（不同类别 Agent 各自有独立的启动命令和端口）\n"
+                    "- 你的输出若 repos 数量 < "
+                    f"{len(_deployable_cats)}，将被自动拒绝并要求重新规划\n\n"
+                )
 
         manager_prompt = (
             # v103 #2: stack lock first — Manager MUST keep Round 1's
@@ -18424,6 +18481,16 @@ class ContainerOrchestrator:
                 logger.info(
                     "Preserving existing services.json (locked arch)",
                 )
+                try:
+                    with open(svc_path, encoding="utf-8") as _f:
+                        _existing_services = json.load(_f)
+                    if isinstance(_existing_services, dict):
+                        _locked_services = _existing_services
+                except (OSError, json.JSONDecodeError) as _exc:
+                    logger.warning(
+                        "Locked services.json could not be loaded: %s",
+                        _exc,
+                    )
             else:
                 repos = consensus.get("repos", [])
                 # v106.1 F2 — when consensus did not produce a repos list
@@ -19253,9 +19320,20 @@ class ContainerOrchestrator:
         # waste tokens; the code-level boundary check also no-ops
         # because deployable_cats < 2 for a single template.)
         if agent_plans_data and not is_single_agent:
+            _allow_locked_monorepo = bool(
+                self.config.get("_consensus_locked_from_memory")
+                or (
+                    is_fix_round
+                    and self.config.get("_incremental_round", False)
+                )
+            )
             # Step 1: Code-level boundary check (authoritative)
             _code_issues = _fast_reject_check(
-                agent_plans_data, consensus, config_map,
+                agent_plans_data,
+                consensus,
+                config_map,
+                services=_locked_services,
+                allow_locked_monorepo=_allow_locked_monorepo,
             )
 
             # Step 2: LLM check for interface breaks + tech stack swaps
@@ -19418,7 +19496,11 @@ class ContainerOrchestrator:
                             len(_pd2.get("subtasks", [])),
                         )
                 _code_issues = _fast_reject_check(
-                    agent_plans_data, consensus, config_map,
+                    agent_plans_data,
+                    consensus,
+                    config_map,
+                    services=_locked_services,
+                    allow_locked_monorepo=_allow_locked_monorepo,
                 )
 
         # ── Round 4.5b: Contracts auto-validation (code) ───────
@@ -21857,10 +21939,11 @@ class ContainerOrchestrator:
         # Priority: Round 5 fine-grained deps > Round 4 coarse deps
         #           > heuristic requirement-level deps
 
-        # Collect fine-grained deps from Round 5 (_fine_deps)
-        # Build a global subtask_id_map: local_id -> global_id
-        # across ALL agents (Round 5 deps reference local IDs).
-        global_subtask_map: dict[str, str] = {}
+        # Collect fine-grained deps from Round 5 (_fine_deps). Local task IDs
+        # are agent-scoped and may overlap, so never store them in a lossy
+        # global ``task_id -> node_id`` map.
+        explicit_subtask_map: dict[str, str] = {}
+        bare_subtask_candidates: dict[str, list[str]] = defaultdict(list)
         for agent_id, board in agent_plans.items():
             subtasks = [
                 (tid, t)
@@ -21869,14 +21952,16 @@ class ContainerOrchestrator:
             ] if board else []
             for task_id, _ in subtasks:
                 global_id = f"{agent_id}/{task_id}"
-                global_subtask_map[task_id] = global_id
-                # Also map with agent prefix for explicit references
-                global_subtask_map[global_id] = global_id
+                explicit_subtask_map[global_id] = global_id
+                bare_subtask_candidates[task_id].append(global_id)
 
         # Check if ANY agent declared fine-grained deps (Round 5)
         # Fine deps are stored in the _meta task's metadata as JSON.
         has_fine_deps = False
         all_fine_deps: dict[str, list[dict]] = {}
+        fine_resolved_sources: set[str] = set()
+        fine_fallback_sources: set[str] = set()
+        fine_unmapped_fallback_agents: set[str] = set()
         for agent_id, board in agent_plans.items():
             meta = board.tasks.get("_meta")
             if meta and meta.metadata.get("fine_deps"):
@@ -21890,18 +21975,68 @@ class ContainerOrchestrator:
 
         if has_fine_deps:
             # ── Round 5 fine-grained: subtask → subtask ──────────
-            # Agent declared exactly which subtask depends on which.
-            # No heuristic or coarse-grained fallback needed.
+            # Agent declared exactly which subtask depends on which. Keep
+            # valid fine edges authoritative; unresolved source subtasks use
+            # the coarse/heuristic fallback below instead of losing all deps.
             #
             # C1: LLM often returns short agent id (agent-335-1-e0e4f)
             # while the system uses long form (Agent-335-1-e0e4f9).
             # Build a canonical-id lookup to auto-correct drift rather
             # than silently dropping the dep (root cause of v93 losing
             # 11/19 deps → 63 min watchdog stall).
-            _agent_canon_map = {
-                _canonicalize_agent_id(a): a
-                for a in agent_plans.keys()
-            }
+            _agent_exact_map = {a: a for a in agent_plans.keys()}
+            _agent_casefold_candidates: dict[str, list[str]] = defaultdict(
+                list,
+            )
+            _agent_canon_candidates: dict[str, list[str]] = defaultdict(list)
+            for _known_agent in agent_plans.keys():
+                _agent_casefold_candidates[_known_agent.lower()].append(
+                    _known_agent,
+                )
+                _agent_canon_candidates[
+                    _canonicalize_agent_id(_known_agent)
+                ].append(_known_agent)
+
+            def _resolve_fine_subtask(
+                raw_id: str,
+                *,
+                default_agent: str = "",
+            ) -> str:
+                """Resolve a fine-dep ID without discarding agent scope."""
+                value = str(raw_id or "").strip()
+                if not value:
+                    return ""
+                if "/" in value:
+                    raw_agent, _, task_id = value.partition("/")
+                    real_agent = _agent_exact_map.get(raw_agent, "")
+                    if not real_agent:
+                        casefold_matches = _agent_casefold_candidates.get(
+                            raw_agent.lower(),
+                            [],
+                        )
+                        if len(casefold_matches) == 1:
+                            real_agent = casefold_matches[0]
+                    if not real_agent:
+                        canonical_matches = _agent_canon_candidates.get(
+                            _canonicalize_agent_id(raw_agent),
+                            [],
+                        )
+                        if len(canonical_matches) == 1:
+                            real_agent = canonical_matches[0]
+                    if not real_agent:
+                        return ""
+                    return explicit_subtask_map.get(
+                        f"{real_agent}/{task_id}",
+                        "",
+                    )
+                if default_agent:
+                    return explicit_subtask_map.get(
+                        f"{default_agent}/{value}",
+                        "",
+                    )
+                candidates = bare_subtask_candidates.get(value, [])
+                return candidates[0] if len(candidates) == 1 else ""
+
             for agent_id in agent_work_nodes:
                 fine_deps = all_fine_deps.get(agent_id, [])
                 for dep in fine_deps:
@@ -21909,56 +22044,49 @@ class ContainerOrchestrator:
                         continue
                     my_task = dep.get("my_task", "")
                     depends_on = dep.get("depends_on", "")
-                    if not my_task or not depends_on:
+                    if not my_task:
                         continue
                     # Resolve to global IDs.  Strict: if we can't map
                     # the LLM-provided id to a real subtask, skip the
                     # dep rather than inject a phantom — a phantom dep
                     # never completes and blocks the waiter forever.
-                    my_global = global_subtask_map.get(
+                    my_global = _resolve_fine_subtask(
                         my_task,
-                        global_subtask_map.get(
-                            f"{agent_id}/{my_task}", ""
-                        ),
+                        default_agent=agent_id,
                     )
-                    dep_global = global_subtask_map.get(depends_on, "")
-                    if not dep_global and "/" in depends_on:
-                        aid_part, _, task_part = depends_on.partition(
-                            "/"
+                    if not depends_on:
+                        if my_global:
+                            fine_fallback_sources.add(my_global)
+                        else:
+                            fine_unmapped_fallback_agents.add(agent_id)
+                        continue
+                    dep_global = _resolve_fine_subtask(depends_on)
+                    if dep_global and dep_global != depends_on:
+                        logger.warning(
+                            "Fine dep canonicalized: '%s' → '%s'",
+                            depends_on,
+                            dep_global,
                         )
-                        dep_global = global_subtask_map.get(
-                            task_part, "",
-                        )
-                        if not dep_global:
-                            # C1: try canonicalized agent id
-                            real_aid = _agent_canon_map.get(
-                                _canonicalize_agent_id(aid_part), "",
-                            )
-                            if real_aid:
-                                canon_key = f"{real_aid}/{task_part}"
-                                dep_global = global_subtask_map.get(
-                                    canon_key, "",
-                                )
-                                if dep_global:
-                                    logger.warning(
-                                        "Fine dep canonicalized: "
-                                        "'%s' → '%s'",
-                                        depends_on, canon_key,
-                                    )
                     if not my_global or not dep_global:
+                        if my_global:
+                            fine_fallback_sources.add(my_global)
+                        else:
+                            fine_unmapped_fallback_agents.add(agent_id)
                         logger.warning(
                             "Fine dep dropped (unresolved id): "
                             "%s → %s (legal targets: %s)",
                             my_task, depends_on,
-                            sorted(_agent_canon_map.values())[:5],
+                            sorted(agent_plans.keys())[:5],
                         )
                         continue
                     if my_global == dep_global:
+                        fine_fallback_sources.add(my_global)
                         logger.warning(
                             "Fine dep dropped (self dependency): %s",
                             my_global,
                         )
                         continue
+                    fine_resolved_sources.add(my_global)
                     existing = expanded_deps.setdefault(my_global, [])
                     if dep_global not in existing:
                         existing.append(dep_global)
@@ -21966,7 +22094,50 @@ class ContainerOrchestrator:
                             "Fine dep: %s → %s",
                             my_global, dep_global,
                         )
-        else:
+        fine_fallback_roots: set[str] = set()
+        for agent_id, first_ids in agent_first_subtasks.items():
+            first_set = set(first_ids)
+            if agent_id in fine_unmapped_fallback_agents:
+                fine_fallback_roots.update(first_set)
+            for source in fine_fallback_sources:
+                if source not in explicit_subtask_map:
+                    continue
+                if not source.startswith(f"{agent_id}/"):
+                    continue
+                pending = [source]
+                visited: set[str] = set()
+                source_roots: set[str] = set()
+                while pending:
+                    current = pending.pop()
+                    if current in visited:
+                        continue
+                    visited.add(current)
+                    if current in first_set:
+                        source_roots.add(current)
+                        continue
+                    local_dependencies = [
+                        dependency
+                        for dependency in expanded_deps.get(current, [])
+                        if dependency.startswith(f"{agent_id}/")
+                    ]
+                    pending.extend(local_dependencies)
+                if source_roots:
+                    fine_fallback_roots.update(source_roots)
+                else:
+                    # A malformed/cyclic local plan has no traceable root.
+                    # Conservatively retain this agent's coarse entry edge.
+                    fine_fallback_roots.update(first_set)
+        fallback_first_subtasks = {
+            agent_id: [
+                task_id for task_id in first_ids
+                if (
+                    task_id not in fine_resolved_sources
+                    or task_id in fine_fallback_roots
+                )
+            ]
+            for agent_id, first_ids in agent_first_subtasks.items()
+        }
+        if any(fallback_first_subtasks.values()):
             # ── Fallback: coarse-grained from heuristic + Round 4 ─
             node_to_agent: dict[str, str] = {}
             for agent_id, nids in agent_work_nodes.items():
@@ -21978,7 +22149,7 @@ class ContainerOrchestrator:
                 if (n.get("metadata") or {}).get("is_scaffold")
             }
 
-            for agent_id, first_ids in agent_first_subtasks.items():
+            for agent_id, first_ids in fallback_first_subtasks.items():
                 incoming_agents: set[str] = set()
                 for nid in agent_work_nodes.get(agent_id, []):
                     for dep_nid in original_deps.get(nid, []):
@@ -21987,17 +22158,17 @@ class ContainerOrchestrator:
                             incoming_agents.add(dep_agent)
                         elif dep_nid in kept_node_ids or dep_nid in scaffold_ids:
                             for fid in first_ids:
-                                expanded_deps.setdefault(
-                                    fid, [],
-                                ).append(dep_nid)
+                                existing = expanded_deps.setdefault(fid, [])
+                                if dep_nid not in existing:
+                                    existing.append(dep_nid)
 
                 for dep_agent in incoming_agents:
                     dep_last = agent_last_subtask.get(dep_agent)
                     if dep_last:
                         for fid in first_ids:
-                            expanded_deps.setdefault(
-                                fid, [],
-                            ).append(dep_last)
+                            existing = expanded_deps.setdefault(fid, [])
+                            if dep_last not in existing:
+                                existing.append(dep_last)
 
             # Round 4 coarse cross-agent deps
             for agent_id, board in agent_plans.items():
@@ -22012,7 +22183,7 @@ class ContainerOrchestrator:
                 except (json.JSONDecodeError, ValueError):
                     continue
 
-                first_ids = agent_first_subtasks.get(agent_id, [])
+                first_ids = fallback_first_subtasks.get(agent_id, [])
                 for dep in cross_deps:
                     if not isinstance(dep, dict):
                         continue
@@ -25629,10 +25800,78 @@ def _plan_granularity_check(
     return warnings_by_agent
 
 
+def _has_independent_service_runners(
+    services: dict | None,
+    deployable_categories: list[str],
+    config_map: dict[str, dict],
+) -> bool:
+    """Return whether a monorepo safely isolates deployable services.
+
+    Every deployable category must map to a service with one current runner
+    of the same template and a distinct positive port. Runners and ports must
+    also be unique across categories.
+    """
+    if not isinstance(services, dict):
+        return False
+    service_map = services.get("services")
+    if not isinstance(service_map, dict):
+        return False
+
+    expected = set(deployable_categories)
+    category_bindings: dict[str, tuple[str, int]] = {}
+    for service_name, service in service_map.items():
+        if not isinstance(service, dict):
+            continue
+        inferred_category = _infer_repo_category({
+            "name": service_name,
+            "framework": service.get("framework", ""),
+            "type": service.get("type", ""),
+        })
+        runners = service.get("service_runners")
+        runner = (
+            str(runners[0] or "")
+            if isinstance(runners, list) and len(runners) == 1
+            else ""
+        )
+        runner_template = str(
+            (config_map.get(runner) or {}).get("template") or ""
+        )
+        category = (
+            runner_template
+            if runner_template in _DEPLOYABLE_TEMPLATES
+            else inferred_category
+        )
+        if category not in expected and inferred_category not in expected:
+            continue
+
+        # Every service that looks deployable must be complete. Do not
+        # silently skip a malformed sibling and accept the remaining one.
+        port = service.get("port")
+        if (
+            not runner
+            or runner_template != category
+            or category not in expected
+        ):
+            return False
+        if not isinstance(port, int) or isinstance(port, bool) or port <= 0:
+            return False
+        if category in category_bindings:
+            return False
+        category_bindings[category] = (runner, port)
+
+    if set(category_bindings) != expected:
+        return False
+    runners = {runner for runner, _port in category_bindings.values()}
+    ports = {port for _runner, port in category_bindings.values()}
+    return len(runners) == len(expected) and len(ports) == len(expected)
+
+
 def _fast_reject_check(
     agent_plans: dict[str, dict],
     consensus: dict,
     config_map: dict[str, dict],
+    services: dict | None = None,
+    allow_locked_monorepo: bool = False,
 ) -> list[str]:
     """Check agent plans for fatal boundary violations.
 
@@ -25641,14 +25880,28 @@ def _fast_reject_check(
     issues: list[str] = []
     repos = consensus.get("repos", [])
 
-    # Structural check: each deployable template category must have
-    # its own repo.  Generalised — not hardcoded to frontend+backend.
+    # Structural check: each deployable template category normally has
+    # its own repo. A locked historical monorepo is equivalent only when
+    # services.json proves category-specific runner and port isolation.
     _templates = {
         (config_map.get(aid) or {}).get("template", "")
         for aid in agent_plans.keys()
     }
     _deployable_cats = sorted(_templates & _DEPLOYABLE_TEMPLATES)
-    if len(_deployable_cats) >= 2 and len(repos) < len(_deployable_cats):
+    _safe_monorepo = (
+        allow_locked_monorepo
+        and len(repos) == 1
+        and _has_independent_service_runners(
+            services,
+            _deployable_cats,
+            config_map,
+        )
+    )
+    if (
+        len(_deployable_cats) >= 2
+        and len(repos) < len(_deployable_cats)
+        and not _safe_monorepo
+    ):
         issues.append(
             f"团队包含 {len(_deployable_cats)} 种独立部署类别"
             f"（{', '.join(_deployable_cats)}），"

@@ -69,6 +69,25 @@ class _PollingHistoryAPI(_API):
         return {"user_gate_history": self.history}
 
 
+class _AnsweredDuringPostAPI(_API):
+    """Model a reply committed after GET but before POST obtains its lock."""
+
+    def __init__(self, answered_gate):
+        super().__init__()
+        self.answered_gate = answered_gate
+
+    async def get_execution_round(self, _round_id):
+        return {}
+
+    async def mark_round_waiting_user(self, round_id, **gate):
+        self.calls.append((round_id, gate))
+        return {
+            "status": "running",
+            "note": "already_answered",
+            "gate": self.answered_gate,
+        }
+
+
 class _BlockingAPI(_API):
     def __init__(self):
         super().__init__()
@@ -99,9 +118,15 @@ def _orchestrator():
     return orchestrator
 
 
-def _run_entry_orchestrator():
+def _run_entry_orchestrator(
+    *,
+    initial_requirement="上线前必须先向我确认文案",
+    fetched_requirement=None,
+    legacy=False,
+):
     """Build a run() probe whose pre-write phases only record entry."""
     orchestrator = _orchestrator()
+    orchestrator.requirement = initial_requirement
     calls = []
 
     class _RunSSE(_SSE):
@@ -144,6 +169,8 @@ def _run_entry_orchestrator():
 
     async def _fetch_and_plan():
         calls.append("fetch")
+        if fetched_requirement is not None:
+            orchestrator.requirement = fetched_requirement
         return {"nodes": [], "node_dependencies": {}}, [], {}
 
     async def _generate_contract(requirements, agent_configs):
@@ -176,7 +203,14 @@ def _run_entry_orchestrator():
     async def _cleanup(*, keep_services=False):
         return None
 
-    orchestrator.config = {}
+    orchestrator.config = (
+        {
+            "graph_data": {"nodes": [], "node_dependencies": {}},
+            "agent_configs": [],
+        }
+        if legacy
+        else {}
+    )
     orchestrator.max_rounds = 1
     orchestrator._sidecar_mode = False
     orchestrator._agent_instances = {}
@@ -198,13 +232,16 @@ def _run_entry_orchestrator():
 
 
 @pytest.mark.asyncio
-async def test_run_waits_for_matching_yes_before_every_prewrite_phase():
-    orchestrator, calls = _run_entry_orchestrator()
+async def test_new_mode_fetches_real_requirement_before_prewrite_gate():
+    orchestrator, calls = _run_entry_orchestrator(
+        initial_requirement="",
+        fetched_requirement="上线前必须先向我确认文案",
+    )
 
     running = asyncio.create_task(orchestrator.run())
     await asyncio.wait_for(orchestrator.sse.gate_emitted.wait(), timeout=0.1)
 
-    assert calls == []
+    assert calls == ["fetch"]
     assert running.done() is False
     assert len(orchestrator.sse.requests) == 1
     request_id = orchestrator.sse.requests[0][3]
@@ -226,8 +263,36 @@ async def test_run_waits_for_matching_yes_before_every_prewrite_phase():
 
 
 @pytest.mark.asyncio
-async def test_run_no_returns_without_entering_any_prewrite_phase():
-    orchestrator, calls = _run_entry_orchestrator()
+async def test_new_mode_rejected_gate_stops_after_readonly_fetch():
+    orchestrator, calls = _run_entry_orchestrator(
+        initial_requirement="",
+        fetched_requirement="上线前必须先向我确认文案",
+    )
+
+    running = asyncio.create_task(orchestrator.run())
+    await asyncio.wait_for(orchestrator.sse.gate_emitted.wait(), timeout=0.1)
+
+    assert calls == ["fetch"]
+    request_id = orchestrator.sse.requests[0][3]
+    assert orchestrator._resolve_round_preflight_reply({
+        "request_id": request_id,
+        "answer": "no",
+        "execution_round_id": "round-a",
+        "question_digest": orchestrator._round_preflight_gate[
+            "question_digest"
+        ],
+    }) is True
+
+    result = await running
+
+    assert calls == ["fetch"]
+    assert result["success"] is False
+    assert result["total_rounds"] == 0
+
+
+@pytest.mark.asyncio
+async def test_legacy_mode_keeps_gate_before_graph_entry():
+    orchestrator, calls = _run_entry_orchestrator(legacy=True)
 
     running = asyncio.create_task(orchestrator.run())
     await asyncio.wait_for(orchestrator.sse.gate_emitted.wait(), timeout=0.1)
@@ -244,10 +309,8 @@ async def test_run_no_returns_without_entering_any_prewrite_phase():
     }) is True
 
     result = await running
-
     assert calls == []
     assert result["success"] is False
-    assert result["total_rounds"] == 0
 
 
 @pytest.mark.asyncio
@@ -335,6 +398,96 @@ async def test_round_preflight_singleflight_holds_during_persist_call():
 
 
 @pytest.mark.asyncio
+async def test_round_preflight_does_not_join_pending_gate_with_stale_digest():
+    orchestrator = _orchestrator()
+    loop = asyncio.get_running_loop()
+    stale_result = loop.create_future()
+    orchestrator._round_preflight_gate = {
+        "execution_round_id": "round-a",
+        "scope": "round_preflight",
+        "state": "pending",
+        "question_digest": "stale-digest",
+        "request_id": "stale-request",
+    }
+    orchestrator._round_preflight_result = stale_result
+
+    pending = asyncio.create_task(orchestrator._await_round_preflight())
+    try:
+        await asyncio.sleep(0)
+        assert len(orchestrator.api_client.calls) == 1
+        new_request_id = orchestrator.api_client.calls[0][1]["request_id"]
+        assert new_request_id != "stale-request"
+        assert orchestrator.sse.requests[0][3] == new_request_id
+        assert orchestrator._resolve_round_preflight_reply({
+            "request_id": new_request_id,
+            "answer": "yes",
+            "execution_round_id": "round-a",
+            "question_digest": orchestrator._round_preflight_gate[
+                "question_digest"
+            ],
+        }) is True
+        assert (await pending)["request_id"] == new_request_id
+    finally:
+        if not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        if not stale_result.done():
+            stale_result.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("identity_field", "stale_value"),
+    [
+        ("execution_round_id", "round-old"),
+        ("scope", "task_runtime"),
+        ("question_digest", "stale-digest"),
+    ],
+)
+async def test_round_preflight_does_not_reuse_mismatched_approved_yes(
+    identity_field,
+    stale_value,
+):
+    orchestrator = _orchestrator()
+    question = (
+        "请确认是否允许团队按以下要求实施；确认前不会修改代码：\n"
+        "上线前必须先向我确认文案"
+    )
+    current_digest = hashlib.sha256(question.encode("utf-8")).hexdigest()
+    stale_gate = {
+        "execution_round_id": "round-a",
+        "scope": "round_preflight",
+        "state": "approved",
+        "answer": "yes",
+        "question_digest": current_digest,
+        "request_id": "stale-approved-request",
+    }
+    stale_gate[identity_field] = stale_value
+    orchestrator._round_preflight_gate = stale_gate
+
+    pending = asyncio.create_task(orchestrator._await_round_preflight())
+    try:
+        await asyncio.sleep(0)
+        assert len(orchestrator.api_client.calls) == 1
+        new_request_id = orchestrator.api_client.calls[0][1]["request_id"]
+        assert new_request_id != "stale-approved-request"
+        assert orchestrator.sse.requests[0][3] == new_request_id
+        assert orchestrator._resolve_round_preflight_reply({
+            "request_id": new_request_id,
+            "answer": "yes",
+            "execution_round_id": "round-a",
+            "question_digest": orchestrator._round_preflight_gate[
+                "question_digest"
+            ],
+        }) is True
+        assert (await pending)["request_id"] == new_request_id
+    finally:
+        if not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_round_preflight_restart_reuses_persisted_request_identity():
     orchestrator = _orchestrator()
     question = "请确认是否允许团队按以下要求实施；确认前不会修改代码：\n上线前必须先向我确认文案"
@@ -381,6 +534,33 @@ async def test_round_preflight_restart_recovers_persisted_yes_without_new_gate()
     assert gate["request_id"] == "persisted-yes"
     assert gate["answer"] == "yes"
     assert orchestrator.api_client.calls == []
+    assert orchestrator.sse.requests == []
+
+
+@pytest.mark.asyncio
+async def test_round_preflight_post_race_reuses_committed_yes_without_waiting():
+    orchestrator = _orchestrator()
+    question = (
+        "请确认是否允许团队按以下要求实施；确认前不会修改代码：\n"
+        "上线前必须先向我确认文案"
+    )
+    digest = hashlib.sha256(question.encode("utf-8")).hexdigest()
+    orchestrator.api_client = _AnsweredDuringPostAPI({
+        "execution_round_id": "round-a",
+        "scope": "round_preflight",
+        "request_id": "persisted-yes",
+        "question_digest": digest,
+        "answer": "yes",
+        "state": "approved",
+    })
+
+    gate = await asyncio.wait_for(
+        orchestrator._await_round_preflight(), timeout=0.2,
+    )
+
+    assert gate["request_id"] == "persisted-yes"
+    assert gate["answer"] == "yes"
+    assert len(orchestrator.api_client.calls) == 1
     assert orchestrator.sse.requests == []
 
 
@@ -446,7 +626,7 @@ async def test_cancelling_run_stops_preflight_watcher(tmp_path):
     await asyncio.wait_for(
         orchestrator.sse.gate_emitted.wait(), timeout=0.2,
     )
-    assert calls == []
+    assert calls == ["fetch"]
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await running
@@ -474,6 +654,10 @@ def _approved_task_graph_orchestrator(tmp_path):
     from hivecore_core.ones.task_board import ProjectTaskBoard
 
     orchestrator = _orchestrator()
+    question = (
+        "请确认是否允许团队按以下要求实施；确认前不会修改代码：\n"
+        "上线前必须先向我确认文案"
+    )
     orchestrator.sse = _TaskGraphSSE()
     orchestrator.config = {
         "enable_planning": False,
@@ -494,7 +678,9 @@ def _approved_task_graph_orchestrator(tmp_path):
         "state": "approved",
         "answer": "yes",
         "request_id": "approved-request",
-        "question_digest": "approved-digest",
+        "question_digest": hashlib.sha256(
+            question.encode("utf-8"),
+        ).hexdigest(),
     }
 
     async def _skip_consensus(*_args, **_kwargs):

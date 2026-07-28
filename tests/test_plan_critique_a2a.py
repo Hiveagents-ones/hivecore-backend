@@ -172,6 +172,11 @@ async def test_invoke_agent_for_plan_uses_tagged_direct_a2a():
     orch._agent_instances = {"Agent-X": inst}
     orch.executor = MagicMock()
     orch.executor.confirmation_notice = "\nCONFIRM FIRST\n"
+    orch._round_preflight_gate = {
+        "state": "approved",
+        "answer": "yes",
+        "request_id": "central-gate",
+    }
     orch.executor.execute_node = AsyncMock(return_value={
         "success": True,
         "output_text": '{"steps": ["confirm", "edit"]}',
@@ -189,9 +194,10 @@ async def test_invoke_agent_for_plan_uses_tagged_direct_a2a():
     assert call["agent_url"] == "http://127.0.0.1:48001"
     assert call["agent_role"] == "Agent-X"
     assert call["context"].startswith("plan this change")
-    assert "CONFIRM FIRST" in call["context"]
+    assert "CONFIRM FIRST" not in call["context"]
+    assert "中央预检" in call["context"]
     assert "不得在计划阶段调用" in call["context"]
-    assert "计划的第一步" in call["context"]
+    assert "计划中不得加入" in call["context"]
     assert call["metadata"]["plan_critique_plan_only"] == "true"
     assert call["metadata"]["skip_plan_critique"] == "true"
     assert call["node_id"].startswith("plan-critique-Agent-X-")

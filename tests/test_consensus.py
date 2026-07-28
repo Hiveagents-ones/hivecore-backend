@@ -496,6 +496,226 @@ class TestRunConsensus:
             saved = json.load(saved_file)
         assert [repo["name"] for repo in saved["repos"]] == ["main"]
 
+    def test_locked_monorepo_does_not_trigger_r45_replanning(self, orch):
+        """A valid services.json contract makes one locked repo R4.5-safe."""
+        config_map = {
+            "agent-fe": {
+                "agent_id": "agent-fe",
+                "role": "前端工程师",
+                "template": "code-frontend",
+                "system_prompt": "你是前端工程师",
+            },
+            "agent-be": {
+                "agent_id": "agent-be",
+                "role": "后端工程师",
+                "template": "code-backend",
+                "system_prompt": "你是后端工程师",
+            },
+        }
+        memory = {
+            "project_spec": {
+                "repos": [{
+                    "name": "main",
+                    "framework": "monorepo",
+                    "port": 3000,
+                }],
+                "api_contracts": [],
+                "shared_env": {},
+            },
+            "services": {
+                "services": {
+                    "frontend": {
+                        "framework": "React + Vite",
+                        "port": 3000,
+                    },
+                    "backend": {
+                        "framework": "FastAPI",
+                        "port": 3001,
+                    },
+                },
+            },
+            "contracts": [],
+        }
+        proposed = {
+            "repos": [
+                {"name": "frontend", "framework": "React + Vite"},
+                {"name": "backend", "framework": "FastAPI"},
+            ],
+            "api_contracts": [],
+            "shared_env": {},
+        }
+        plan_calls = 0
+
+        async def mock_create(**kwargs):
+            nonlocal plan_calls
+            tool_names = {
+                tool.get("name", "")
+                for tool in kwargs.get("tools", [])
+                if isinstance(tool, dict)
+            }
+            if "submit_plan" in tool_names:
+                plan_calls += 1
+                return SimpleNamespace(content=[SimpleNamespace(
+                    type="tool_use",
+                    name="submit_plan",
+                    id=f"plan-{plan_calls}",
+                    input={
+                        "subtasks": [{
+                            "id": "sub-1",
+                            "description": "实现当前服务",
+                            "parent_requirements": ["req-frontend"],
+                            "files": ["main/src/app.py"],
+                        }],
+                        "estimated_files": ["main/src/app.py"],
+                    },
+                )])
+            if "submit_consensus" in tool_names:
+                return self._make_tool_response({
+                    "has_conflicts": False,
+                    "consensus": proposed,
+                })
+            prompt = kwargs.get("messages", [{}])[-1].get("content", "")
+            if "检查 2 类致命问题" in str(prompt):
+                return self._make_response('{"pass": true}')
+            return self._make_response("同意保留当前架构")
+
+        with (
+            patch(
+                "orchestration._consensus_memory.load_consensus_decisions",
+                return_value=memory,
+            ),
+            patch(
+                "orchestration._consensus_memory.save_consensus_decisions",
+                return_value=True,
+            ),
+            patch("anthropic.AsyncAnthropic") as mock_client,
+        ):
+            instance = mock_client.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+            spec, _plans = asyncio.get_event_loop().run_until_complete(
+                orch._run_consensus(
+                    _work_nodes_2agents(),
+                    config_map,
+                    _LLM_CONFIG,
+                ),
+            )
+
+        assert [repo["name"] for repo in spec["repos"]] == ["main"]
+        assert plan_calls == 2
+
+    def test_fix_round_locked_monorepo_does_not_trigger_r45_replanning(
+        self,
+        orch,
+    ):
+        """A fix round must honor the same locked monorepo service proof."""
+        config_map = {
+            "agent-fe": {
+                "agent_id": "agent-fe",
+                "role": "前端工程师",
+                "template": "code-frontend",
+                "system_prompt": "你是前端工程师",
+            },
+            "agent-be": {
+                "agent_id": "agent-be",
+                "role": "后端工程师",
+                "template": "code-backend",
+                "system_prompt": "你是后端工程师",
+            },
+        }
+        orch.config.update({
+            "_incremental_round": True,
+            "_original_consensus": {
+                "repos": [{
+                    "name": "main",
+                    "framework": "monorepo",
+                    "port": 3000,
+                    "agents": ["agent-fe", "agent-be"],
+                    "scaffold_agent": "agent-fe",
+                }],
+                "api_contracts": [],
+                "shared_env": {},
+            },
+        })
+        with open(
+            os.path.join(orch._shared_dir, "services.json"),
+            "w",
+            encoding="utf-8",
+        ) as services_file:
+            json.dump({
+                "services": {
+                    "frontend": {
+                        "framework": "React + Vite",
+                        "port": 3000,
+                        "service_runners": ["agent-fe"],
+                    },
+                    "backend": {
+                        "framework": "FastAPI",
+                        "port": 3001,
+                        "service_runners": ["agent-be"],
+                    },
+                },
+            }, services_file)
+
+        proposed = {
+            "repos": [
+                {"name": "frontend", "framework": "React + Vite"},
+                {"name": "backend", "framework": "FastAPI"},
+            ],
+            "api_contracts": [],
+            "shared_env": {},
+        }
+        plan_calls = 0
+
+        async def mock_create(**kwargs):
+            nonlocal plan_calls
+            tool_names = {
+                tool.get("name", "")
+                for tool in kwargs.get("tools", [])
+                if isinstance(tool, dict)
+            }
+            if "submit_plan" in tool_names:
+                plan_calls += 1
+                return SimpleNamespace(content=[SimpleNamespace(
+                    type="tool_use",
+                    name="submit_plan",
+                    id=f"fix-plan-{plan_calls}",
+                    input={
+                        "subtasks": [{
+                            "id": "sub-1",
+                            "description": "修复当前服务",
+                            "parent_requirements": ["req-frontend"],
+                            "files": ["main/src/app.py"],
+                        }],
+                        "estimated_files": ["main/src/app.py"],
+                    },
+                )])
+            if "submit_consensus" in tool_names:
+                return self._make_tool_response({
+                    "has_conflicts": False,
+                    "consensus": proposed,
+                })
+            prompt = kwargs.get("messages", [{}])[-1].get("content", "")
+            if "检查 2 类致命问题" in str(prompt):
+                return self._make_response('{"pass": true}')
+            return self._make_response("同意按历史架构修复")
+
+        with patch("anthropic.AsyncAnthropic") as mock_client:
+            instance = mock_client.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+            spec, _plans = asyncio.get_event_loop().run_until_complete(
+                orch._run_consensus(
+                    _work_nodes_2agents(),
+                    config_map,
+                    _LLM_CONFIG,
+                    acceptance_feedback=["修复验收失败项"],
+                ),
+            )
+
+        assert [repo["name"] for repo in spec["repos"]] == ["main"]
+        assert plan_calls == 2
+
     def test_conflict_flow(self, orch):
         """Round 1 + Round 2 (conflict) + Round 3 + Round 4 (plans) → consensus."""
         manager_conflict = {
