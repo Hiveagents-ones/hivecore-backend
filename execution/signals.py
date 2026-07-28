@@ -48,10 +48,7 @@ def _reload_caddy_on_preview_change(
         def _fire():
             reload_caddy_task.delay()
 
-        # Caddy refresh is best-effort infrastructure maintenance. A broker
-        # outage after the database commit must not turn the originating API
-        # request into an unhandled 500 or prevent its own recovery path.
-        transaction.on_commit(_fire, robust=True)
+        transaction.on_commit(_fire)
     except Exception:
         logger.exception(
             "Failed to schedule reload_caddy_task for "

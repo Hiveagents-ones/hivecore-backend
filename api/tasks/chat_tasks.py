@@ -9,7 +9,6 @@ import logging
 import time
 
 from celery import shared_task
-from django.db import transaction
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +56,6 @@ def _run_async_in_celery(coro):
         loop.close()
 
 
-@transaction.atomic
 def _save_single_requirement(conversation, req_data):
     """Save or update a single requirement to DB and return its serialised form.
 
@@ -80,10 +78,7 @@ def _save_single_requirement(conversation, req_data):
             if not req_id:
                 return None
             try:
-                requirement = Requirement.objects.select_for_update().get(
-                    id=req_id,
-                    conversation=conversation,
-                )
+                requirement = Requirement.objects.get(id=req_id, conversation=conversation)
                 requirement.status = 'cancelled'
                 requirement.save(update_fields=['status'])
                 return {
@@ -108,13 +103,9 @@ def _save_single_requirement(conversation, req_data):
         # Handle update action
         if action == 'update' and req_id:
             try:
-                requirement = Requirement.objects.select_for_update().get(
-                    id=req_id,
-                    conversation=conversation,
-                )
+                requirement = Requirement.objects.get(id=req_id, conversation=conversation)
                 requirement.content = content
                 requirement.type = req_type
-                requirement.status = 'active'
                 requirement.role = role
                 requirement.technologies = technologies
                 requirement.is_implicit = is_implicit
@@ -129,7 +120,7 @@ def _save_single_requirement(conversation, req_data):
         # Handle create action (or fallback from invalid update)
         if action == 'create':
             # Dedup: if an active requirement with the same content exists, update it instead
-            existing = Requirement.objects.select_for_update().filter(
+            existing = Requirement.objects.filter(
                 conversation=conversation,
                 content=content,
                 status='active',
@@ -178,7 +169,6 @@ def _save_single_requirement(conversation, req_data):
             '_action': db_action,
         }
     except Exception:
-        transaction.set_rollback(True)
         logger.warning("[chat_task] Failed to save requirement: %s", (content or '')[:60], exc_info=True)
         return None
 
@@ -202,29 +192,6 @@ def _publish(client, channel: str, event_type: str, data: dict) -> None:
         client.publish(channel, {'type': event_type, **data})
     except Exception:
         logger.warning("[chat_task] Centrifugo publish failed for event=%s", event_type)
-
-
-def bind_attachment_file_to_project(file, conversation) -> None:
-    """Bind a chat-attachment file to the conversation's project.
-
-    Files uploaded in chat are created with ``project=None`` and linked
-    to the conversation only through ``MessageAttachment``.  Binding
-    them to the project makes them surface as project files
-    (``/api/v1/files/?project=``) — the execution container fetches
-    user materials through that endpoint into
-    ``/workspace/shared/references/``.  Round-797 regression: unbound
-    product photos never reached the container and agents fabricated
-    replacement products.
-
-    Args:
-        file (`api.models.File`):
-            The attached file (saved).
-        conversation (`api.models.Conversation`):
-            The conversation the message belongs to.
-    """
-    if conversation.project_id and file.project_id is None:
-        file.project_id = conversation.project_id
-        file.save(update_fields=["project"])
 
 
 def _ensure_project_and_notify(conversation, tenant_id, pub, *, name_prefix="项目"):
@@ -568,7 +535,7 @@ def _estimate_and_publish_team(
 
         all_saved = requirements_created + requirements_updated
         estimator_input = [
-            {"id": r['id'], "content": r['content'], "role": r.get('role', '')}
+            {"id": r['id'], "content": r['content']}
             for r in all_saved
             if isinstance(r, dict) and r.get('id') is not None and r.get('content')
         ]
@@ -1045,7 +1012,6 @@ def chat_stream_task(
                 text_content=text_content,
                 summary=summary,
             )
-            bind_attachment_file_to_project(file, conversation)
             attachments.append(ServiceFileAttachment(
                 id=file.id,
                 filename=file.name,
@@ -1277,11 +1243,7 @@ def chat_stream_task(
 
                 all_saved = _requirements_created + _requirements_updated
                 estimator_input = [
-                    {
-                        "id": r['id'],
-                        "content": r['content'],
-                        "role": r.get('role', ''),
-                    }
+                    {"id": r['id'], "content": r['content']}
                     for r in all_saved
                 ]
                 if estimator_input:

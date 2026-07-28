@@ -91,8 +91,6 @@ TEAM_ESTIMATE_PROMPT_TEMPLATE = """你是项目经理。根据以下需求列表
 如果你想到的角色"主要工作是开会 / 审议 / 对齐 / 协调",那它不该存在 —— 把它的职责合并进负责具体产物的角色。
 
 # 规则
-- 需求条目后的〔角色: X〕是需求分析阶段的角色标注。**团队必须覆盖所有出现的角色类别**——
-  简单项目可以把多个类别合并进一个更宽职责的角色,但合并时角色名和职责要体现被合并的类别
 - 角色数量控制在 2-5 个之间,简单项目用 2 个就够(前端+后端 / 单一通用工程师 等)
 - 每个角色至少**独占**负责 1 条需求(不允许"只参与不主导"的零产出角色)
 - 每条需求至少被 1 个角色负责(不要遗漏需求)
@@ -178,182 +176,13 @@ def _build_client(purpose: str = "suggest_agents") -> tuple[Any, str]:
 
 
 def _format_requirements_text(requirements: list[dict[str, Any]]) -> str:
-    """Render requirement list as a numbered Markdown block for the prompt.
-
-    Includes the per-requirement ``role`` annotation produced by the
-    requirement-analysis stage, so the team estimator sees which role
-    categories the requirements span (round 796 RCA: requirements were
-    tagged 前端开发/UI设计师 but the estimator only ever saw id+content
-    and collapsed the team to a single agent).
-    """
+    """Render requirement list as a numbered Markdown block for the prompt."""
     lines: list[str] = []
     for idx, req in enumerate(requirements, start=1):
         rid = req.get("id", f"req-{idx}")
         content = req.get("content", "").strip()
-        role = (req.get("role") or "").strip()
-        role_part = f" 〔角色: {role}〕" if role else ""
-        lines.append(f"{idx}. [{rid}]{role_part} {content}")
+        lines.append(f"{idx}. [{rid}] {content}")
     return "\n".join(lines)
-
-
-def _role_names_compatible(requirement_role: str, plan_role: str) -> bool:
-    """Return whether two role labels explicitly describe the same role."""
-    requirement_name = (requirement_role or "").strip().casefold()
-    plan_name = (plan_role or "").strip().casefold()
-    if not requirement_name:
-        return True
-    if not plan_name:
-        return False
-    if requirement_name in plan_name or plan_name in requirement_name:
-        return True
-
-    # The two LLM stages commonly alternate only the conventional suffix,
-    # e.g. "前端开发" and "前端工程师".  Strip a suffix only when it is the
-    # whole trailing qualifier; this deliberately does not collapse distinct
-    # roles such as "前端资源工程师" into "前端开发".
-    suffixes = ("开发工程师", "开发人员", "工程师", "开发")
-
-    def strip_suffix(name: str) -> str:
-        for suffix in suffixes:
-            if name.endswith(suffix) and len(name) > len(suffix):
-                return name[:-len(suffix)]
-        return name
-
-    return strip_suffix(requirement_name) == strip_suffix(plan_name)
-
-
-def _requirement_is_covered_by_plan(
-    requirement: dict[str, Any],
-    roles: list[dict[str, Any]],
-) -> bool:
-    """Return whether a requirement ID is owned by a compatible plan role."""
-    requirement_id = requirement.get("id")
-    if requirement_id is None:
-        return False
-    requirement_id = str(requirement_id)
-    owners = [
-        role
-        for role in roles
-        if requirement_id in {
-            str(value)
-            for value in (role.get("assigned_requirement_ids") or [])
-        }
-    ]
-    if not owners:
-        return False
-    requirement_role = (requirement.get("role") or "").strip()
-    return not requirement_role or any(
-        _role_names_compatible(requirement_role, role.get("name", "") or "")
-        for role in owners
-    )
-
-
-def _fixup_coverage(
-    roles: list[dict[str, Any]],
-    requirements: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Enforce the "every requirement is assigned" rule in code.
-
-    The prompt states the rule, but LLM output is not validated anywhere
-    downstream (``confirm_team`` builds one TeamMember per role verbatim).
-    Round 796: the LLM returned 1 role covering 1/7 requirements and the
-    plan was silently accepted.
-
-    Unassigned requirements are grouped by their ``role`` annotation and
-    attached to a produced role whose name matches; if no produced role
-    matches, a new role is appended per missing category.  Existing owners
-    whose role is incompatible are removed first, while compatible owners are
-    preserved.  This is the structural "requirement domains → team
-    composition" guarantee.
-
-    Args:
-        roles (`list[dict[str, Any]]`):
-            Roles returned by the LLM (mutated in place).
-        requirements (`list[dict[str, Any]]`):
-            The estimator input (dicts with ``id``/``content``/``role``).
-
-    Returns:
-        `tuple[list[dict[str, Any]], list[str]]`:
-            ``(roles, fixed_ids)`` where ``fixed_ids`` are the requirement
-            ids whose incompatible owner was removed, or that had to be
-            re-attached or given a new role.
-    """
-    for role in roles:
-        ids = [str(i) for i in (role.get("assigned_requirement_ids") or [])]
-        role["assigned_requirement_ids"] = ids
-
-    fixed: list[str] = []
-    unassigned: list[dict[str, Any]] = []
-    for requirement in requirements:
-        requirement_id = requirement.get("id")
-        if requirement_id is None:
-            continue
-        requirement_id = str(requirement_id)
-        requirement_role = (requirement.get("role") or "").strip()
-        owners = [
-            role
-            for role in roles
-            if requirement_id in role["assigned_requirement_ids"]
-        ]
-        if not requirement_role:
-            if not owners:
-                unassigned.append(requirement)
-            continue
-
-        compatible_owner_exists = False
-        removed_incompatible_owner = False
-        for owner in owners:
-            if _role_names_compatible(
-                requirement_role,
-                owner.get("name", "") or "",
-            ):
-                compatible_owner_exists = True
-                continue
-            owner["assigned_requirement_ids"] = [
-                value
-                for value in owner["assigned_requirement_ids"]
-                if value != requirement_id
-            ]
-            removed_incompatible_owner = True
-
-        if removed_incompatible_owner:
-            fixed.append(requirement_id)
-        if not compatible_owner_exists:
-            unassigned.append(requirement)
-
-    if not unassigned:
-        return roles, fixed
-
-    by_role: dict[str, list[str]] = {}
-    for r in unassigned:
-        by_role.setdefault(
-            (r.get("role") or "").strip(), [],
-        ).append(str(r.get("id")))
-
-    for req_role, ids in by_role.items():
-        target = None
-        if req_role:
-            for role in roles:
-                name = role.get("name", "") or ""
-                if _role_names_compatible(req_role, name):
-                    target = role
-                    break
-        if target is None and roles and not req_role:
-            target = min(
-                roles,
-                key=lambda x: len(x.get("assigned_requirement_ids", [])),
-            )
-        if target is not None:
-            target["assigned_requirement_ids"].extend(ids)
-        else:
-            roles.append({
-                "name": req_role or "通用工程师",
-                "brief": f"负责{req_role or '未分配'}类需求的实现与交付",
-                "assigned_requirement_ids": list(ids),
-                "persona_candidates": [],
-            })
-        fixed.extend(req_id for req_id in ids if req_id not in fixed)
-    return roles, fixed
 
 
 def estimate_team(requirements: list[dict[str, Any]]) -> dict[str, Any]:
@@ -423,14 +252,6 @@ def estimate_team(requirements: list[dict[str, Any]]) -> dict[str, Any]:
             roles = tool_input.get("roles", [])
             if isinstance(roles, list):
                 logger.info("[team_estimator] returned %d role(s)", len(roles))
-                roles, fixed_ids = _fixup_coverage(roles, requirements)
-                if fixed_ids:
-                    logger.warning(
-                        "[team_estimator] LLM plan had %d missing or "
-                        "role-incompatible requirement assignment(s) — "
-                        "coverage fixup applied: %s",
-                        len(fixed_ids), fixed_ids,
-                    )
                 valid_ids = _valid_persona_ids()
                 if not valid_ids:
                     logger.warning(

@@ -423,19 +423,16 @@ def check_stale_executions() -> dict:
         )
 
         try:
-            update_applied = _update_execution_round(
-                execution_round,
-                result,
-            )
-            if not update_applied:
-                continue
+            _update_execution_round(execution_round, result)
         except Exception as exc:
             logger.error(
                 "[StaleExecution] Failed to update round %s: %s",
                 execution_round_id, exc,
             )
-            if not execution_round.fail(str(exc)[:500]):
-                continue
+            execution_round.status = "failed"
+            execution_round.error_message = str(exc)[:500]
+            execution_round.completed_at = timezone.now()
+            execution_round.save()
 
         # Send SSE
         sse = SSEBridge(
@@ -520,34 +517,34 @@ def check_stale_executions() -> dict:
                 execution_round_id,
             )
             try:
-                update_applied = _update_execution_round(
-                    execution_round,
-                    result,
-                )
-                if not update_applied:
-                    continue
+                _update_execution_round(execution_round, result)
             except Exception as exc:
                 logger.error(
                     "[OrphanSweep] Update failed for %s: %s",
                     execution_round_id, exc,
                 )
-                if not execution_round.fail(
-                    f"Orphan recovery failed: {exc}"[:500],
-                ):
-                    continue
+                execution_round.status = "failed"
+                execution_round.error_message = (
+                    f"Orphan recovery failed: {exc}"
+                )[:500]
+                execution_round.completed_at = timezone.now()
+                execution_round.save()
         else:
             logger.warning(
                 "[OrphanSweep] No OSS result for %s — marking failed "
                 "(celery task orphaned)",
                 execution_round_id,
             )
-            error_message = (
+            execution_round.status = "failed"
+            execution_round.error_message = (
                 "Celery task orphaned: round ran >3h with no updates "
                 "and no OSS final_result.json. Worker likely killed "
                 "mid-poll (SIGKILL during systemd restart)."
             )
-            if not execution_round.fail(error_message):
-                continue
+            execution_round.completed_at = timezone.now()
+            execution_round.save(update_fields=[
+                "status", "error_message", "completed_at", "updated_at",
+            ])
 
         orphaned += 1
 
@@ -556,113 +553,10 @@ def check_stale_executions() -> dict:
             "[OrphanSweep] Resolved %d orphaned rounds", orphaned,
         )
 
-    # ── Waiting-round overdraft sweep ──────────────────────────────
-    # Billing itself lives in ONE place — bill_running_ecs_containers
-    # (+ the terminal settlement in the orchestrator callback), which
-    # covers running and waiting_user with the same rate and the same
-    # ecs_last_billed_at checkpoint. Waiting has NO wall-clock limit
-    # (product decision 2026-07-27): this sweep only enforces the
-    # overdraft termination for WAITING rounds — in two phases, so the
-    # round's in-flight work is preserved:
-    #   Phase 1: publish user_gate_abort; the container's user-gate
-    #     watcher rescue-uploads the delivery repos tarball and
-    #     persists continuation_s3_key (SaveContinuationKeyView).
-    #   Phase 2 (a later sweep): fail the round once the rescue key
-    #     landed, or after a 15-min grace window either way.
-    # Continuation accepts failed rounds that carry a tarball, so a
-    # top-up + 继续迭代 resumes from this round's actual state. A
-    # RUNNING round is never killed mid-flight — the launch-time
-    # balance gate blocks the next round instead.
-    from django.db import transaction as _txn
-    from django.utils.dateparse import parse_datetime
-
-    now_ts = timezone.now()
-    gate_timed_out = 0  # kept in the result dict: counts overdraft fails
-    for execution_round in ExecutionRound.objects.filter(
-        status="waiting_user",
-    ).select_related("project", "tenant"):
-        tenant = execution_round.tenant
-        if tenant is None:
-            continue
-        ctx = dict(execution_round.ecs_context or {})
-        tenant.refresh_from_db(fields=["credits_balance"])
-        if tenant.credits_balance < 0:
-            abort_at_raw = ctx.get("overdraft_abort_at")
-            if not abort_at_raw:
-                logger.warning(
-                    "[UserGateSweep] Round %s overdrawn (%s credits) — "
-                    "requesting container rescue upload before failing",
-                    execution_round.id, tenant.credits_balance,
-                )
-                try:
-                    from observability.pubsub import publish_event
-                    publish_event(
-                        tenant_id=str(tenant.id),
-                        event_type="user_gate_abort",
-                        data={"reason": "overdraft"},
-                        project_id=str(execution_round.project_id),
-                        execution_round_id=str(execution_round.id),
-                    )
-                except Exception:
-                    logger.exception(
-                        "[UserGateSweep] abort publish failed for %s",
-                        execution_round.id,
-                    )
-                with _txn.atomic():
-                    fresh = (
-                        ExecutionRound.objects
-                        .select_for_update()
-                        .get(id=execution_round.id)
-                    )
-                    ctx = dict(fresh.ecs_context or {})
-                    ctx["overdraft_abort_at"] = now_ts.isoformat()
-                    ExecutionRound.objects.filter(
-                        id=execution_round.id,
-                    ).update(ecs_context=ctx)
-                continue
-
-            rescued = bool(ctx.get("continuation_s3_key"))
-            abort_at = parse_datetime(abort_at_raw)
-            grace_expired = (
-                abort_at is None
-                or abort_at < now_ts - timedelta(minutes=15)
-            )
-            if not rescued and not grace_expired:
-                continue  # rescue still in flight — check again next sweep
-            logger.warning(
-                "[UserGateSweep] Round %s overdrawn — failing out "
-                "(rescued=%s)", execution_round.id, rescued,
-            )
-            execution_round.fail(
-                "等待确认期间余额已透支,本轮终止。进行中的工作已保存,"
-                "充值后可通过继续迭代恢复。"
-                if rescued else
-                "等待确认期间余额已透支,本轮终止。充值后可通过继续迭代"
-                "恢复项目(将从上一个完成轮继续)。"
-            )
-            # Terminal settlement: bill the final sub-5-min slice the
-            # periodic task will never see (the round just left its
-            # status filter). completed_at is set by fail() above.
-            try:
-                _deduct_ecs_cost(execution_round)
-            except Exception:
-                logger.exception(
-                    "[UserGateSweep] terminal ECS settlement failed "
-                    "for %s", execution_round.id,
-                )
-            gate_timed_out += 1
-
-    if gate_timed_out:
-        logger.info(
-            "[UserGateSweep] Failed %d overdrawn waiting_user rounds",
-            gate_timed_out,
-        )
-
     return {
         "resolved": resolved,
         "checked": len(stale_rounds),
         "orphaned": orphaned,
-        "gate_timed_out": gate_timed_out,
     }
 
 
@@ -782,27 +676,18 @@ async def _execute_a2a_async(
     tenant_id = str(execution_round.tenant_id)
     project_id = str(project.id)
 
-    # Reset requirements back to active so the container API can fetch
-    # them (it filters by status='active').  Do NOT reset 'cancelled' —
-    # those were deliberately removed by the user.
-    #
-    # Continuation rounds keep already-passed requirements as 'passed':
-    # their code is restored from the previous round's tarball, so
-    # re-activating them made every incremental round re-execute the
-    # whole backlog. Project 800 round 5 proved the cost — one new
-    # requirement ("change the banner copy") drowned among 18 restored
-    # ones, the planner burned its budget on regression work and the
-    # actual ask was never implemented. Regression protection does not
-    # depend on this reset: it runs off _passed_reqs_snapshot in
-    # plan-critique plus the restored acceptance map.
+    # Reset passed/failed requirements back to active so the container
+    # API can fetch them (it filters by status='active').
+    # Do NOT reset 'cancelled' — those were deliberately removed by the user.
     if project.main_conversation_id:
         from api.models import Requirement
-        reset_count = _reset_requirements_for_round(
-            project, Requirement, ExecutionRound,
-        )
+        reset_count = Requirement.objects.filter(
+            conversation_id=project.main_conversation_id,
+            status__in=["passed", "failed"],
+        ).update(status="active")
         if reset_count:
             logger.info(
-                "Reset %d requirements to active for conv %s",
+                "Reset %d passed/failed requirements to active for conv %s",
                 reset_count, project.main_conversation_id,
             )
 
@@ -874,7 +759,6 @@ async def _execute_a2a_async(
                 "tenant_id": tenant_id,
                 "project_id": project_id,
                 "conversation_id": conversation_id,
-                "requirement": execution_round.requirement_text or "",
                 "backend_api_url": backend_api_url,
                 "backend_auth_token": backend_auth_token,
                 "llm_config": _get_llm_config(project),
@@ -886,11 +770,6 @@ async def _execute_a2a_async(
                 # team_members needed by multi-container builder
                 # to determine agent sidecar count and roles.
                 "team_members": _collect_team_members(project),
-                # v126 T11 rollback kill-switch, per-round reachable
-                # (the container reads config["disable_plan_critique"]).
-                "disable_plan_critique": bool(
-                    options.get("disable_plan_critique", False)
-                ),
             }
         else:
             # Legacy mode: Celery builds the graph
@@ -951,38 +830,6 @@ async def _execute_a2a_async(
             }
 
             execution_round.task_graph_state = graph_data
-
-        # ── 3a-cont (P0). Cross-round continuation ────────────
-        # If the project already has a completed delivery, inject the
-        # continuation payload so the container restores it and enters
-        # incremental mode instead of rebuilding from scratch.
-        try:
-            from orchestration._continuation import (
-                build_continuation_payload,
-            )
-
-            _continuation = build_continuation_payload(project_id)
-        except Exception:
-            logger.exception(
-                "continuation payload build failed — greenfield round"
-            )
-            _continuation = None
-        if _continuation:
-            # Offload the (potentially huge) payload to OSS — a fat
-            # config blows the ECI create request past the gateway URI
-            # limit (HTTP 414 with 240-artifact payloads).
-            from orchestration._continuation import (
-                offload_continuation_payload,
-            )
-
-            container_config["continuation"] = offload_continuation_payload(
-                _continuation, execution_round_id,
-            )
-            logger.info(
-                "Continuation enabled from round %s (round_number=%s)",
-                _continuation.get("source_round_id"),
-                _continuation.get("source_round_number"),
-            )
 
         # ── 3b. Auto-split requirements into departments ──────
         # Runs LLM domain analysis and persists Department records.
@@ -1569,9 +1416,49 @@ async def _launch_orchestrator_eci(
         # Override with ECI_AGENT_IMAGE env var only if a dedicated
         # lighter agent image is available.
         agent_image = os.environ.get("ECI_AGENT_IMAGE", "")
-        agent_base_env = _build_agent_base_env(
-            env_dict, config.get("llm_config", {}) or {},
+        # Per-project LLM override: when Project.llm_config provides
+        # values, they take precedence over the worker-process env.
+        # Without this, a project switching to e.g. vapeur claude-sonnet-4-6
+        # gets the right anthropic_*_url/key (via ORCHESTRATOR_CONFIG_B64)
+        # but agent containers still receive backend env's
+        # SANDBOX_CLAUDE_CODE_MODEL=qwen3.5-plus and SANDBOX_ANTHROPIC_*,
+        # so claude-code CLI sends model=qwen3.5-plus to vapeur and gets
+        # 403 permission_error for every call (silently 0-char output).
+        _proj_llm = config.get("llm_config", {}) or {}
+        agent_base_env = {
+            "ANTHROPIC_API_KEY": (
+                _proj_llm.get("anthropic_api_key")
+                or env_dict.get("ANTHROPIC_API_KEY")
+                or os.environ.get("ANTHROPIC_API_KEY", "")
+            ),
+            "ANTHROPIC_BASE_URL": (
+                _proj_llm.get("anthropic_base_url")
+                or env_dict.get("ANTHROPIC_BASE_URL")
+                or os.environ.get("ANTHROPIC_BASE_URL", "")
+            ),
+            "ANTHROPIC_AUTH_TOKEN": (
+                _proj_llm.get("anthropic_auth_token")
+                or env_dict.get("ANTHROPIC_AUTH_TOKEN")
+                or os.environ.get("ANTHROPIC_AUTH_TOKEN", "")
+            ),
+        }
+        agent_base_env["CLAUDE_CODE_MODEL"] = (
+            _proj_llm.get("model")
+            or os.environ.get("SANDBOX_CLAUDE_CODE_MODEL", "")
         )
+        agent_base_env["CLAUDE_CODE_MAX_TURNS"] = "0"
+        agent_base_env["CLAUDE_CODE_TASK_TIMEOUT"] = os.environ.get(
+            "CLAUDE_CODE_TASK_TIMEOUT", "",
+        )
+        agent_base_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        # Cap Node.js heap to 4 GB so bundler runs (vite/webpack/rollup)
+        # don't swing wildly into OOM; leaves the rest of the 8 GiB for
+        # native fs/io and child processes. Language-agnostic: Python/
+        # Go/etc. ignore this env var.
+        agent_base_env["NODE_OPTIONS"] = "--max-old-space-size=4096"
+        # Share CODE_BUNDLE_URL so agent containers can hot-update too
+        if env_dict.get("CODE_BUNDLE_URL"):
+            agent_base_env["CODE_BUNDLE_URL"] = env_dict["CODE_BUNDLE_URL"]
 
         mc = build_multi_container_group(
             agent_configs=agent_configs_list,
@@ -2877,34 +2764,7 @@ def _v116_archive_orchestrator_log(
         return False
 
 
-def _update_execution_round(execution_round, result: dict) -> bool:
-    """Apply a container result only if the round is still non-terminal.
-
-    The row lock serializes this completion path with ``ExecutionRound.cancel``
-    and keeps settlement and artifact side effects behind the same terminal
-    state decision. A stale callback therefore cannot resurrect a cancelled
-    round or continue billing it.
-    """
-    from django.db import transaction
-
-    from execution.models import ExecutionRound
-
-    with transaction.atomic():
-        current = (
-            ExecutionRound.objects.select_for_update()
-            .select_related("project", "tenant")
-            .get(pk=execution_round.pk)
-        )
-        if current.status in ExecutionRound.TERMINAL_STATUSES:
-            execution_round.refresh_from_db()
-            return False
-        _apply_execution_round_result(current, result)
-
-    execution_round.refresh_from_db()
-    return True
-
-
-def _apply_execution_round_result(execution_round, result: dict) -> None:
+def _update_execution_round(execution_round, result: dict) -> None:
     """Update ExecutionRound and Project with the container's result.
 
     Handles:
@@ -3088,14 +2948,6 @@ def _apply_execution_round_result(execution_round, result: dict) -> None:
     if patch_s3_key:
         ecs_context = execution_round.ecs_context or {}
         ecs_context["patch_s3_key"] = patch_s3_key
-        execution_round.ecs_context = ecs_context
-        execution_round.save(update_fields=["ecs_context"])
-
-    # ── Persist continuation bundle key (P0 cross-round continuation) ──
-    continuation_s3_key = result.get("continuation_s3_key")
-    if continuation_s3_key:
-        ecs_context = execution_round.ecs_context or {}
-        ecs_context["continuation_s3_key"] = continuation_s3_key
         execution_round.ecs_context = ecs_context
         execution_round.save(update_fields=["ecs_context"])
 
@@ -3302,66 +3154,6 @@ def _update_requirement_statuses(execution_round, acceptance: dict) -> None:
             )
     except Exception as exc:
         logger.warning("Failed to update requirement statuses: %s", exc)
-
-
-def _reset_requirements_for_round(project, requirement_model, round_model):
-    """Re-activate the requirements this round should actually work on.
-
-    First rounds (and any project without a completed round behind it)
-    resurrect both ``passed`` and ``failed`` requirements — nothing is
-    restored into the workspace, so everything must be built.
-
-    Continuation rounds resurrect ``failed`` only: passed work already
-    exists in the restored repos, and re-activating it makes the planner
-    treat the entire delivered backlog as fresh work, starving the
-    round's actual new requirement (project 800 round 5).
-
-    Args:
-        project (`api.models.Project`):
-            Project owning the conversation whose requirements are reset.
-        requirement_model (`type`):
-            The ``Requirement`` model class (passed in to keep this
-            module import-light).
-        round_model (`type`):
-            The ``ExecutionRound`` model class.
-
-    Returns:
-        `int`:
-            Number of requirement rows re-activated.
-    """
-    from execution.requirement_scope import requirement_scope_statuses
-
-    is_continuation = round_model.objects.filter(
-        project=project,
-        status="completed",
-    ).exists()
-    scope_statuses = requirement_scope_statuses(
-        project,
-        requirement_model,
-        round_model,
-    )
-    rows = requirement_model.objects.filter(
-        conversation_id=project.main_conversation_id,
-    )
-    reset = rows.filter(status__in=scope_statuses).exclude(
-        status="active",
-    ).update(status="active")
-
-    if is_continuation and "passed" in scope_statuses:
-        logger.warning(
-            "[requirements] continuation work set was empty for project "
-            "%s — fell back to full reset (%d rows)", project.id, reset,
-        )
-    else:
-        logger.info(
-            "[requirements] reset scope=%s (continuation=%s) for project "
-            "%s — %d rows",
-            scope_statuses,
-            is_continuation,
-            project.id,
-            reset,
-        )
-    return reset
 
 
 def _deduct_ecs_cost(execution_round) -> None:
@@ -3991,83 +3783,6 @@ def _build_agent_config(
     return config
 
 
-def _build_agent_base_env(
-    env_dict: dict,
-    llm_config: dict,
-) -> dict[str, str]:
-    """Build the base env vars shared by all agent sidecar containers.
-
-    Per-project LLM overrides: when ``Project.llm_config`` provides
-    values, they take precedence over the worker-process env.  Without
-    this, a project switching to e.g. vapeur claude-sonnet-4-6 gets the
-    right anthropic_*_url/key (via ORCHESTRATOR_CONFIG_B64) but agent
-    containers still receive backend env's
-    SANDBOX_CLAUDE_CODE_MODEL=qwen3.5-plus and SANDBOX_ANTHROPIC_*, so
-    claude-code CLI sends model=qwen3.5-plus to vapeur and gets 403
-    permission_error for every call (silently 0-char output).
-
-    Args:
-        env_dict (`dict`):
-            The orchestrator container's env var map (already includes
-            CODE_BUNDLE_URL / MCP_CONFIG when configured).
-        llm_config (`dict`):
-            Per-project LLM override config (``Project.llm_config``).
-
-    Returns:
-        `dict[str, str]`:
-            Env vars to inject into every agent sidecar container.
-    """
-    agent_base_env = {
-        "ANTHROPIC_API_KEY": (
-            llm_config.get("anthropic_api_key")
-            or env_dict.get("ANTHROPIC_API_KEY")
-            or os.environ.get("ANTHROPIC_API_KEY", "")
-        ),
-        "ANTHROPIC_BASE_URL": (
-            llm_config.get("anthropic_base_url")
-            or env_dict.get("ANTHROPIC_BASE_URL")
-            or os.environ.get("ANTHROPIC_BASE_URL", "")
-        ),
-        "ANTHROPIC_AUTH_TOKEN": (
-            llm_config.get("anthropic_auth_token")
-            or env_dict.get("ANTHROPIC_AUTH_TOKEN")
-            or os.environ.get("ANTHROPIC_AUTH_TOKEN", "")
-        ),
-    }
-    agent_base_env["CLAUDE_CODE_MODEL"] = (
-        llm_config.get("model")
-        or os.environ.get("SANDBOX_CLAUDE_CODE_MODEL", "")
-    )
-    agent_base_env["CLAUDE_CODE_MAX_TURNS"] = "0"
-    agent_base_env["CLAUDE_CODE_TASK_TIMEOUT"] = os.environ.get(
-        "CLAUDE_CODE_TASK_TIMEOUT", "",
-    )
-    agent_base_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-    # Sidecars validate deterministic confirmation tokens against their
-    # own round id; omitting this would make the binding optional.
-    if env_dict.get("EXECUTION_ROUND_ID"):
-        agent_base_env["EXECUTION_ROUND_ID"] = env_dict[
-            "EXECUTION_ROUND_ID"
-        ]
-    # Cap Node.js heap to 4 GB so bundler runs (vite/webpack/rollup)
-    # don't swing wildly into OOM; leaves the rest of the 8 GiB for
-    # native fs/io and child processes. Language-agnostic: Python/
-    # Go/etc. ignore this env var.
-    agent_base_env["NODE_OPTIONS"] = "--max-old-space-size=4096"
-    # Share CODE_BUNDLE_URL so agent containers can hot-update too
-    if env_dict.get("CODE_BUNDLE_URL"):
-        agent_base_env["CODE_BUNDLE_URL"] = env_dict["CODE_BUNDLE_URL"]
-    # MCP servers (multimodal image/video/audio, metaso search) must
-    # reach agent sidecars, not just the orchestrator: the sidecar's
-    # ClaudeRunner._build_mcp_config reads MCP_CONFIG from its own
-    # container env and merges it into --mcp-config for every task
-    # run.  Without this, agents see no mcp__multimodal__* tools and
-    # fall back to placeholder assets.
-    if env_dict.get("MCP_CONFIG"):
-        agent_base_env["MCP_CONFIG"] = env_dict["MCP_CONFIG"]
-    return agent_base_env
-
-
 def _build_mcp_config(execution_round_id: str = "") -> str:
     """Build MCP server config JSON for the container.
 
@@ -4310,51 +4025,20 @@ def _collect_requirements_data(project) -> list[dict]:
 def _collect_project_files(project) -> list[dict]:
     """Collect user-uploaded files associated with this project.
 
-    Two sources are merged:
-
-    1. ``File`` records bound to the project (workspace uploads) with
-       content_status='ready' or 'uploaded'.
-    2. Files attached to messages in the project's main conversation
-       (chat uploads).  These are linked via ``MessageAttachment`` and
-       typically have ``project=None``; binary files (images) often
-       carry ``content_status='failed'`` because text extraction does
-       not apply, yet the raw url/s3_key is downloadable — so they are
-       gated on having a URL instead of on extraction status.  Round
-       797 regression: user product photos silently never reached
-       ``/workspace/shared/references/`` and agents fabricated
-       replacement products.
-
     Returns:
         List of dicts with file metadata and S3 URL for container
-        download.
+        download. Only includes files with content_status='ready'
+        or 'uploaded'.
     """
     from api.models import File
 
-    files = list(
-        File.objects.filter(
-            project=project,
-            content_status__in=["ready", "uploaded"],
-        ).order_by("-created_at")[:50]  # cap to avoid huge payloads
-    )
-
-    conversation = project.main_conversation
-    if conversation is not None:
-        seen_ids = {f.id for f in files}
-        chat_files = (
-            File.objects.filter(
-                message_attachments__message__conversation=conversation,
-            )
-            .exclude(url="", s3_key="")
-            .order_by("-created_at")
-            .distinct()[:50]
-        )
-        for f in chat_files:
-            if f.id not in seen_ids:
-                seen_ids.add(f.id)
-                files.append(f)
+    files = File.objects.filter(
+        project=project,
+        content_status__in=["ready", "uploaded"],
+    ).order_by("-created_at")[:50]  # cap to avoid huge payloads
 
     result = []
-    for f in files[:50]:
+    for f in files:
         entry: dict = {
             "name": f.name,
             "file_type": f.file_type,
@@ -4638,12 +4322,8 @@ def bill_running_ecs_containers(self) -> dict:
     """
     from execution.models import ExecutionRound
 
-    # waiting_user rounds bill identically: container time is container
-    # time whether the agent is working or parked on a confirmation —
-    # one function, one rate, one checkpoint (ecs_last_billed_at), so
-    # the running ⇄ waiting transitions can never double-charge.
     active_rounds = ExecutionRound.objects.select_related("tenant").filter(
-        status__in=("running", "waiting_user"),
+        status="running",
         ecs_context__isnull=False,
         started_at__isnull=False,
     )

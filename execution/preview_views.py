@@ -8,7 +8,6 @@ Provides REST API endpoints for:
 """
 import logging
 
-from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
@@ -66,19 +65,17 @@ class PreviewStatusView(TenantQuerySetMixin, APIView):
             "preview_type": session.preview_type,
             "preview_hash": session.preview_hash,
             "created_at": session.created_at.isoformat(),
-            # Stable lifecycle fields: callers must be able to distinguish
-            # an expired/stopped preview from one that has not been deployed.
-            "preview_url": session.preview_url,
-            "expires_at": session.expires_at.isoformat(),
-            "is_expired": session.is_expired,
             "entry_files": (session.preview_config or {}).get('entry_files', []),
         }
 
         if session.status == "running":
             response_data.update({
+                "preview_url": session.preview_url,
                 "container_ip": session.container_ip,
                 "port": session.exposed_port,
                 "started_at": session.started_at.isoformat() if session.started_at else None,
+                "expires_at": session.expires_at.isoformat(),
+                "is_expired": session.is_expired,
                 "services": session.service_entries,
             })
 
@@ -117,57 +114,22 @@ class PreviewStopView(TenantQuerySetMixin, APIView):
             pk=pk,
         )
 
-        # Persist the stop claim before publishing the Celery message. This
-        # closes the queue-delay window where an extension could otherwise
-        # report success after the stop API had already returned.
-        with transaction.atomic():
-            try:
-                session = PreviewSession.objects.select_for_update().get(
-                    execution_round=execution_round,
-                )
-            except PreviewSession.DoesNotExist:
-                return Response(
-                    {
-                        "status": "not_found",
-                        "message": "No preview for this execution",
-                    },
-                    status=status.HTTP_404_NOT_FOUND,
-                )
-
-            if session.status not in ("running", "building", "stopping"):
-                return Response({
-                    "status": "not_running",
-                    "message": (
-                        "Preview is not running "
-                        f"(status: {session.status})"
-                    ),
-                })
-
-            if session.status != "stopping":
-                session.status = "stopping"
-                session.save(update_fields=["status"])
-
-        # Enqueue only after the stopping claim has committed. If the broker
-        # is unavailable, the periodic preview cleanup also owns stopping
-        # sessions and will complete the operation on its next run.
         try:
-            stop_preview_task.delay(str(session.id))
-        except Exception as exc:
-            logger.error(
-                "[StopPreview] Failed to enqueue stop for %s: %s",
-                session.id,
-                exc,
-            )
+            session = execution_round.preview_session
+        except PreviewSession.DoesNotExist:
             return Response(
-                {
-                    "status": "queue_error",
-                    "preview_hash": session.preview_hash,
-                    "message": (
-                        "Preview stop was recorded and will be retried"
-                    ),
-                },
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                {"status": "not_found", "message": "No preview for this execution"},
+                status=status.HTTP_404_NOT_FOUND,
             )
+
+        if session.status not in ("running", "building"):
+            return Response({
+                "status": "not_running",
+                "message": f"Preview is not running (status: {session.status})",
+            })
+
+        # Trigger async stop task
+        stop_preview_task.delay(str(session.id))
 
         return Response({
             "status": "stopping",
@@ -202,6 +164,20 @@ class PreviewExtendView(TenantQuerySetMixin, APIView):
             pk=pk,
         )
 
+        try:
+            session = execution_round.preview_session
+        except PreviewSession.DoesNotExist:
+            return Response(
+                {"status": "not_found", "message": "No preview for this execution"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if session.status != "running":
+            return Response({
+                "status": "not_running",
+                "message": f"Preview is not running (status: {session.status})",
+            })
+
         # Get hours from request body (default 24)
         hours = request.data.get("hours", 24)
         try:
@@ -210,54 +186,13 @@ class PreviewExtendView(TenantQuerySetMixin, APIView):
         except (TypeError, ValueError):
             hours = 24
 
-        # Serialize extension against expiry cleanup. Without the row lock,
-        # cleanup can decide the session is expired while this request is
-        # concurrently moving its deadline into the future.
-        with transaction.atomic():
-            try:
-                session = PreviewSession.objects.select_for_update().get(
-                    execution_round=execution_round,
-                )
-            except PreviewSession.DoesNotExist:
-                return Response(
-                    {
-                        "status": "not_found",
-                        "message": "No preview for this execution",
-                    },
-                    status=status.HTTP_404_NOT_FOUND,
-                )
-
-            if session.status == "stopping":
-                return Response(
-                    {
-                        "status": "stopping",
-                        "message": (
-                            "Preview is stopping and cannot be extended"
-                        ),
-                    },
-                    status=status.HTTP_409_CONFLICT,
-                )
-
-            if session.status != "running":
-                return Response({
-                    "status": "not_running",
-                    "message": (
-                        "Preview is not running "
-                        f"(status: {session.status})"
-                    ),
-                })
-
-            session.extend_expiry(hours)
-
-        expires_at = session.expires_at.isoformat()
+        # Extend expiry
+        session.extend_expiry(hours)
 
         return Response({
             "status": "extended",
             "preview_hash": session.preview_hash,
-            # ``expires_at`` is the original backend contract;
-            # ``new_expires_at`` matches the existing frontend API type.
-            "expires_at": expires_at,
-            "new_expires_at": expires_at,
+            "expires_at": session.expires_at.isoformat(),
             "extended_by_hours": hours,
         })
 

@@ -16,7 +16,6 @@ domain knowledge stays in the role templates and the orchestrator.
 """
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import os
@@ -25,32 +24,6 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _KEY_TEMPLATE = "consensus/{tenant}/{project}/decisions.json"
-_RUNTIME_OWNER_FIELDS = {
-    "agents",
-    "scaffold_agent",
-    "initializer_agent",
-    "service_runners",
-}
-
-
-def _strip_runtime_ownership(
-    project_spec: dict[str, Any],
-    services: dict[str, Any] | None,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Remove per-execution agent IDs before architecture persistence."""
-    stable_spec = copy.deepcopy(project_spec)
-    for repo in stable_spec.get("repos", []) or []:
-        if isinstance(repo, dict):
-            for field in _RUNTIME_OWNER_FIELDS:
-                repo.pop(field, None)
-
-    stable_services = copy.deepcopy(services)
-    if isinstance(stable_services, dict):
-        for service in (stable_services.get("services") or {}).values():
-            if isinstance(service, dict):
-                for field in _RUNTIME_OWNER_FIELDS:
-                    service.pop(field, None)
-    return stable_spec, stable_services
 
 
 def _decisions_key(tenant: str, project: str) -> str:
@@ -176,13 +149,9 @@ def save_consensus_decisions(
     """
     if not consensus or not isinstance(consensus, dict):
         return False
-    stable_spec, stable_services = _strip_runtime_ownership(
-        consensus,
-        _read_json(os.path.join(shared_dir, "services.json")),
-    )
     payload = {
-        "project_spec": stable_spec,
-        "services": stable_services,
+        "project_spec": consensus,
+        "services": _read_json(os.path.join(shared_dir, "services.json")),
         "contracts": _read_json(
             os.path.join(shared_dir, "contracts", "api_spec.json"),
         ),
@@ -230,16 +199,13 @@ def load_consensus_decisions(
             ``contracts`` / ``round`` keys), or ``None`` on a miss.
     """
     raw = _download_bytes(_decisions_key(tenant, project))
-    if not raw or not raw.strip():
+    if not raw:
         return None
     try:
         decoded = json.loads(raw)
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
-        # Benign: treated as a cache miss (full roundtable runs) and the
-        # blob is overwritten by this round's R3 save. INFO, not WARNING.
-        logger.info(
-            "consensus-memory: unreadable decisions blob for %s/%s "
-            "(treated as miss, will be overwritten): %s",
+        logger.warning(
+            "consensus-memory: corrupt decisions blob for %s/%s: %s",
             tenant, project, exc,
         )
         return None

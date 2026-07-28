@@ -112,17 +112,11 @@ def test_notify_proposal_ready_publishes_to_naked_round_id_channel(proposal_ctx)
 
 
 @pytest.mark.django_db
-def test_proposal_sms_uses_status_template(proposal_ctx):
-    """notify_proposal_ready delegates SMS to the status-template sender."""
-    _, sp = proposal_ctx
-    with patch(
-        'observability.notifications.get_centrifugo_client',
-        return_value=None,
-    ), patch(
-        'observability.sms_notify.send_project_status_sms',
-    ) as mock_send:
-        from observability.notifications import notify_proposal_ready
-        notify_proposal_ready(sp)
-        assert mock_send.call_count <= 1
-        if mock_send.call_count:
-            assert mock_send.call_args.args[1] == '有技能待审批'
+def test_sms_stub_logs_and_returns_no_send(proposal_ctx):
+    """The SMS stub must return a stub response indicating no real send."""
+    from observability.sms_tencent_stub import _send_sms
+    result = _send_sms(
+        phone='+8613800000000',
+        message='测试短信',
+    )
+    assert result == {'status': 'stub', 'sent': False}

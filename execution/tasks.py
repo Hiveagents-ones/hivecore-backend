@@ -1185,12 +1185,7 @@ def _cleanup_stale_eci_tasks(
     max_age_hours: int = 24,
     dry_run: bool = False,
 ) -> dict:
-    """Clean up stale non-preview Aliyun ECI container groups.
-
-    Preview-owned containers are deliberately excluded here. Their lifetime
-    is governed by ``PreviewSession.expires_at`` and the dedicated
-    ``cleanup_expired_previews`` task, so extending a preview is not undone by
-    this generic creation-age sweep.
+    """Clean up stale Aliyun ECI container groups.
 
     Args:
         max_age_hours: Maximum age in hours.
@@ -1222,64 +1217,24 @@ def _cleanup_stale_eci_tasks(
         )
         client = Client(config)
 
-        groups = []
-        next_token = None
-        while True:
-            request = DescribeContainerGroupsRequest(
-                region_id=region,
-                status="Running",
-                limit=20,
-                next_token=next_token,
-            )
-            response = client.describe_container_groups(request)
-            groups.extend(response.body.container_groups or [])
-            next_token = getattr(response.body, "next_token", None)
-            if not next_token:
-                break
+        request = DescribeContainerGroupsRequest(
+            region_id=region,
+            status="Running",
+            limit=100,
+        )
+        response = client.describe_container_groups(request)
+        groups = response.body.container_groups or []
 
         if not groups:
             logger.info("No running ECI container groups found")
             return {'status': 'completed', 'stopped': 0, 'checked': 0}
-
-        # Generic ECI cleanup and preview expiry cleanup must never own the
-        # same active container. Running PreviewSessions are handled by the
-        # preview task using expires_at. Terminal sessions are intentionally
-        # not exempt, so a container left behind after an older failed stop
-        # can still be reclaimed here.
-        from execution.models import PreviewSession
-
-        preview_container_ids: set[str] = set()
-        preview_execution_ids: set[str] = set()
-        preview_sessions = PreviewSession.objects.select_related(
-            "execution_round",
-        ).filter(status__in=("running", "stopping"))
-        for session in preview_sessions:
-            preview_execution_ids.add(str(session.execution_round_id))
-            ecs_context = session.execution_round.ecs_context or {}
-            for key in ("container_group_id", "task_arn"):
-                container_id = ecs_context.get(key)
-                if isinstance(container_id, str) and container_id:
-                    preview_container_ids.add(container_id)
 
         stale = []
         now = datetime.now(dt_timezone.utc)
 
         for group in groups:
             tags = {t.key: t.value for t in (group.tags or [])}
-            # Current orchestrator ECIs are tagged with execution_id,
-            # tenant_id and role. Keep the old project tag check for legacy
-            # groups created before that tag contract was introduced.
-            is_current_orchestrator = (
-                tags.get("role") == "orchestrator"
-                and bool(tags.get("execution_id"))
-            )
-            is_legacy_hivecore = "hivecore" in tags.get("project", "")
-            if not (is_current_orchestrator or is_legacy_hivecore):
-                continue
-            if (
-                group.container_group_id in preview_container_ids
-                or tags.get("execution_id") in preview_execution_ids
-            ):
+            if "hivecore" not in tags.get("project", ""):
                 continue
 
             created_at = group.creation_time
@@ -1643,47 +1598,3 @@ def recover_stuck_checkpoints(max_age_minutes: int = 90):
     return result
 
 
-
-
-@shared_task(
-    name='execution.send_round_status_sms',
-    bind=True,
-    max_retries=2,
-    default_retry_delay=30,
-)
-def send_round_status_sms(self, user_id: int, status_text: str) -> bool:
-    """Send a project-status SMS to ``user_id`` (best-effort, async).
-
-    Queued by :func:`observability.sms_notify.queue_round_status_sms`
-    from ``ExecutionRound`` state transitions (waiting_user / completed /
-    failed). Retries twice on unexpected errors; a missing user or an
-    SDK-level rejection is final (no retry).
-
-    Args:
-        user_id (`int`):
-            PK of the recipient ``auth.User``.
-        status_text (`str`):
-            Status phrase for template variable ``{2}``.
-
-    Returns:
-        `bool`:
-            Whether Tencent acknowledged the send.
-    """
-    from django.contrib.auth.models import User
-    from observability.sms_notify import send_project_status_sms
-
-    try:
-        user = User.objects.filter(id=user_id).first()
-        if user is None:
-            logger.warning(
-                f"[sms-notify] user {user_id} vanished; drop SMS "
-                f"(status={status_text})"
-            )
-            return False
-        return send_project_status_sms(user, status_text)
-    except Exception as exc:
-        logger.exception(
-            f"[sms-notify] task error for user={user_id} "
-            f"status={status_text}"
-        )
-        raise self.retry(exc=exc)

@@ -47,24 +47,6 @@ def test_submit_plan_tool_no_longer_has_subtasks_suggested_skills():
     )
 
 
-def test_submit_plan_subtasks_declare_deployment_boundary():
-    """Every plan item names its service and topology effect explicitly."""
-    from orchestration.container_orchestrator import _make_submit_plan_tool
-
-    tool = _make_submit_plan_tool()
-    subtask = tool["input_schema"]["properties"]["subtasks"]["items"]
-    properties = subtask["properties"]
-
-    assert "target_service" in properties
-    assert "deployment_effect" in properties
-    assert set(properties["deployment_effect"]["enum"]) == {
-        "none", "modify_existing", "add_service",
-    }
-    assert {"target_service", "deployment_effect"}.issubset(
-        set(subtask["required"]),
-    )
-
-
 def test_submit_plan_tool_repos_skills_optional():
     """repos itself is part of the tool but skills[] inside is optional."""
     src = _submit_plan_source()

@@ -53,12 +53,12 @@ def test_team_helper_pubs_events_and_persists_plan():
             conversation_id=953,
         )
 
-    # estimator called once with id+content+role of all saved reqs
+    # estimator called once with id+content of all saved (created + updated) reqs
     m.assert_called_once()
     sent_input = m.call_args.args[0]
     assert sent_input == [
-        {"id": "1", "content": "做一个登录页", "role": ""},
-        {"id": "2", "content": "做一个后台 API", "role": ""},
+        {"id": "1", "content": "做一个登录页"},
+        {"id": "2", "content": "做一个后台 API"},
     ]
 
     # exactly start -> role_estimate per role -> end, in order

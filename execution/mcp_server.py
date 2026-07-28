@@ -16,7 +16,6 @@ Listens on ``127.0.0.1:9100``, proxied via nginx at ``/mcp/``.
 """
 import asyncio
 import contextvars
-import json
 import logging
 import os
 import sys
@@ -232,42 +231,6 @@ def _dashscope_headers() -> dict[str, str]:
     }
 
 
-_DOWNLOAD_NOTICE = (
-    "⚠️ 返回的媒体 URL 是短时效临时 URL（约 24 小时后失效）。"
-    "请立即用 curl 将文件下载保存到项目资源目录（如 public/images/、"
-    "uploads/），代码、数据库、mock 数据只引用本地路径。"
-    "直接引用此 URL 的交付在验收时会因 URL 过期变成 404。"
-)
-
-
-def _with_download_notice(resp_text: str) -> str:
-    """Append the local-save directive to a successful media response.
-
-    Injects a top-level ``_usage_notice`` key into the DashScope JSON so
-    the agent reads the directive at the exact moment it receives the
-    temporary URL — system-prompt rules alone proved too far from the
-    decision point (round 3e06585f shipped expired hotlinks).  Error
-    payloads and unparseable text are returned unchanged.
-
-    Args:
-        resp_text (`str`):
-            Raw DashScope response body.
-
-    Returns:
-        `str`:
-            The response with ``_usage_notice`` added, or the original
-            text when it is not a successful JSON object.
-    """
-    try:
-        data = json.loads(resp_text)
-    except (ValueError, TypeError):
-        return resp_text
-    if not isinstance(data, dict) or data.get("error"):
-        return resp_text
-    data["_usage_notice"] = _DOWNLOAD_NOTICE
-    return json.dumps(data, ensure_ascii=False)
-
-
 @mcp.tool(description=(
     "Generate images from text prompts using Qwen image (DashScope). "
     "Returns a list of image URLs."
@@ -312,7 +275,7 @@ async def text_to_image(
             },
         )
         resp.raise_for_status()
-        return _with_download_notice(resp.text)
+        return resp.text
 
 
 @mcp.tool(description=(
@@ -368,7 +331,7 @@ async def image_edit(
             },
         )
         resp.raise_for_status()
-        return _with_download_notice(resp.text)
+        return resp.text
 
 
 @mcp.tool(description=(
@@ -439,8 +402,6 @@ async def generate_video(
 
             status = (poll_data.get("output") or {}).get("task_status", "")
             if status in ("SUCCEEDED", "FAILED", "CANCELED", "UNKNOWN"):
-                if status == "SUCCEEDED":
-                    return _with_download_notice(poll_resp.text)
                 return poll_resp.text
 
     return '{"error": "Video generation timed out"}'
@@ -483,7 +444,7 @@ async def text_to_audio(
             },
         )
         resp.raise_for_status()
-        return _with_download_notice(resp.text)
+        return resp.text
 
 
 @mcp.tool(description=(
@@ -512,7 +473,7 @@ async def music_generation(
             json={"prompt": prompt},
         )
         resp.raise_for_status()
-        return _with_download_notice(resp.text)
+        return resp.text
 
 
 @mcp.tool(description=(
@@ -541,7 +502,7 @@ async def voice_clone(
             json={"file_url": audio_url, "text": text},
         )
         resp.raise_for_status()
-        return _with_download_notice(resp.text)
+        return resp.text
 
 
 # ---------------------------------------------------------------------------

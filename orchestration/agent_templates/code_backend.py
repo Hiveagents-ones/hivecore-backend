@@ -19,8 +19,6 @@ PLAN_GUIDANCE = """\
 - 实现 API 后，将接口 schema 写入 /workspace/shared/contracts/
 - 如果有前端 Agent，他们可能依赖你的 API，尽快完成核心端点
 - dependencies_on_others: 通常不依赖其他 Agent（你是被依赖方）
-- startup manifest 中每个 service 的 cwd 必须是相对 runner 工作区的
-  非空路径；禁止 /workspace 绝对路径和包含 `..` 的路径
 
 ## peer-comm push workflow
 - `/workspace/shared/contracts/api_spec.json` 已由 orchestrator bootstrap 初始化（包含 architect 预估的 endpoint 列表）。
@@ -30,14 +28,12 @@ PLAN_GUIDANCE = """\
 
 from ._base import (
     SECTION_GIT,
-    SECTION_MULTIMODAL,
     SECTION_NETWORK,
     SECTION_PEER_COMM,
     SECTION_PLAN_CRITIQUE,
     SECTION_REFLECTION,
     SECTION_SERVICE_MGMT,
     SECTION_WORKFLOW,
-    STARTUP_MANIFEST_CWD_GATE,
 )
 
 # Subtask completion gate (mechanised form of the "路由逐条自验证硬门槛"
@@ -55,7 +51,8 @@ from ._base import (
 #      api_spec.json, curl http://localhost:$MY_SERVICE_PORT<path> and
 #      reject 000 (service not listening — the a26d3d6f symptom), 404
 #      (route not registered) and 5xx (handler error).
-COMPLETION_GATE = STARTUP_MANIFEST_CWD_GATE + r"""
+COMPLETION_GATE = r"""
+set -u
 echo "[completion-gate:code-backend] start (port=${MY_SERVICE_PORT:-unset})"
 
 # 1) import smoke -----------------------------------------------------
@@ -211,7 +208,6 @@ CLAUDE_MD = """\
 endpoint 直接对应一个 acceptance fail req,严重影响 score。
 
 {network}
-{multimodal}
 {service_mgmt}
 {reflection}
 {workflow}
@@ -220,8 +216,6 @@ endpoint 直接对应一个 acceptance fail req,严重影响 score。
 {plan_critique}
 """.replace(
     "{network}", SECTION_NETWORK,
-).replace(
-    "{multimodal}", SECTION_MULTIMODAL,
 ).replace(
     "{service_mgmt}", SECTION_SERVICE_MGMT,
 ).replace(

@@ -6,13 +6,11 @@ source of truth (``_reconcile_board`` / ``_board_reconcile_watchdog``) and the
 stream consumer (``_iter_board_events``) enforces an idle timeout.
 """
 import asyncio
-import inspect
 from unittest.mock import MagicMock
 
 from orchestration.container_orchestrator import (
     _A2AExecutor,
     _StreamIdleTimeout,
-    _merge_board_summary_results,
 )
 
 
@@ -62,14 +60,9 @@ def test_reconcile_board_recovers_completed_and_fires_callback():
     output = {"task_results": []}
     seen: set[str] = set()
     fired: list[str] = []
-    failed: list[str] = []
 
     async def _on_complete(tid, data):
         fired.append(tid)
-
-    async def _on_failed(tid, data):
-        failed.append(tid)
-        return False
 
     async def _run():
         return await ex._reconcile_board(
@@ -79,18 +72,15 @@ def test_reconcile_board_recovers_completed_and_fires_callback():
             output=output,
             seen_task_ids=seen,
             on_task_complete=_on_complete,
-            on_task_failed=_on_failed,
         )
 
     stats = asyncio.run(_run())
 
-    assert stats == {"recovered": 2, "pending": 1, "total": 3}
+    assert stats == {"recovered": 1, "pending": 1, "total": 3}
     assert fired == ["t1"]
-    assert failed == ["t3"]
     assert "t1" in seen
     assert output["task_results"][0]["board_task_id"] == "t1"
     assert output["task_results"][0]["recovered_on_reconnect"] is True
-    assert output["task_results"][1]["success"] is False
 
 
 def test_reconcile_board_does_not_double_fire_seen_task():
@@ -124,110 +114,6 @@ def test_reconcile_board_does_not_double_fire_seen_task():
     assert stats["recovered"] == 0
     assert fired == []
     assert output["task_results"] == []
-
-
-def test_reconcile_failed_task_retry_remains_pending_and_forgets_attempt():
-    """A recovered failure scheduled for retry must not end reconciliation."""
-    ex = _make_executor()
-
-    async def _fake_board(_url):
-        return {
-            "tasks": [
-                {"task_id": "t1", "status": "failed", "error": "boom"},
-            ]
-        }
-
-    ex.get_agent_taskboard = _fake_board
-    output = {"task_results": []}
-    seen: set[str] = set()
-
-    async def _on_failed(tid, data):
-        assert tid == "t1"
-        assert data["error"] == "boom"
-        return True
-
-    async def _run():
-        return await ex._reconcile_board(
-            agent_url="http://x",
-            agent_role="backend",
-            agent_id="Agent-1",
-            output=output,
-            seen_task_ids=seen,
-            on_task_complete=None,
-            on_task_failed=_on_failed,
-        )
-
-    stats = asyncio.run(_run())
-
-    assert stats == {"recovered": 0, "pending": 1, "total": 1}
-    assert seen == set()
-    assert output["task_results"] == []
-    assert "t1" not in ex._board_task_completed
-
-
-def test_reconcile_cancelled_task_fires_terminal_failure_callback():
-    ex = _make_executor()
-
-    async def _fake_board(_url):
-        return {"tasks": [{"task_id": "t1", "status": "cancelled"}]}
-
-    ex.get_agent_taskboard = _fake_board
-    cancelled: list[dict] = []
-
-    async def _on_failed(tid, data):
-        assert tid == "t1"
-        cancelled.append(data)
-        return False
-
-    async def _run():
-        return await ex._reconcile_board(
-            agent_url="http://x",
-            agent_role="backend",
-            agent_id="Agent-1",
-            output={"task_results": []},
-            seen_task_ids=set(),
-            on_task_complete=None,
-            on_task_failed=_on_failed,
-        )
-
-    stats = asyncio.run(_run())
-
-    assert stats == {"recovered": 1, "pending": 0, "total": 1}
-    assert cancelled[0]["board_status"] == "cancelled"
-
-
-def test_board_summary_merge_preserves_stream_dedupe_identity():
-    streamed = [{
-        "board_task_id": "t1",
-        "success": True,
-        "recovered_on_reconnect": False,
-    }]
-    summary = [
-        {"task_id": "t1", "success": True},
-        {"task_id": "t2", "success": False, "error": "boom"},
-    ]
-
-    merged = _merge_board_summary_results(streamed, summary)
-
-    assert [item["board_task_id"] for item in merged] == ["t1", "t2"]
-    assert merged[0]["recovered_on_reconnect"] is False
-    assert merged[1]["success"] is False
-
-
-def test_normal_stream_exit_runs_final_board_reconcile():
-    source = inspect.getsource(_A2AExecutor.execute_board)
-
-    assert "final_stats = await self._reconcile_board" in source
-    assert 'if final_stats["pending"] > 0' in source
-
-
-def test_reconnect_seen_ids_are_not_rebuilt_from_summary_results():
-    source = inspect.getsource(_A2AExecutor.execute_board)
-
-    assert source.count("_seen_task_ids: set[str] = set()") == 1
-    assert "_seen_task_ids = {" not in source
-    assert "_seen_task_ids = _current_ids" not in source
-    assert "_processed_generation" in source
 
 
 # ----------------------------------------------------------------------------

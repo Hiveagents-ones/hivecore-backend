@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from django.conf import settings
-from django.db import IntegrityError, transaction
+from django.db import transaction
 
 if TYPE_CHECKING:
     from .models import Tenant, WalletTransaction
@@ -92,8 +92,6 @@ def add_balance(
     description: str = "",
     source: str = "manual",
     transaction_type: str = "deposit",
-    usage_record=None,
-    execution_round=None,
 ) -> "WalletTransaction":
     """Add balance to tenant wallet.
 
@@ -106,8 +104,6 @@ def add_balance(
         description: Transaction description.
         source: Transaction source (manual, payment, refund, etc.).
         transaction_type: Type of transaction (deposit, refund, adjustment).
-        usage_record: Related UsageRecord for an audited reversal (optional).
-        execution_round: Related ExecutionRound for audit linkage (optional).
 
     Returns:
         WalletTransaction record.
@@ -123,68 +119,33 @@ def add_balance(
     if credits_amount <= 0:
         credits_amount = int(amount * 10)
 
-    idempotency_key = None
-    if (
-        execution_round is not None
-        and transaction_type == WalletTransaction.TransactionType.REFUND
-    ):
-        idempotency_key = (
-            f"execution-round:{execution_round.pk}:"
-            f"{transaction_type}:{source}"
+    with transaction.atomic():
+        tenant = Tenant.objects.select_for_update().get(pk=tenant.pk)
+
+        tenant.credits_balance += credits_amount
+        tenant.wallet_balance += amount
+        tenant.save(update_fields=["credits_balance", "wallet_balance", "updated_at"])
+
+        txn = WalletTransaction.objects.create(
+            tenant=tenant,
+            transaction_type=transaction_type,
+            amount=amount,
+            balance_after=tenant.wallet_balance,
+            credits_amount=credits_amount,
+            credits_balance_after=tenant.credits_balance,
+            description=description or f"Deposit: +{credits_amount} credits (¥{amount:.2f})",
+            source=source,
         )
 
-    try:
-        with transaction.atomic():
-            tenant = Tenant.objects.select_for_update().get(pk=tenant.pk)
-
-            if idempotency_key:
-                existing = WalletTransaction.objects.filter(
-                    idempotency_key=idempotency_key,
-                ).first()
-                if existing is not None:
-                    return existing
-
-            tenant.credits_balance += credits_amount
-            tenant.wallet_balance += amount
-            tenant.save(update_fields=[
-                "credits_balance",
-                "wallet_balance",
-                "updated_at",
-            ])
-
-            txn = WalletTransaction.objects.create(
-                tenant=tenant,
-                transaction_type=transaction_type,
-                amount=amount,
-                balance_after=tenant.wallet_balance,
-                credits_amount=credits_amount,
-                credits_balance_after=tenant.credits_balance,
-                usage_record=usage_record,
-                execution_round=execution_round,
-                description=(
-                    description
-                    or f"Deposit: +{credits_amount} credits (¥{amount:.2f})"
-                ),
-                source=source,
-                idempotency_key=idempotency_key,
-            )
-
-            logger.info(
-                f"[Wallet] Added {credits_amount} credits "
-                f"(¥{amount:.2f}) to tenant {tenant.id}, "
-                f"credits: {tenant.credits_balance}"
-            )
-
-            # Pull overdraft up to tier default if it has drifted (idempotent)
-            reconcile_overdraft(tenant)
-
-            return txn
-    except IntegrityError:
-        if not idempotency_key:
-            raise
-        return WalletTransaction.objects.get(
-            idempotency_key=idempotency_key,
+        logger.info(
+            f"[Wallet] Added {credits_amount} credits (¥{amount:.2f}) to tenant {tenant.id}, "
+            f"credits: {tenant.credits_balance}"
         )
+
+        # Pull overdraft up to tier default if it has drifted (idempotent)
+        reconcile_overdraft(tenant)
+
+        return txn
 
 
 def check_balance_for_new_task(tenant: "Tenant") -> tuple[bool, str]:

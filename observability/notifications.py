@@ -24,6 +24,7 @@ import logging
 
 from execution.models import PushSubscription
 from observability.centrifugo import get_centrifugo_client, make_channel
+from observability.sms_tencent_stub import _send_sms
 
 logger = logging.getLogger(__name__)
 
@@ -179,13 +180,24 @@ def notify_proposal_ready(proposal) -> None:
                 proposal.id,
             )
 
-    # 3. SMS via the approved project-status template (best-effort;
-    # skips silently for non-phone accounts or missing config).
+    # 3. SMS stub (only if the user has a phone configured on their
+    # profile; the User model in this codebase may or may not — fall
+    # back gracefully to skipping).
     if owner is not None:
-        try:
-            from observability.sms_notify import send_project_status_sms
-            send_project_status_sms(owner, '有技能待审批')
-        except Exception:
-            logger.exception(
-                '[notify] SMS failed for proposal=%s', proposal.id,
-            )
+        phone = getattr(owner, 'phone', '') or ''
+        if phone:
+            try:
+                _send_sms(
+                    phone=phone,
+                    message=(
+                        f'HiveCore: 项目 {round_obj.project_id} '
+                        f'第 {proposal.round_seq} 轮有 '
+                        f'{len(proposal.proposed_skills or [])} '
+                        f'个 skill 待审批 (24h 内有效)。'
+                    ),
+                )
+            except Exception:
+                logger.exception(
+                    '[notify] SMS stub failed for proposal=%s',
+                    proposal.id,
+                )

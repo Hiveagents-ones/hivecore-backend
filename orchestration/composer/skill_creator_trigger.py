@@ -140,7 +140,7 @@ async def trigger_skill_creation(
             'failed':  [{name, reason, requested_by_agents}, ...]}``.
     """
     if not specs:
-        return {"created": [], "failed": [], "reused": []}
+        return {"created": [], "failed": []}
 
     if creator is None:
         # Callers (Phase B.2-skills in Task 8) MUST inject a configured
@@ -174,7 +174,6 @@ async def trigger_skill_creation(
 
     created: list[dict] = []
     failed: list[dict] = []
-    reused: list[dict] = []
     version = _make_version_string()
 
     for name, info in by_name.items():
@@ -291,24 +290,18 @@ async def trigger_skill_creation(
                         similar_to.get("name"),
                     )
                 elif status_code == 409:
-                    # Plain name collision (P-G.5 P1): an *exact* same-name
-                    # SkillRelease already exists in the registry.  There is
-                    # no in-round re-plan loop, so treating this as a terminal
-                    # failure just leaves the agent without the skill.  The
-                    # by-name bundle endpoint installs any tier, so reuse the
-                    # existing skill instead — callers merge ``reused`` names
-                    # into the install list.
-                    reused.append(
+                    # Plain name collision (P-G.5 P1) — distinct path so the
+                    # R4 LLM can tell the two apart in the next iteration.
+                    failed.append(
                         {
                             "name": name,
-                            "reason": "name collision — reusing existing",
+                            "reason": "name collision",
                             "detail": body,
                             "requested_by_agents": info["requested_by_agents"],
                         }
                     )
                     logger.info(
-                        "[skill-creator] %s exists: name collision — "
-                        "reusing existing skill",
+                        "[skill-creator] %s rejected: name collision",
                         name,
                     )
                 else:
@@ -340,4 +333,4 @@ async def trigger_skill_creation(
             # masking the real exception above.
             shutil.rmtree(workdir, ignore_errors=True)
 
-    return {"created": created, "failed": failed, "reused": reused}
+    return {"created": created, "failed": failed}

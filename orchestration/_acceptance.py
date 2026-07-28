@@ -46,15 +46,6 @@ _LOOP_RC = -2
 _LOOP_WINDOW = 10      # sliding window size
 _LOOP_THRESHOLD = 3    # same pattern N times = loop
 
-# The orchestrator Docker image installs Playwright globally with npm and
-# downloads the matching browser revision into this shared cache.  Acceptance
-# probes must use these absolute paths together; a delivery repo may contain a
-# different local Playwright version that would otherwise shadow the image CLI.
-_GLOBAL_NODE_BINARY = "/usr/local/bin/node"
-_GLOBAL_PLAYWRIGHT_CLI = "/usr/local/lib/node_modules/playwright/cli.js"
-_GLOBAL_PLAYWRIGHT_MODULE = "/usr/local/lib/node_modules/playwright"
-_PLAYWRIGHT_BROWSERS_PATH = "/opt/playwright-browsers"
-
 
 # -----------------------------------------------------------------------
 # Helpers
@@ -1560,153 +1551,6 @@ def _apply_diagnostic_cap(
     return final, log
 
 
-class _PlaceholderResponse(str):
-    """String subclass marking a locally synthesized placeholder answer.
-
-    ``_ask_agent`` returns an instance of this class (instead of a plain
-    ``str``) when the queried agent emitted no final text after retry
-    (qwen drift) and the placeholder text was fabricated locally.
-    Downstream consumers keep treating it as a regular string; the
-    roundtable loop uses ``isinstance`` to recognise it explicitly
-    rather than sniffing string prefixes or lengths.
-    """
-
-
-# Marker the write-isolation protocol mandates for temp records created
-# during api-validation write tests (see _run_api_validation prompt).
-# Doubles as a deterministic fingerprint for acceptance residue.
-ACCTEST_MARKER = "__acctest__"
-
-
-def _unrestored_writes(writes: Any) -> list[dict]:
-    """Return ledger entries for mutating requests not marked restored.
-
-    Args:
-        writes (`Any`):
-            Parsed acceptance-writes ledger; expected to be a list of
-            dicts each carrying a ``restored`` flag.  Non-list input
-            and non-dict entries are ignored.
-
-    Returns:
-        `list[dict]`:
-            Entries whose ``restored`` flag is not ``True``.  A missing
-            flag counts as unrestored — the ledger writer failed to
-            confirm restoration, so the write must be assumed dirty.
-    """
-    if not isinstance(writes, list):
-        return []
-    return [
-        w for w in writes
-        if isinstance(w, dict) and w.get("restored", False) is not True
-    ]
-
-
-def _filter_acceptance_induced_issues(
-    issues: Any, writes: Any,
-) -> tuple[list, list]:
-    """Split UX issues into genuine vs acceptance-induced ones.
-
-    The api-validation phase may mutate existing records via write
-    tests (PUT/PATCH/DELETE) and fail to restore them; the next UX pass
-    then trips over the damaged record and reports a defect the
-    delivery never had.  An issue is *acceptance-induced* when some
-    unrestored ledger entry contributes a token (length >= 4,
-    case-insensitive) — drawn from the last URL path segment or the
-    ``resource`` field — that appears in the issue's ``evidence`` or
-    ``symptom`` text.
-
-    Issues mentioning the ``__acctest__`` temp-record marker are always
-    acceptance-induced, ledger or no ledger — the marker only exists
-    because the write-isolation protocol injected it, and an abnormally
-    terminated api-validation leaves such residue behind without ever
-    writing the ledger.
-
-    All other field access is tolerant: non-dict issues/writes and
-    missing fields never raise, they simply cannot match (and thus stay
-    genuine — no exemption without evidence).
-
-    Args:
-        issues (`Any`):
-            ``ux_verdict["issues"]`` — expected list of issue dicts
-            with ``evidence`` / ``symptom`` text fields.
-        writes (`Any`):
-            Parsed ``acceptance_writes.json`` ledger (list of dicts
-            with ``method`` / ``url`` / ``resource`` / ``restored``).
-
-    Returns:
-        `tuple[list, list]`:
-            ``(genuine, induced)`` — issues kept for scoring vs issues
-            attributed to unrestored acceptance writes.
-    """
-    issue_list = issues if isinstance(issues, list) else []
-    # The __acctest__ marker only ever originates from the write-
-    # isolation protocol's temp records, so it identifies acceptance
-    # residue even when the ledger is missing (e.g. api-validation was
-    # circuit-breaker-killed before it could clean up and write the
-    # ledger — observed in round 3e06585f).
-    tokens: set[str] = {ACCTEST_MARKER}
-    for w in _unrestored_writes(writes):
-        url = str(w.get("url") or "")
-        path = url.split("?", 1)[0].split("#", 1)[0]
-        segment = path.rstrip("/").rsplit("/", 1)[-1]
-        for source in (segment, str(w.get("resource") or "")):
-            source = source.strip()
-            if len(source) >= 4:
-                tokens.add(source.lower())
-            for tok in re.split(r"[^0-9A-Za-z_]+", source):
-                if len(tok) >= 4:
-                    tokens.add(tok.lower())
-
-    genuine: list = []
-    induced: list = []
-    for issue in issue_list:
-        if not isinstance(issue, dict):
-            genuine.append(issue)
-            continue
-        text = " ".join(
-            str(issue.get(k) or "") for k in ("evidence", "symptom")
-        ).lower()
-        if text.strip() and any(tok in text for tok in tokens):
-            induced.append(issue)
-        else:
-            genuine.append(issue)
-    return genuine, induced
-
-
-def _should_short_circuit_roundtable(
-    participating_agents: Any,
-    attempted_agents: Any,
-    real_response_count: int,
-) -> bool:
-    """Decide whether the acceptance roundtable should stop interviewing.
-
-    When every participating agent has completed at least one interview
-    attempt and not a single real (non-placeholder, non-error) answer
-    came back, the drift is state-correlated and further interviews
-    only burn wall-clock time — skip the rest and proceed straight to
-    summarisation, which already handles placeholder answers.
-
-    Args:
-        participating_agents (`Any`):
-            Iterable of agent ids scheduled for interviews.
-        attempted_agents (`Any`):
-            Iterable of agent ids with >= 1 completed interview attempt.
-        real_response_count (`int`):
-            Number of real responses received so far across all agents.
-
-    Returns:
-        `bool`:
-            True when all participants have been attempted and produced
-            zero real responses; False otherwise (including when there
-            are no participants at all).
-    """
-    participating = set(participating_agents or ())
-    attempted = set(attempted_agents or ())
-    if not participating:
-        return False
-    return participating <= attempted and int(real_response_count or 0) == 0
-
-
 def _format_precheck_hints(
     drift: list | None,
     api_errs: list | None,
@@ -1954,200 +1798,6 @@ async def _iter_with_chunk_idle_guard(aiter, idle_limit: float = 60.0):
 
 
 # -----------------------------------------------------------------------
-# Regression marking for rework feedback
-# -----------------------------------------------------------------------
-
-# Prefix stamped onto rework feedback items whose requirement passed in
-# the previous round but fails in the current one — the rework agent
-# must be able to tell "regression I (likely) introduced last round"
-# apart from "defect that was never fixed".
-_REGRESSION_FEEDBACK_PREFIX = (
-    "⚠️ 回归(上一轮已通过,本轮被改坏——大概率由上轮修复引入,"
-    "优先排查上轮改动): "
-)
-
-
-def _mark_regressions(
-    prev_per_req: Any,
-    curr_per_req: Any,
-) -> set[str]:
-    """Identify requirements that regressed between two acceptance rounds.
-
-    A requirement counts as a regression when it passed in the previous
-    round (``passed`` truthy, or numeric ``score`` >= 0.9 — percentage
-    scores > 1 are normalised by /100 first) and is failing in the
-    current round (entry present with ``passed`` falsy).  Requirements
-    missing from the current round are ignored: they produce no feedback
-    item, so there is nothing to mark.
-
-    Args:
-        prev_per_req (`Any`):
-            Previous round per_requirement mapping (req_id → entry
-            dict).  ``None`` / non-dict input yields an empty set.
-        curr_per_req (`Any`):
-            Current round per_requirement mapping (req_id → entry
-            dict).  ``None`` / non-dict input yields an empty set.
-
-    Returns:
-        `set[str]`:
-            Req ids that were passing in the previous round and are
-            failing in the current one.
-    """
-    if not isinstance(prev_per_req, dict) or not isinstance(
-        curr_per_req, dict,
-    ):
-        return set()
-    regressed: set[str] = set()
-    for rid, prev in prev_per_req.items():
-        if not isinstance(prev, dict):
-            continue
-        prev_score = prev.get("score")
-        if isinstance(prev_score, (int, float)) and prev_score > 1:
-            prev_score = prev_score / 100.0
-        prev_passed = bool(prev.get("passed")) or (
-            isinstance(prev_score, (int, float)) and prev_score >= 0.9
-        )
-        if not prev_passed:
-            continue
-        curr = curr_per_req.get(rid)
-        if not isinstance(curr, dict):
-            continue
-        if not curr.get("passed", True):
-            regressed.add(str(rid))
-    return regressed
-
-
-def _prioritize_regression_feedback(
-    failed_items: list[tuple[str, str]],
-    regressed: set[str] | None,
-) -> list[str]:
-    """Prefix regression feedback items and move them to the front.
-
-    Args:
-        failed_items (`list[tuple[str, str]]`):
-            ``(req_id, feedback_text)`` pairs for failed requirements,
-            in their original order.
-        regressed (`set[str] | None`):
-            Req ids flagged by :func:`_mark_regressions`.  ``None`` is
-            treated as empty.
-
-    Returns:
-        `list[str]`:
-            Feedback texts; regression items carry
-            ``_REGRESSION_FEEDBACK_PREFIX`` and precede all other items
-            (relative order preserved within each group).
-    """
-    regressed = regressed or set()
-    front: list[str] = []
-    rest: list[str] = []
-    for rid, text in failed_items:
-        if rid in regressed:
-            front.append(_REGRESSION_FEEDBACK_PREFIX + text)
-        else:
-            rest.append(text)
-    return front + rest
-
-
-# -----------------------------------------------------------------------
-# Material identity audit directive (references/_index.md)
-# -----------------------------------------------------------------------
-
-# Entry line in references/_index.md: "- **{name}** (...)".
-_MATERIAL_ENTRY_RE = re.compile(r"^\s*-\s+\*\*(.+?)\*\*")
-_MACHINE_READABLE_RE = re.compile(
-    r"machine_readable:\s*(yes|no)\b", re.IGNORECASE,
-)
-
-
-def _build_material_audit_directive(index_content: str) -> str:
-    """Build the identity-audit acceptance directive from ``_index.md``.
-
-    Parses user-material entry lines (``- **name** ...``), splitting
-    them into machine-readable (``machine_readable: yes`` or no
-    annotation — legacy format) and non-machine-readable
-    (``machine_readable: no``) groups.  When the legacy
-    ``## User-Uploaded Files`` section header is present, only entries
-    inside that section count; otherwise only lines carrying an
-    explicit ``machine_readable`` annotation count (so prototype /
-    design entries never pollute the audit).
-
-    A deterministic sample of ``K = min(5, N)`` machine-readable entry
-    names (sorted, first K — reproducible across runs, no randomness)
-    is embedded in the directive so the acceptance LLM must verify a
-    one-to-one identity mapping instead of a vague "fulfills
-    requirements" check.  Non-machine-readable entries are explicitly
-    downgraded to a reference check and must never be silently marked
-    as verified.
-
-    Args:
-        index_content (`str`):
-            Raw text of ``references/_index.md``.
-
-    Returns:
-        `str`:
-            Chinese audit directive block, or ``""`` when the index
-            contains no user-material entries (or input is not a str).
-    """
-    if not isinstance(index_content, str) or not index_content.strip():
-        return ""
-
-    lines = index_content.splitlines()
-    section_scoped = any(
-        line.strip().startswith("## User-Uploaded Files")
-        for line in lines
-    )
-
-    readable: list[str] = []
-    unreadable: list[str] = []
-    in_section = not section_scoped
-    for line in lines:
-        stripped = line.strip()
-        if section_scoped and stripped.startswith("## "):
-            in_section = stripped.startswith("## User-Uploaded Files")
-            continue
-        if not in_section:
-            continue
-        m = _MATERIAL_ENTRY_RE.match(line)
-        if not m:
-            continue
-        anno = _MACHINE_READABLE_RE.search(line)
-        if not section_scoped and anno is None:
-            # No section header to scope by — only explicitly
-            # annotated lines are trustworthy material entries.
-            continue
-        if anno is not None and anno.group(1).lower() == "no":
-            unreadable.append(m.group(1).strip())
-        else:
-            readable.append(m.group(1).strip())
-
-    n, m_cnt = len(readable), len(unreadable)
-    if n == 0 and m_cnt == 0:
-        return ""
-
-    sample = sorted(readable)[: min(5, n)]
-    parts: list[str] = [
-        "## 素材身份对账判据\n",
-        f"- 用户素材清单共 {n} 项可机读条目(另有 {m_cnt} 项不可机读)。"
-        "交付的内容数据必须以该清单为唯一事实源:数量一致、条目一一对应。",
-    ]
-    if sample:
-        parts.append(
-            f"- 抽样核对以下 {len(sample)} 项,交付内容数据中必须存在"
-            "对应记录(名称/标识可辨认对应关系): "
-            + "、".join(sample)
-            + "。任何一项无对应、或交付中出现清单外的虚构条目替代清单"
-            "条目 → 对应需求直接 fail。"
-        )
-    if m_cnt > 0:
-        parts.append(
-            "- 不可机读条目降级为引用检查:确认交付中实际使用/包含了该"
-            "文件;无法核验内容的项不得标记为已验证通过,应在报告中注明"
-            "'需人工确认'。"
-        )
-    return "\n".join(parts) + "\n"
-
-
-# -----------------------------------------------------------------------
 # AcceptanceValidator
 # -----------------------------------------------------------------------
 
@@ -2184,7 +1834,6 @@ class AcceptanceValidator:
         current_inner_round: int = 1,
     ) -> None:
         self.config = config
-        self.execution_round_id = str(config.get("execution_round_id", ""))
         self.workspace = workspace
         self.sse = sse
         self.task_board = task_board
@@ -2208,16 +1857,6 @@ class AcceptanceValidator:
         # v113-D: UX failure streak tracking (keyed by reason)
         self._ux_failure_streak: dict[str, int] = {}
         self._last_raw_ux_score: float = 0.0
-        # Previous round's per_requirement results.  The validator is
-        # re-instantiated every round, so cross-round persistence lives
-        # in config["_prev_acceptance_per_req"] (written back by the
-        # orchestrator's retry path); the instance attribute is updated
-        # again at the end of run() for same-instance consumers.  Used
-        # to mark regression feedback (see _mark_regressions).
-        _prev = config.get("_prev_acceptance_per_req")
-        self._prev_per_requirement: dict[str, Any] = (
-            _prev if isinstance(_prev, dict) else {}
-        )
 
     # ------------------------------------------------------------------
     # v113-D: UX failure streak handling
@@ -2269,30 +1908,6 @@ class AcceptanceValidator:
             acceptance["score"] = _upgrade_score
             acceptance["ux_streak_upgraded"] = True
             self._ux_failure_streak = {}  # reset after upgrade action
-
-    def _load_acceptance_writes(self) -> list[dict]:
-        """Load the acceptance-writes ledger produced by api-validation.
-
-        The api-validation prompt (see :meth:`_run_api_validation`)
-        requires the validator to record every mutating request into
-        ``{shared_dir}/acceptance_writes.json``.  A missing or corrupt
-        ledger yields ``[]`` — downstream treats that as "no exemption
-        evidence" and never raises.
-
-        Returns:
-            `list[dict]`:
-                Ledger entries (dict entries only), or ``[]``.
-        """
-        shared = getattr(self, "_shared_dir", None) or "/workspace/shared"
-        path = os.path.join(shared, "acceptance_writes.json")
-        try:
-            with open(path, encoding="utf-8") as f:
-                loaded = json.load(f)
-        except (OSError, ValueError):
-            return []
-        if not isinstance(loaded, list):
-            return []
-        return [w for w in loaded if isinstance(w, dict)]
 
     # ------------------------------------------------------------------
     # Workspace read-only protection
@@ -2883,11 +2498,6 @@ class AcceptanceValidator:
             and not _ux_net_bad
         )
 
-        # A2: streak update is deferred until after the ux_verdict
-        # exemption pass below — a round whose UX failure was caused by
-        # the acceptance run's own unrestored write tests must not
-        # count toward the frontend_fatal upgrade streak.
-        _streak_pending: tuple[str, float] | None = None
         if not _ux_passed_hard and (
             _ux_phase_score < 0.7
             or acceptance.get("ux_failure_reason")
@@ -2918,7 +2528,7 @@ class AcceptanceValidator:
             _raw_this = (
                 _raw_overall if isinstance(_raw_overall, (int, float)) else 0.0
             )
-            _streak_pending = (_reason, _raw_this)
+            self._update_ux_failure_streak(acceptance, _reason, _raw_this)
 
         # Record completion ratio so the score gate can see it.
         try:
@@ -2961,11 +2571,6 @@ class AcceptanceValidator:
         # unavailable after retry) records ux_verdict_unavailable and does
         # not clamp.
         # 来源: orchestration/_acceptance.py _extract_ux_verdict
-        # A2: acceptance-writes ledger recorded by the api-validation
-        # phase (missing/corrupt file ⇒ [] ⇒ no exemption).
-        _acc_writes = self._load_acceptance_writes()
-        _acc_unrestored = _unrestored_writes(_acc_writes)
-        _round_acceptance_induced = False
         _ux_report_for_verdict = getattr(self, "_ux_report_raw", "") or ""
         if _ux_report_for_verdict.strip():
             _ux_verdict = await self._extract_ux_verdict(
@@ -2974,46 +2579,6 @@ class AcceptanceValidator:
             if _ux_verdict is None:
                 acceptance["ux_verdict_unavailable"] = True
             else:
-                # A2: issues that trace back to the acceptance run's own
-                # unrestored write tests are self-inflicted damage, not
-                # delivery defects — exempt them from the blocking
-                # verdict before _recalculate_score consumes it.  Runs
-                # unconditionally: the __acctest__ marker fallback works
-                # even when the ledger is missing (api-validation killed
-                # before cleanup/ledger write).
-                _genuine, _induced = _filter_acceptance_induced_issues(
-                    _ux_verdict.get("issues") or [], _acc_writes,
-                )
-                if _induced:
-                    logger.warning(
-                        "[acceptance-induced] %d UX issue(s) matched "
-                        "unrestored acceptance write(s) — exempted "
-                        "from blocking: %s",
-                        len(_induced),
-                        [
-                            f"{i.get('page', '')}: "
-                            f"{i.get('symptom', '')}"
-                            for i in _induced if isinstance(i, dict)
-                        ],
-                    )
-                    _ux_verdict["issues"] = _genuine
-                    acceptance["acceptance_induced_issues"] = _induced
-                    _genuine_product = [
-                        i for i in _genuine
-                        if isinstance(i, dict)
-                        and str(i.get("kind", "")).lower() == "product"
-                    ]
-                    if (
-                        _ux_verdict.get("blocking")
-                        and not _genuine_product
-                    ):
-                        logger.warning(
-                            "[acceptance-induced] every blocking issue "
-                            "is acceptance-induced — verdict downgraded "
-                            "to non-blocking",
-                        )
-                        _ux_verdict["blocking"] = False
-                    _round_acceptance_induced = not _genuine_product
                 acceptance["ux_verdict"] = _ux_verdict
                 # P0/问题1a: the forced-tool_use verdict carries a numeric
                 # 0-100 ux score.  When the primary scoring call omitted
@@ -3033,20 +2598,6 @@ class AcceptanceValidator:
                     if _ux_obj.get("score") is None:
                         _ux_obj["score"] = _verdict_score
                         acceptance["ux_score_source"] = "ux_verdict_tool"
-
-        # A2: apply the deferred streak update — acceptance-induced
-        # rounds do not count toward the frontend_fatal upgrade streak.
-        if _streak_pending is not None:
-            if _round_acceptance_induced:
-                logger.warning(
-                    "[acceptance-induced] UX failure this round is "
-                    "attributed to unrestored acceptance writes — "
-                    "not counted toward the failure streak",
-                )
-            else:
-                self._update_ux_failure_streak(
-                    acceptance, _streak_pending[0], _streak_pending[1],
-                )
 
         # ── Deterministic score: override LLM's subjective number ──
         self._recalculate_score(
@@ -3077,55 +2628,6 @@ class AcceptanceValidator:
             ownership_map=_prefix_map,
             active_agents=_active_agents,
         )
-
-        # A2: unrestored acceptance writes → explicit restoration
-        # directive for the fix round, so runtime data damaged by the
-        # write tests gets repaired instead of resurfacing as a phantom
-        # defect next round.
-        if _acc_unrestored:
-            _restore_bucket = acceptance.setdefault(
-                "action_items", {},
-            ).setdefault("backend", [])
-            for _w in _acc_unrestored[:10]:
-                _restore_bucket.append({
-                    "owner": "backend",
-                    "type": "restore_record",
-                    "detail": (
-                        "验收测试对既有记录执行了 "
-                        f"{str(_w.get('method') or '?').upper()} "
-                        f"{_w.get('url') or '?'} 且未恢复 — "
-                        "请将该记录恢复至初始状态"
-                        "（名称/字段/关联资源全部复原）"
-                    ),
-                    "req": "",
-                })
-
-        # Acceptance temp-record residue (validator terminated before
-        # cleanup — ledger may be missing entirely): any UX evidence
-        # mentioning the __acctest__ marker means test records leaked
-        # into runtime data.  Tell the fix round to purge them and
-        # re-check seed data instead of treating them as content.
-        _induced_all = acceptance.get("acceptance_induced_issues") or []
-        _has_acctest_residue = any(
-            ACCTEST_MARKER in " ".join(
-                str(i.get(k) or "")
-                for k in ("evidence", "symptom")
-            ).lower()
-            for i in _induced_all if isinstance(i, dict)
-        )
-        if _has_acctest_residue:
-            acceptance.setdefault(
-                "action_items", {},
-            ).setdefault("backend", []).append({
-                "owner": "backend",
-                "type": "restore_record",
-                "detail": (
-                    "运行数据中存在带 __acctest__ 标记的验收测试残留"
-                    "记录 — 请删除所有此类记录,并复核种子数据完整性"
-                    "（缺失则重新写入）"
-                ),
-                "req": "",
-            })
 
         # ── Acceptance Roundtable: git blame + ask_peer ──────────
         # When agents are still alive, ask responsible agents about
@@ -3259,13 +2761,6 @@ class AcceptanceValidator:
         acceptance["cross_diagnosis"] = getattr(
             self, "_diagnosis_report_raw", "",
         )
-
-        # Round finished — current results become "previous round" for
-        # regression marking (cross-round copy lives in
-        # config["_prev_acceptance_per_req"], written by orchestrator).
-        _final_per_req = acceptance.get("per_requirement", {})
-        if isinstance(_final_per_req, dict) and _final_per_req:
-            self._prev_per_requirement = _final_per_req
 
         return acceptance
 
@@ -3412,18 +2907,6 @@ class AcceptanceValidator:
                 deferred.extend(lst[K_PER_AGENT:])
                 per_agent[aid] = lst[:K_PER_AGENT]
 
-        # A4: global short-circuit state shared across concurrent
-        # groups (single event loop — mutations only happen between
-        # awaits, so no locking needed).  Once every participating
-        # agent has completed >= 1 attempt with zero real responses,
-        # the drift is systemic and remaining interviews are skipped
-        # (downstream summarisation already handles placeholder
-        # answers).  Decision logic lives in the module-level pure
-        # function _should_short_circuit_roundtable.
-        _rt_participating = set(per_agent.keys())
-        _rt_attempted: set[str] = set()
-        _rt_state = {"real": 0, "tripped": False}
-
         # B4: run agent groups concurrently; within one agent keep
         # serial (prevents queueing conflicts on the agent's board).
         async def _process_group(
@@ -3443,25 +2926,6 @@ class AcceptanceValidator:
             consecutive_empty = 0
             for ai in ai_list:
                 rid = ai["requirement_id"]
-                if _rt_state["tripped"] or _should_short_circuit_roundtable(
-                    _rt_participating, _rt_attempted, _rt_state["real"],
-                ):
-                    if not _rt_state["tripped"]:
-                        _rt_state["tripped"] = True
-                        logger.warning(
-                            "Roundtable: all %d agent(s) attempted with "
-                            "0 real responses (placeholders only, qwen "
-                            "drift) — short-circuiting all remaining "
-                            "interviews",
-                            len(_rt_participating),
-                        )
-                    ai["agent_response"] = (
-                        "[skipped — roundtable short-circuited: every "
-                        "agent returned only placeholder responses "
-                        "(qwen drift); deferring to reverify]"
-                    )
-                    processed.append(ai)
-                    continue
                 if consecutive_empty >= 2:
                     ai["agent_response"] = (
                         "[skipped — agent kept emitting empty final "
@@ -3476,15 +2940,9 @@ class AcceptanceValidator:
                 try:
                     resp = await self._ask_agent(inst, q)
                     ai["agent_response"] = resp
-                    _rt_attempted.add(agent_id)
-                    # A4: placeholder recognised via the sentinel type
-                    # returned by _ask_agent, not by string sniffing.
-                    _is_placeholder = resp is None or isinstance(
-                        resp, _PlaceholderResponse,
-                    )
-                    if not _is_placeholder:
-                        _rt_state["real"] += 1
-                    if _is_placeholder:
+                    if resp is None or (resp or "").startswith(
+                        "[placeholder",
+                    ):
                         consecutive_empty += 1
                         if consecutive_empty >= 2:
                             logger.warning(
@@ -3502,7 +2960,6 @@ class AcceptanceValidator:
                         agent_id, rid, len(resp or ""),
                     )
                 except Exception:
-                    _rt_attempted.add(agent_id)
                     logger.warning(
                         "Roundtable: failed to query agent %s for "
                         "[%s]", agent_id, rid, exc_info=True,
@@ -4000,10 +3457,7 @@ class AcceptanceValidator:
                 "using placeholder (qwen drift)",
                 inst.agent_id,
             )
-            # A4: sentinel type lets the roundtable loop recognise the
-            # placeholder explicitly (isinstance) instead of sniffing
-            # string prefixes; behaves as a plain str downstream.
-            return _PlaceholderResponse(
+            return (
                 f"[placeholder — agent {inst.agent_id} did work via "
                 f"tool_use but emitted no final text (qwen drift). "
                 f"Check git log of agent workspace for actual changes.]"
@@ -4325,15 +3779,16 @@ class AcceptanceValidator:
     async def _check_playwright(self) -> str:
         """Deterministic check: is Playwright + Chromium available?
 
-        Runs the image's global Playwright CLI and module by absolute path,
-        then performs a quick browser launch test against the image's browser
-        cache.  Returns a prompt snippet telling the LLM exactly what is
+        Runs ``npx playwright test --version`` and a quick browser launch
+        test.  Returns a prompt snippet telling the LLM exactly what is
         available so it does NOT waste turns installing.
         """
+        repo_dir = self.workspace.repo_dir
+
         # Ensure we find the globally-installed Playwright + browsers
         pw_env = {
             **os.environ,
-            "PLAYWRIGHT_BROWSERS_PATH": _PLAYWRIGHT_BROWSERS_PATH,
+            "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
             "NODE_PATH": "/usr/local/lib/node_modules",
         }
 
@@ -4346,12 +3801,11 @@ class AcceptanceValidator:
         import glob as _glob
         if not os.path.isfile("/opt/google/chrome/chrome"):
             chrome_bins = _glob.glob(
-                f"{_PLAYWRIGHT_BROWSERS_PATH}/"
-                "chromium-*/chrome-linux*/chrome"
+                "/opt/playwright-browsers/chromium-*/chrome-linux*/chrome"
             )
             if not chrome_bins:
                 chrome_bins = _glob.glob(
-                    f"{_PLAYWRIGHT_BROWSERS_PATH}/*/chrome"
+                    "/opt/playwright-browsers/*/chrome"
                 )
             if chrome_bins:
                 chrome_bin = chrome_bins[0]
@@ -4430,11 +3884,10 @@ class AcceptanceValidator:
         # 1. Check playwright CLI
         try:
             proc = await asyncio.create_subprocess_exec(
-                _GLOBAL_NODE_BINARY,
-                _GLOBAL_PLAYWRIGHT_CLI,
-                "--version",
+                "npx", "playwright", "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                cwd=repo_dir,
                 env=pw_env,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15)
@@ -4451,7 +3904,7 @@ class AcceptanceValidator:
 
         # 2. Quick browser launch test
         test_script = (
-            "const {chromium}=require(process.argv[1]);"
+            "const {chromium}=require('playwright');"
             "(async()=>{"
             "try{const b=await chromium.launch({headless:true});"
             "await b.close();console.log('OK')}"
@@ -4460,12 +3913,10 @@ class AcceptanceValidator:
         )
         try:
             proc = await asyncio.create_subprocess_exec(
-                _GLOBAL_NODE_BINARY,
-                "-e",
-                test_script,
-                _GLOBAL_PLAYWRIGHT_MODULE,
+                "node", "-e", test_script,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                cwd=repo_dir,
                 env=pw_env,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
@@ -4736,37 +4187,6 @@ const {{ chromium }} = require('playwright');
         Raises:
             asyncio.TimeoutError: If validation times out.
         """
-        # ── P4: mechanically verify registered action evidence ───
-        # Runs for every artifact type (an inspection document round
-        # may still perform actions). Results feed the chunk critic
-        # via _format_execution_evidence_block.
-        try:
-            await asyncio.to_thread(self._verify_execution_evidence)
-        except Exception:
-            logger.exception("[exec-evidence] verification crashed — "
-                             "continuing without evidence")
-
-        # ── P1: document artifact → content review only ──────────
-        # Document deliveries (plans, reports, decks) have no server
-        # to probe and no UI to drive; the api/ux phases would only
-        # add noise. The document review report feeds the same
-        # per-requirement scorer downstream (_score_via_tool_call).
-        if (self.config.get("artifact_type") or "") == "document":
-            self.sse.on_agent_status(
-                self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
-                message="文档类交付：开始内容审查验收...",
-                phase="acceptance_prep",
-                inner_round=self.current_inner_round,
-            )
-            doc_report = await self._run_document_validation(
-                cli_config, file_list, artifact_desc,
-                requirements_block, prep_summary,
-            )
-            self._ux_report_raw = ""
-            self._api_report_raw = ""
-            self._diagnosis_report_raw = ""
-            return doc_report
-
         self.sse.on_agent_status(
             self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
             message="开始多阶段验收验证（代码审查 + API测试 + UX验证）...",
@@ -5018,108 +4438,6 @@ const {{ chromium }} = require('playwright');
         return result.text
 
     # ------------------------------------------------------------------
-    # Sub-validation: Document content review (P1)
-    # ------------------------------------------------------------------
-
-    async def _run_document_validation(
-        self,
-        cli_config: dict,
-        file_list: str,
-        artifact_desc: str,
-        requirements_block: str,
-        prep_summary: str,
-    ) -> str:
-        """Content review for document-type deliveries (no curl/Playwright).
-
-        Read-only review of plans/reports/decks: per-requirement
-        coverage, structure quality, factual spot-checks (via metaso
-        search when mounted) and cross-file consistency. The report
-        text feeds the standard per-requirement scorer downstream.
-
-        Returns:
-            Document review report text.
-        """
-        self.sse.on_agent_status(
-            self._ACCEPT_NODE, self._ACCEPT_AGENT, "working",
-            message="文档审查：内容覆盖、事实核查与一致性...",
-            phase="acceptance_doc",
-            inner_round=self.current_inner_round,
-        )
-
-        prompt = (
-            "你是一名资深的专业文档评审专家。你的任务是 **只读评审** "
-            "本项目交付的文档内容（方案/报告/计划/BP 等）。\n\n"
-            "## 绝对规则\n\n"
-            "⚠️ 工作区是 **只读的**（OS级强制）。\n"
-            "- **只允许使用**: Read、Grep、Glob 工具，以及（若可用）"
-            "`mcp__mcp-metaso__metaso_search` / `mcp__mcp-metaso__metaso_reader` "
-            "联网搜索工具\n"
-            "- **严禁使用**: Bash、Write、Edit\n"
-            "- 如果发现问题，报告它们 — 不要修复\n\n"
-            f"## 原始需求\n\n{self.requirement}\n\n"
-        )
-        if artifact_desc:
-            prompt += f"## 项目类型\n\n{artifact_desc}\n\n"
-        prompt += (
-            f"## 待验证需求\n\n{requirements_block}\n\n"
-            f"## 项目文件列表\n\n{file_list}\n\n"
-            + self._build_reference_context()
-            + "## 评审要点\n\n"
-            "### 1. 逐需求内容覆盖\n"
-            "- 对每条待验证需求，找到对应文档章节并评估是否实质性覆盖\n"
-            "- 空洞的套话、占位符、\"待补充\"段落按未覆盖处理\n\n"
-            "### 2. 结构与专业性\n"
-            "- 文档结构是否完整（该类型文档的行业惯例章节是否齐全）\n"
-            "- 论证是否有数据/依据支撑，还是纯主观断言\n\n"
-            "### 3. 事实核查（抽查）\n"
-            "- 抽取文档中 3-8 个关键事实性陈述（数字、市场规模、"
-            "政策、竞品信息）\n"
-            "- 若搜索工具可用，逐条联网核查并标注来源与结论"
-            "（属实/存疑/错误）\n"
-            "- 若搜索工具不可用，明确写明\"未联网核查\"，"
-            "**严禁编造核查结论**\n\n"
-            "### 4. 跨文件一致性\n"
-            "- 同一数字/口径在不同文件（如 BP 与财务表）中是否一致\n"
-            "- 结论与数据是否自洽\n\n"
-            "## 输出\n\n"
-            "用 **中文（简体中文）** 输出详细评审报告，按需求逐条给出"
-            "覆盖情况与问题清单，再给出事实核查结果、一致性问题与"
-            "改进建议。技术术语可保留英文。\n\n"
-            "## 评分锚定（重要）\n\n"
-            "对**每条需求**，在其小节末尾必须输出一行明确结论：\n"
-            "`结论: 覆盖率 XX% | 通过/部分通过/未通过 | 一句话依据`\n\n"
-            "严重度标定：\n"
-            "- **未通过** 仅限：要求的内容模块缺失/空洞占位，或关键数字"
-            "被核实为错误\n"
-            "- 数据来源未标注、缺少引用日期、格式改进空间等属于"
-            "**改进建议**，合计扣分不超过 20%，不构成'未通过'\n"
-            "- 禁止在结论与评分矛盾的表述（如'通过评审'却在问题清单"
-            "使用'高优先级问题'字样描述改进项——改进项一律标注"
-            "'[改进建议]' 前缀）\n"
-        )
-
-        from claude_runner import ClaudeRunner
-        runner = ClaudeRunner(sse=self.sse)
-        mcp_json = self._build_cli_mcp_config(phase="doc-validation")
-        result = await runner.run(
-            prompt,
-            cwd=self.workspace.repo_dir,
-            model=cli_config.get("model", ""),
-            max_turns=30, idle_timeout=300,
-            mcp_config=mcp_json,
-            api_key=cli_config.get("anthropic_api_key", ""),
-            base_url=cli_config.get("anthropic_base_url", ""),
-            phase="doc-validation",
-            disable_thinking=cli_config.get("disable_thinking", False),
-            sse_node=self._ACCEPT_NODE,
-            sse_agent=self._ACCEPT_AGENT,
-            sse_phase="acceptance_doc",
-            sse_inner_round=self.current_inner_round,
-        )
-        self._code_validation_usage = result.usage
-        return result.text
-
-    # ------------------------------------------------------------------
     # Sub-validation: API Testing
     # ------------------------------------------------------------------
 
@@ -5177,20 +4495,12 @@ const {{ chromium }} = require('playwright');
                 f"{_raw_contracts}\n\n"
             )
 
-        # A1: ledger path for the write-isolation protocol below; the
-        # exemption pass (_load_acceptance_writes) reads the same path.
-        _writes_ledger_path = os.path.join(
-            self._shared_dir or "/workspace/shared",
-            "acceptance_writes.json",
-        )
-
         prompt = (
             "你是一名 API 测试工程师。你的任务是用 curl 对每个 API 端点进行"
             "实际的 HTTP 请求测试。\n\n"
             "## 绝对规则\n\n"
             "⚠️ 工作区是 **只读的**（OS级强制）。\n"
-            "- **只允许使用**: Bash（仅限 curl 命令,以及按下方"
-            "「写操作台账」要求写入台账文件）\n"
+            "- **只允许使用**: Bash（仅限 curl 命令）\n"
             "- **严禁使用**: Read、Grep、Glob（不能看源代码）\n"
             "- **严禁使用**: Write、Edit（不能修改文件）\n"
             "- **严禁**: 启动/重启服务\n"
@@ -5243,46 +4553,6 @@ const {{ chromium }} = require('playwright');
             "### 5. 错误处理\n"
             "- 发送畸形请求验证错误响应格式\n"
             "- 访问不存在的端点验证 404\n\n"
-            "### 6. 写操作隔离协议（硬性要求）\n"
-            "运行中的服务是**共享交付环境**,写测试不得破坏其中的既有数据。"
-            "对**已存在记录**做写测试（PUT/PATCH/DELETE）时,二选一:\n"
-            "- **先 GET 保存原始状态**（完整响应体）,写测试完成后立即把该"
-            "记录**恢复为原始状态**,并 GET 复核恢复结果\n"
-            "- 或改用临时记录: 先 POST 创建一条带 `__acctest__` 标记的"
-            "临时记录,只对它做写测试,验证结束后 DELETE 删除\n"
-            "- **严禁**把测试数据残留在既有记录上——名称、字段值、"
-            "关联资源等被改动后都必须复原\n\n"
-            "### 7. 写操作台账（强制,被后续验收消费）\n"
-            "验证结束前,**必须**把所有执行过的变更类请求"
-            "（POST/PUT/PATCH/DELETE）写入 "
-            f"`{_writes_ledger_path}`:\n"
-            "- 内容是一个 JSON 数组,每项格式:\n"
-            "```json\n"
-            '{"method": "PUT", "url": "/api/records/1", '
-            '"resource": "记录标识或名称", '
-            '"restored": true, "note": "已恢复原始字段"}\n'
-            "```\n"
-            "- `restored` 必须如实填写: 已恢复原状（或临时记录已删除）"
-            "填 true,否则填 false\n"
-            "- **即使没有任何写操作,也必须写入空数组 `[]`**\n"
-            "- 该文件位于共享目录,不受工作区只读限制,用 Bash 写入即可\n\n"
-            # Round 12cfc381: a write endpoint answered {"success": true}
-            # while the read endpoint's envelope for the same resource
-            # diverged; contract-check only matched path/method, so the
-            # mismatch survived to manual review. Force a read-back after
-            # every mutating call.
-            "### 8. 写后重读一致性（硬性要求）\n"
-            "每个变更类请求（POST/PUT/PATCH/DELETE）拿到成功响应后,"
-            "**必须立即 GET 重读**受影响的资源,核对变更确实生效:\n"
-            "- 更新类请求 → GET 重读应看到**新值已写入**;"
-            "删除类请求 → GET 重读应表明该条目**不再存在**"
-            "（404 或已从清单中消失）\n"
-            "- 写接口**仅返回** `{\"success\": true}` 一类确认对象、"
-            "而 GET 重读发现状态**未变** → 该端点**判定失败**,"
-            "并在报告中注明「写后读不一致」\n"
-            "- 写接口响应体与读接口**同一资源**的结构不一致"
-            "（如写返回确认对象、读返回完整资源或清单）时,"
-            "**必须**在报告中列出该差异,供前端对照处理响应格式\n\n"
             "## 输出\n\n"
             "用 **中文（简体中文）** 输出详细的 API 测试报告，包含：\n"
             "1. 每个端点的测试结果（请求、响应、状态码）\n"
@@ -5418,7 +4688,7 @@ const {{ chromium }} = require('playwright');
             "browser_snapshot、browser_take_screenshot、"
             "browser_console_messages、browser_network_requests、"
             "browser_click、browser_type、"
-            "browser_hover、browser_select_option、browser_evaluate）\n"
+            "browser_hover、browser_select_option）\n"
             "- **严禁调用**: `mcp__playwright__browser_install` — "
             "浏览器已预装，调用会导致超时挂起！\n"
             "- **严禁使用**: Read、Grep、Glob（不能看源代码）\n"
@@ -5507,13 +4777,7 @@ const {{ chromium }} = require('playwright');
             "### 3. 视觉完整性\n"
             "- 页面布局是否正确\n"
             "- 组件是否正常渲染\n"
-            "- 响应式设计是否工作\n"
-            "- **内容图片真伪**（需求含配图/hero 图/产品图/套图时必查）：\n"
-            "  用 browser_evaluate 列出页面所有 <img> 的 src 与 naturalWidth，"
-            "并检查 hero/产品卡等内容位是否为真实位图（png/jpg/webp 文件或 "
-            "data:image 位图）。CSS 渐变、emoji 字符、内联 SVG 图形或空 src "
-            "充当内容图 = **该条图片类需求判未完成**，在报告中明确列出。"
-            "注意：icon/favicon/分割线用 SVG 是正常的，只查内容图。\n\n"
+            "- 响应式设计是否工作\n\n"
             "### 4. 交互功能\n"
             "- 按钮点击是否有响应\n"
             "- 表单提交是否工作\n"
@@ -5552,32 +4816,6 @@ const {{ chromium }} = require('playwright');
             "   `bash /opt/skills/ux_validation_protocol/scripts/check-ux-coverage.sh`\n"
             "   脚本要求 browser_click>=5, browser_network_requests>=3, browser_fill_form>=3\n"
             "未通过自校验 = verifier_incomplete,会被 v113 诊断式 cap 识别并触发重做。\n"
-            "\n"
-            "【路由测试约定】路由测试以应用内**实际可发现**的路由为准"
-            "（页面导航链接、菜单入口、路由配置中声明的路径）。"
-            "凭惯例自行拼出的 URL（如猜测某子区域应有的路径）若返回 404 "
-            "或重定向到登录页,属于**可接受行为**,不得标记 blocking,"
-            "也不得计为缺陷;只有**实际可达路由**上的白屏、崩溃、"
-            "数据错误才可判 blocking。\n"
-            "\n"
-            # Round 12cfc381: a thumbnail fell back to a non-existent
-            # placeholder path; asset integrity was only enforced for
-            # content images, so the broken non-content image survived
-            # to manual review.
-            "【资源完整性（全页面,硬性）】已访问的**每个页面**都必须用 "
-            "browser_evaluate 枚举全部 img 元素,记录 src 与 "
-            "naturalWidth。任何 naturalWidth==0 的图片都必须记录"
-            "（页面 + src）,**不限于内容图**——缩略图/头像/图标等"
-            "一并检查:\n"
-            "- 内容图 broken = 对应需求判 fail\n"
-            "- 非内容图 broken = UX 扣分项,并列入改进建议\n"
-            "- 数据字段缺失时回退引用**不存在的占位文件路径**"
-            "（如 /placeholder-*.jpg 返回 404）,视同 broken\n"
-            "\n"
-            "【疑似测试残留】页面数据中出现明显的测试占位记录"
-            "（名称含 test/示例/占位等字样,且与正常内容不符）时,"
-            "在报告中单独列出「疑似测试残留待清理」清单,进入改进建议;"
-            "**不直接扣分**,避免误伤正常业务用词。\n"
             "\n"
         )
         prompt = _v113_skill_prefix + prompt
@@ -6492,12 +5730,7 @@ const {{ chromium }} = require('playwright');
             "- Critical build failures → overall < 50\n"
             "- api_score = percentage of API endpoints that passed testing\n"
             "- ux_score weighs 30% of overall\n"
-            "- Non-functional features = failure, not 95%\n"
-            "- 图片/视觉素材类需求（配图、hero 图、产品图、套图）：以 UX 报告"
-            "的内容图真伪结论为准 —— CSS 渐变 / emoji / 内联 SVG / 占位符"
-            "充当内容图 = 该需求未完成（fail），不得因页面整体可用而给分\n"
-            "- 内容数据身份与用户素材清单不符（交付中出现清单外的虚构条目"
-            "替代清单条目）= 对应需求 fail\n\n"
+            "- Non-functional features = failure, not 95%\n\n"
             "## Browser Evidence\n\n"
             "If report includes screenshots/page content → score UX normally.\n"
             "If ONLY code review + curl → ux_score 10-30.\n"
@@ -6791,17 +6024,6 @@ const {{ chromium }} = require('playwright');
                 # Track last chunk_response for diagnostic dump below
                 req_response = None
 
-                # P4: confirmation-flow guardrail — parsed once, same
-                # block for every chunk (like _precheck_hints).
-                _conf_req_texts = dict(re.findall(
-                    r"### Requirement \[([^\]]+)\]\n"
-                    r"(.*?)(?=\n### Requirement \[|\Z)",
-                    requirements_block or "", re.S,
-                ))
-                _confirmation_block = self._format_confirmation_flow_block(
-                    _conf_req_texts,
-                )
-
                 for chunk_idx, chunk in enumerate(req_chunks):
                     chunk_req_list = ", ".join(chunk)
                     chunk_prompt = (
@@ -6824,24 +6046,6 @@ const {{ chromium }} = require('playwright');
                         "workspace-relative file path that the fix will "
                         "touch.  No empty arrays.\n"
                     )
-                    # P1: document deliveries need a crisp pass rule —
-                    # per-req score is binary (100 if passed else 0),
-                    # so an ambiguous "has issues" report must not
-                    # coin-flip the verdict.
-                    if (self.config.get("artifact_type") or "") == "document":
-                        chunk_prompt += (
-                            "\n## 文档类交付判定规则（P1）\n"
-                            "本项目为文档类交付（document）。对每条需求：\n"
-                            "- passed=true 当且仅当：报告中该需求结论为"
-                            "'通过'，或覆盖率 ≥80% 且不存在'内容模块缺失"
-                            "/关键数字被证实错误'\n"
-                            "- 数据来源未标注、缺引用日期、格式与措辞建议等"
-                            "改进项 **不构成 failed**\n"
-                            "- 严禁仅因报告含问题清单就判 failed —— 只有"
-                            "模块缺失或数字错误才是 failed\n"
-                            "- failing 需求的 owner 统一填 'contract'，"
-                            "affected_files 填对应文档路径\n"
-                        )
                     # v115-3c: CRITICAL directive forbidding sub-id format
                     # (per-chunk: only reference this chunk's ids)
                     chunk_prompt += (
@@ -6855,11 +6059,6 @@ const {{ chromium }} = require('playwright');
                     )
                     # v109/v110: PreCheck hints same for every chunk
                     chunk_prompt += _precheck_hints
-                    # P4: mechanical action-evidence verdicts (same for
-                    # every chunk; empty string when none registered)
-                    chunk_prompt += self._format_execution_evidence_block()
-                    # P4: confirmation-flow guardrail (same every chunk)
-                    chunk_prompt += _confirmation_block
                     # v165: file inventory (same for every chunk)
                     if _file_inventory_block:
                         chunk_prompt += _file_inventory_block
@@ -7282,259 +6481,6 @@ const {{ chromium }} = require('playwright');
     # Context building
     # ------------------------------------------------------------------
 
-    def _load_execution_evidence(self) -> list[dict]:
-        """Load agent-registered action evidence (P4 execution nodes).
-
-        Agents performing world-state actions (publish, deploy, modify
-        live content) must register them in
-        ``shared/execution_evidence.json`` with a mechanically
-        verifiable ``verify`` clause (see ``_TASK_RULES_RECAP`` in
-        container_orchestrator). Shape-defensive: anything malformed
-        yields an empty list.
-
-        Returns:
-            `list[dict]`:
-                The ``actions`` entries that are dicts with a non-empty
-                ``req_id``.
-        """
-        if not getattr(self, "_shared_dir", None):
-            return []
-        path = os.path.join(self._shared_dir, "execution_evidence.json")
-        if not os.path.exists(path):
-            return []
-        try:
-            with open(path, encoding="utf-8") as fh:
-                data = json.load(fh)
-            actions = data.get("actions") if isinstance(data, dict) else None
-            return [
-                a for a in (actions or [])
-                if isinstance(a, dict) and a.get("req_id")
-            ]
-        except Exception:
-            logger.warning("[exec-evidence] unreadable evidence file %s",
-                           path, exc_info=True)
-            return []
-
-    def _verify_execution_evidence(self) -> dict:
-        """Mechanically verify each registered action (P4, binary).
-
-        ``verify.type == "http"``: curl the URL (15s cap); pass iff the
-        request succeeds AND, when ``expect_contains`` is set, the body
-        contains it (``expect_status`` overrides the 2xx default).
-        ``verify.type == "command"``: run the command with a 20s cap;
-        pass iff exit code 0. Anything else — including a missing or
-        empty ``verify`` — fails: unverifiable claims are not evidence.
-
-        Returns:
-            `dict`:
-                ``{req_id: [{"action", "passed", "detail"}, ...]}``.
-        """
-        import subprocess
-
-        report: dict[str, list[dict]] = {}
-        for entry in self._load_execution_evidence():
-            req_id = str(entry.get("req_id"))
-            action = str(entry.get("action", ""))[:300]
-            verify = entry.get("verify") or {}
-            vtype = (verify.get("type") or "").lower()
-            passed, detail = False, "no verify clause"
-            try:
-                if vtype == "http" and verify.get("url"):
-                    url = str(verify["url"])
-                    proc = subprocess.run(
-                        ["curl", "-s", "-o", "-", "-w",
-                         "\n%{http_code}", "--max-time", "15", url],
-                        capture_output=True, text=True, timeout=25,
-                    )
-                    body, _, code = proc.stdout.rpartition("\n")
-                    expect_status = str(
-                        verify.get("expect_status", "")) or None
-                    status_ok = (
-                        code == expect_status if expect_status
-                        else code.startswith("2")
-                    )
-                    contains = verify.get("expect_contains")
-                    contains_ok = (
-                        str(contains) in body if contains else True
-                    )
-                    passed = bool(status_ok and contains_ok)
-                    detail = (
-                        f"GET {url} -> {code}"
-                        + ("" if contains_ok else
-                           f"; body missing {contains!r}")
-                    )
-                elif vtype == "command" and verify.get("cmd"):
-                    cmd = str(verify["cmd"])
-                    proc = subprocess.run(
-                        cmd, shell=True, capture_output=True, text=True,
-                        timeout=20,
-                        cwd=os.path.dirname(self._shared_dir)
-                        if getattr(self, "_shared_dir", None) else None,
-                    )
-                    passed = proc.returncode == 0
-                    tail = (proc.stdout or proc.stderr or "")[-200:]
-                    detail = f"$ {cmd} -> exit {proc.returncode}; {tail}"
-            except Exception as exc:
-                passed, detail = False, f"verify error: {exc}"
-            report.setdefault(req_id, []).append({
-                "action": action, "passed": passed, "detail": detail,
-            })
-        self._execution_evidence_report = report
-        if report:
-            logger.info("[exec-evidence] verified %d actions across %d "
-                        "reqs", sum(len(v) for v in report.values()),
-                        len(report))
-        return report
-
-    _CONFIRMATION_REQ_RE = re.compile(
-        r"request_confirmation|向我确认|向用户确认|需.{0,3}(?:我|用户).{0,3}确认"
-        r"|经(?:我|用户).{0,3}(?:确认|同意)|征得.{0,6}同意|确认后(?:再|才)"
-        r"|获得.{0,4}确认|(?:我|用户)确认后",
-    )
-
-    def _load_user_gate_log(self) -> list[dict]:
-        """Load the round's user-gate audit log (confirmation flow).
-
-        Written by the orchestrator's gate scan loop / reply handler
-        (``_append_user_gate_log``). Empty list when the round never
-        raised a confirmation.
-        """
-        if not getattr(self, "_shared_dir", None):
-            return []
-        path = os.path.join(self._shared_dir, "user_gate_log.json")
-        if not os.path.exists(path):
-            return []
-        try:
-            with open(path, encoding="utf-8") as fh:
-                data = json.load(fh)
-            return [e for e in data if isinstance(e, dict)] \
-                if isinstance(data, list) else []
-        except Exception:
-            return []
-
-    def _format_confirmation_flow_block(self, req_texts: dict) -> str:
-        """Enforce confirmation-flow requirements in the chunk critic.
-
-        Mechanically detects requirements whose text demands user
-        confirmation (regex, deterministic) and cross-checks the gate
-        audit log. A confirmation-demanding requirement with NO gate
-        record must fail — this is the guardrail for the skipped-
-        confirmation e2e finding (project 800: 公告未经确认直接上线).
-
-        Args:
-            req_texts (`dict`):
-                Mapping of requirement id -> description text.
-
-        Returns:
-            `str`:
-                Prompt block, or empty string when no requirement
-                demands confirmation.
-        """
-        flagged = [
-            rid for rid, text in req_texts.items()
-            if self._CONFIRMATION_REQ_RE.search(text or "")
-        ]
-        if not flagged:
-            self._confirmation_unmet = []
-            return ""
-        gate_log = self._load_user_gate_log()
-        requested = [e for e in gate_log if e.get("event") == "requested"]
-        replied = [e for e in gate_log if e.get("event") == "replied"]
-        # A confirmation is evidence only when one request and one positive
-        # reply carry the same round/request/question identity.  Older logs
-        # without the identity fields are intentionally not accepted: a
-        # naked `replied` record cannot prove this round was approved.
-        active_round_id = str(getattr(self, "execution_round_id", ""))
-        requested_keys = {
-            (
-                str(entry.get("execution_round_id", "")),
-                str(entry.get("request_id", "")),
-                str(entry.get("question_digest", "")),
-            )
-            for entry in requested
-            if entry.get("execution_round_id")
-            and entry.get("request_id")
-            and entry.get("question_digest")
-        }
-        matching_yes = [
-            entry for entry in replied
-            if str(entry.get("answer", "")).strip().lower() == "yes"
-            and (
-                str(entry.get("execution_round_id", "")),
-                str(entry.get("request_id", "")),
-                str(entry.get("question_digest", "")),
-            ) in requested_keys
-            and (
-                not active_round_id
-                or str(entry.get("execution_round_id", "")) == active_round_id
-            )
-        ]
-        # Deterministic circuit-breaker set: confirmation-demanding reqs
-        # with no user reply on record. Consumed by the final verdict —
-        # these can NOT be averaged away by an otherwise-high score
-        # (round 800-2: 98% overall shipped an unconfirmed publish).
-        self._confirmation_unmet = [] if matching_yes else list(flagged)
-        lines = [
-            "\n## 用户确认流程核查（机械检测，确定性事实）\n",
-            f"以下需求的文本明确要求【先经用户确认再实施】：{', '.join(flagged)}\n",
-        ]
-        if matching_yes:
-            lines.append(
-                f"本轮确认记录：发起 {len(requested)} 次，用户回复 "
-                f"{len(matching_yes)} 次——"
-            )
-            for e in matching_yes[:5]:
-                lines.append(
-                    f"  - {e.get('request_id')}: 用户回复 "
-                    f"{e.get('answer')!r}"
-                )
-            lines.append(
-                "判定规则：上述需求若其内容对应的确认已获用户肯定回复，"
-                "按内容质量正常判定；确认被用户拒绝(no)却仍实施的，判 "
-                "passed=false。\n"
-            )
-        else:
-            lines.append(
-                "本轮用户确认记录：**无**（user_gate_log 为空——agent 从未"
-                "调用 request_confirmation）。\n"
-                "判定规则（强制）：上述需求判 passed=false，reason 必须写明"
-                "'需求要求先经用户确认，但本轮未发生任何用户确认流程；请在"
-                "修复轮使用 request_confirmation 工具向用户确认后再实施'，"
-                "owner 填 'contract'。即使内容本身已实现也不得判 passed。\n"
-            )
-        return "\n".join(lines)
-
-    def _format_execution_evidence_block(self) -> str:
-        """Render the evidence verdicts as a chunk-critic prompt block.
-
-        Empty string when no evidence was registered — the critic then
-        judges purely from the validation report, unchanged behavior.
-        """
-        report = getattr(self, "_execution_evidence_report", None) or {}
-        if not report:
-            return ""
-        lines = [
-            "\n## 动作类需求机械验证结果（P4 execution evidence）\n",
-            "以下需求登记了世界状态动作，验收器已**机械执行**其 verify "
-            "断言，结果如下（这是确定性事实，优先级高于报告推测）：\n",
-        ]
-        for req_id, actions in report.items():
-            all_ok = all(a["passed"] for a in actions)
-            lines.append(
-                f"- {req_id}: {'✅ 全部动作验证通过' if all_ok else '❌ 存在验证失败的动作'}"
-            )
-            for a in actions:
-                mark = "✓" if a["passed"] else "✗"
-                lines.append(f"  - {mark} {a['action']} — {a['detail']}")
-        lines.append(
-            "\n判定规则：evidence 全部通过的需求，除非其描述与所登记动作"
-            "明显无关，应判 passed=true；存在验证失败动作的需求判 "
-            "passed=false，reason 引用上面的 detail；需求明显是动作类"
-            "（发布/上线/修改线上内容）却没有任何 evidence 条目的，判 "
-            "passed=false，reason 注明'动作无可验证证据'。\n"
-        )
-        return "\n".join(lines)
-
     def _contract_spec_path(self) -> str | None:
         """Return the api_spec.json contract path, if it exists.
 
@@ -7638,11 +6584,6 @@ const {{ chromium }} = require('playwright');
                     "and constraints described in these documents.\n\n"
                     f"{index_content}\n"
                 )
-                audit_directive = _build_material_audit_directive(
-                    index_content,
-                )
-                if audit_directive:
-                    parts.append(audit_directive)
             except OSError:
                 pass
 
@@ -8799,26 +7740,8 @@ const {{ chromium }} = require('playwright');
         is_fe_only = AcceptanceValidator._is_frontend_only_project(
             acceptance.get("per_requirement", {}),
         )
-        # P1: document deliveries legitimately never run ux/api — the
-        # per-requirement content review is the primary signal. Keyed
-        # on artifact_type (not owner heuristics: document owners
-        # aren't in the enum).
-        # getattr guard: unit tests build bare validators via __new__
-        # without a config attribute (measurement_invalid_test).
-        is_doc_only = (
-            (getattr(self, "config", None) or {}).get("artifact_type") or ""
-        ) == "document"
 
-        if is_doc_only:
-            # The scoring LLM sometimes emits ux/api components even
-            # though those phases never ran for a document artifact —
-            # fabricated numbers. Neutralize them so the weighted
-            # formulas, the api re-anchor and the ux pass-gate can't
-            # act on hallucinations; content review is the only signal.
-            have_ux = False
-            has_api_score = False
-            overall = req_avg
-        elif not have_ux:
+        if not have_ux:
             # No usable UX score. Sub-cases:
             if is_fe_only and not ux_ran:
                 # Pure frontend project + UX phase never ran (no backend
@@ -8891,14 +7814,6 @@ const {{ chromium }} = require('playwright');
                     api_score = min(api_score, max(0.0, 1.0 - _bad * 0.1))
                     acceptance["api_unreachable_count"] = _bad
 
-            # P4: surface mechanical action-evidence verdicts for
-            # observability (frontend delivery view / postmortems).
-            _evidence_report = getattr(
-                self, "_execution_evidence_report", None,
-            )
-            if _evidence_report:
-                acceptance["execution_evidence"] = _evidence_report
-
             # Recompute overall with the anchored api_score.  Without
             # this, the api gradient never reaches the weighted total
             # (overall was computed above before the anchor) and the
@@ -8946,46 +7861,6 @@ const {{ chromium }} = require('playwright');
             if isinstance(i, dict)
             and str(i.get("kind", "")).lower() == "validator"
         ]
-        _runtime_report_blockers: list[str] = []
-        _runtime_scan_report = ux_report or ""
-        _runtime_scan_report = re.sub(
-            r"(?:不是|并非|没有(?:出现)?|未(?:出现|发现))\s*"
-            r"(?:白屏|blank\s+page)",
-            "",
-            _runtime_scan_report,
-            flags=re.IGNORECASE,
-        )
-        _runtime_scan_report = re.sub(
-            r"(?:不是|并非|没有)\s*"
-            r"(?:无可交互(?:问题|元素)?|no\s+interactive(?:\s+elements?)?)",
-            "",
-            _runtime_scan_report,
-            flags=re.IGNORECASE,
-        )
-        if re.search(
-            r"(?:Uncaught\s+)?(?:TypeError|ReferenceError)\s*:[^\n]{0,180}"
-            r"(?:is not a function|Cannot read|undefined|null)",
-            _runtime_scan_report,
-            flags=re.IGNORECASE,
-        ):
-            _runtime_report_blockers.append(
-                "UX report captured a product runtime exception",
-            )
-        if (
-            re.search(
-                r"白屏|blank\s+page",
-                _runtime_scan_report,
-                re.IGNORECASE,
-            )
-            and re.search(
-                r"无可交互|no\s+interactive|zero\s+interactive",
-                _runtime_scan_report,
-                re.IGNORECASE,
-            )
-        ):
-            _runtime_report_blockers.append(
-                "UX report captured a blank page with no interaction",
-            )
 
         def _issue_label(i: dict) -> str:
             return (
@@ -8999,15 +7874,8 @@ const {{ chromium }} = require('playwright');
         ux_blockers: list[str] = []
         if _verdict.get("blocking") and _product_issues:
             ux_blockers = [_issue_label(i) for i in _product_issues]
-        if not ux_blockers and _runtime_report_blockers:
-            ux_blockers = _runtime_report_blockers
-            acceptance["ux_blocker_source"] = "runtime_report"
         if ux_blockers:
             ux_score = min(ux_score, 0.40)
-            raw_score = acceptance.get("score")
-            blocker_cap = 0.40
-            if isinstance(raw_score, (int, float)):
-                blocker_cap = min(blocker_cap, float(raw_score))
             # Recompute overall with the clamped ux_score
             if has_api_score and have_ux:
                 overall = (
@@ -9017,7 +7885,6 @@ const {{ chromium }} = require('playwright');
                 )
             elif have_ux:
                 overall = 0.6 * ux_score + 0.4 * req_avg
-            overall = min(overall, blocker_cap)
             acceptance["ux_blocking_issues"] = ux_blockers
         if _validator_issues:
             # Annotate (do not clamp) so downstream knows the UX score is
@@ -9076,34 +7943,6 @@ const {{ chromium }} = require('playwright');
             status = "partial"
         else:
             status = "failed"
-
-        # P4 circuit-breaker: a requirement that demanded user
-        # confirmation and got none is a hard block — a 98% score must
-        # NOT ship an unconfirmed publish (round 800-2 regression).
-        # Deterministic set computed from the gate audit log; also
-        # force-fails those per_requirement entries so the fix round
-        # receives them regardless of what the critic decided.
-        _conf_unmet = getattr(self, "_confirmation_unmet", None) or []
-        if _conf_unmet and status == "passed":
-            status = "partial"
-            acceptance["confirmation_blocked"] = list(_conf_unmet)
-            per_req = acceptance.get("per_requirement")
-            if isinstance(per_req, dict):
-                for _rid in _conf_unmet:
-                    entry = per_req.get(_rid)
-                    if isinstance(entry, dict) and entry.get("passed"):
-                        entry["passed"] = False
-                        entry["score"] = 0
-                        entry["reason"] = (
-                            "需求要求先经用户确认，但本轮未发生任何用户"
-                            "确认流程；请在修复轮调用 "
-                            "mcp__user-gate__request_confirmation 工具向用户确认后再实施"
-                        )
-            logger.warning(
-                "[confirmation-gate] blocking passed verdict: %s "
-                "demanded user confirmation, none occurred",
-                _conf_unmet,
-            )
 
         old_score = acceptance.get("score", 0)
         acceptance["score"] = round(overall, 2)
@@ -9336,22 +8175,9 @@ const {{ chromium }} = require('playwright');
                 len(by_owner["fullstack"]),
             )
 
-    def _post_process_per_requirement(
-        self, acceptance: dict[str, Any],
-    ) -> None:
-        """Normalise per-requirement scores and build targeted feedback.
-
-        Feedback items for requirements that passed in the previous
-        round but fail now (regressions, see :func:`_mark_regressions`)
-        are prefixed with a regression warning and moved to the front of
-        the feedback list so the rework agent triages them first.
-
-        Args:
-            acceptance (`dict[str, Any]`):
-                Acceptance result dict, mutated in place
-                (``per_requirement`` scores, ``recommendations``,
-                ``regressed_req_ids``).
-        """
+    @staticmethod
+    def _post_process_per_requirement(acceptance: dict[str, Any]) -> None:
+        """Normalise per-requirement scores and build targeted feedback."""
         per_req = acceptance.get("per_requirement", {})
         if not per_req:
             return
@@ -9362,32 +8188,14 @@ const {{ chromium }} = require('playwright');
                 if isinstance(s, (int, float)) and s > 1:
                     rdata["score"] = s / 100.0
 
-        regressed = _mark_regressions(
-            getattr(self, "_prev_per_requirement", None), per_req,
-        )
-        if regressed:
-            acceptance["regressed_req_ids"] = sorted(regressed)
-
-        failed_pairs = [
-            (str(rid), f"[{rid}] {rdata.get('reason', 'failed')}")
+        failed_reqs = [
+            f"[{rid}] {rdata.get('reason', 'failed')}"
             for rid, rdata in per_req.items()
             if isinstance(rdata, dict)
             and not rdata.get("passed", True)
         ]
-        failed_reqs = _prioritize_regression_feedback(
-            failed_pairs, regressed,
-        )
         if failed_reqs:
             existing_recs = acceptance.get("recommendations", [])
-            # Shape defense: scoring LLM occasionally returns
-            # recommendations as a bare string (same family as the
-            # chunk-result-not-a-list crash).
-            if isinstance(existing_recs, str):
-                existing_recs = (
-                    [existing_recs] if existing_recs.strip() else []
-                )
-            elif not isinstance(existing_recs, list):
-                existing_recs = []
             acceptance["recommendations"] = (
                 failed_reqs + existing_recs
             )

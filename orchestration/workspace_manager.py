@@ -506,7 +506,6 @@ class WorkspaceManager:
         bare_path = os.path.join(repos_dir, f"{name}.git")
 
         if os.path.isdir(bare_path):
-            self._configure_delivery_repo_guards(bare_path)
             logger.info("Delivery repo '%s' already exists at %s", name, bare_path)
             self._delivery_repos[name] = bare_path
             if not self.delivery_repo:
@@ -524,7 +523,6 @@ class WorkspaceManager:
             cwd=bare_path,
             capture_output=True, text=True, check=True, timeout=10,
         )
-        self._configure_delivery_repo_guards(bare_path)
 
         self._delivery_repos[name] = bare_path
         # Backward compat: first repo created becomes the default
@@ -541,19 +539,6 @@ class WorkspaceManager:
 
         logger.info("Delivery repo '%s' created at %s", name, bare_path)
         return bare_path
-
-    @staticmethod
-    def _configure_delivery_repo_guards(bare_path: str) -> None:
-        """Reject history-rewriting pushes to a shared delivery repo."""
-        for key in ("receive.denyNonFastForwards", "receive.denyDeletes"):
-            subprocess.run(
-                ["git", "config", key, "true"],
-                cwd=bare_path,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=10,
-            )
 
     def start_git_daemon(self) -> None:
         """Start ``git daemon`` to serve bare repos over the git protocol.
@@ -760,7 +745,6 @@ class WorkspaceManager:
 
         # Reuse existing clone if it has commits (continuous roundtable)
         if os.path.isdir(os.path.join(agent_root, ".git")):
-            commit_count = 0
             try:
                 result = subprocess.run(
                     ["git", "rev-list", "--count", "HEAD"],
@@ -768,18 +752,16 @@ class WorkspaceManager:
                     cwd=agent_root,
                 )
                 commit_count = int(result.stdout.strip()) if result.returncode == 0 else 0
+                if commit_count > 1:  # >1 means agent has pushed work
+                    self._setup_clone_identity(agent_root, agent_id, role)
+                    self._clones[agent_id] = agent_root
+                    logger.info(
+                        "Reusing existing clone for %s (%s): %s (%d commits)",
+                        agent_id, role, agent_root, commit_count,
+                    )
+                    return agent_root
             except Exception:
                 pass  # fall through to fresh clone
-            if commit_count > 1:  # >1 means agent has pushed work
-                self._setup_clone_identity(agent_root, agent_id, role)
-                self._finish_agent_clone(
-                    agent_root, agent_id, role, repo_names, template,
-                )
-                logger.info(
-                    "Reusing existing clone for %s (%s): %s (%d commits)",
-                    agent_id, role, agent_root, commit_count,
-                )
-                return agent_root
 
         # Clean up stale directory (no valid git or no commits)
         if os.path.exists(agent_root):
@@ -795,6 +777,7 @@ class WorkspaceManager:
                 capture_output=True, text=True, check=True, timeout=60,
             )
             self._setup_clone_identity(agent_root, agent_id, role)
+            self._inject_claude_commands(agent_root, role, agent_id, template)
         else:
             # Multi repo: each repo in a subdirectory
             os.makedirs(agent_root, exist_ok=True)
@@ -811,49 +794,30 @@ class WorkspaceManager:
                     capture_output=True, text=True, check=True, timeout=60,
                 )
                 self._setup_clone_identity(sub, agent_id, role)
+            # CLAUDE.md at agent root (above repo dirs)
+            self._inject_claude_commands(agent_root, role, agent_id, template)
 
-        self._finish_agent_clone(
-            agent_root, agent_id, role, repo_names, template,
-        )
+        self._clones[agent_id] = agent_root
+        self._agent_repos[agent_id] = repo_names
+
+        # Register this agent in each repo's access control list
+        for rname in repo_names:
+            self._update_repo_access(rname, agent_id)
+
+        # Symlink shared contracts into clone for easy agent access
+        self._link_shared_contracts(agent_root)
+
+        # In sidecar mode, rewrite git remote from local bare-repo path
+        # to git://localhost:9418/ so agents push/pull over the network
+        # instead of needing a local repos-vol mount.
+        if os.environ.get("AGENT_SIDECAR_MODE"):
+            self._rewrite_remote_to_daemon(agent_root, repo_names)
 
         logger.info(
             "Created clone for %s (%s): %s (repos: %s)",
             agent_id, role, agent_root, repo_names,
         )
         return agent_root
-
-    def _finish_agent_clone(
-        self,
-        agent_root: str,
-        agent_id: str,
-        role: str,
-        repo_names: list[str],
-        template: str,
-    ) -> None:
-        """Apply authoritative per-agent configuration to a clone."""
-        previous_repos = self._agent_repos.get(agent_id)
-        self._agent_repos[agent_id] = repo_names
-        try:
-            self._inject_claude_commands(
-                agent_root, role, agent_id, template,
-            )
-
-            for rname in repo_names:
-                self._update_repo_access(rname, agent_id)
-
-            self._link_shared_contracts(agent_root)
-
-            if os.environ.get("AGENT_SIDECAR_MODE"):
-                self._rewrite_remote_to_daemon(agent_root, repo_names)
-        except Exception:
-            self._clones.pop(agent_id, None)
-            if previous_repos is None:
-                self._agent_repos.pop(agent_id, None)
-            else:
-                self._agent_repos[agent_id] = previous_repos
-            raise
-
-        self._clones[agent_id] = agent_root
 
     def _setup_clone_identity(
         self, clone_path: str, agent_id: str, role: str,
@@ -975,7 +939,7 @@ class WorkspaceManager:
             return [root_dir]
         return []
 
-    def ensure_all_pushed(self) -> bool:
+    def ensure_all_pushed(self) -> None:
         """Push unpushed agent commits to their bare repos.
 
         For each agent clone, checks every sub-repo for local commits
@@ -984,13 +948,7 @@ class WorkspaceManager:
 
         This keeps the bare repos as the single source of truth so that
         ``clone_for_acceptance`` always produces complete code without
-        needing post-merge fallbacks. Content conflicts fail closed;
-        they are never auto-resolved by selecting one agent's version.
-
-        Returns:
-            ``bool``:
-                True when every pending commit was pushed or no push was
-                needed, False when any repo could not be integrated.
+        needing post-merge fallbacks.
         """
         logger.info(
             "[EnsurePush] Start: %d clones, delivery_repos=%s",
@@ -999,10 +957,9 @@ class WorkspaceManager:
         )
         if not self._clones:
             logger.info("[EnsurePush] No clones, skipping")
-            return True
+            return
 
         pushed = 0
-        failed = False
         for agent_id, clone_root in self._clones.items():
             # Only push repos that this agent was assigned to.
             # Agents can clone/modify any repo in their workspace,
@@ -1109,23 +1066,42 @@ class WorkspaceManager:
                                 cwd=repo_dir,
                                 capture_output=True, timeout=10,
                             )
-                            failed = True
-                            logger.error(
-                                "[EnsurePush] %s/%s has a content "
-                                "conflict; refusing automatic merge: %s",
-                                agent_id[:12], repo_name,
-                                rebase.stderr.strip()[:200],
+                            # Merge with -X ours: auto-resolve all
+                            # conflicts in favour of THIS agent's
+                            # version.  Guarantees the merge always
+                            # succeeds (no leftover MERGING state).
+                            merge = subprocess.run(
+                                ["git", "pull", "--no-rebase",
+                                 "--no-edit", "-X", "ours",
+                                 "origin", "main",
+                                 "--allow-unrelated-histories"],
+                                cwd=repo_dir,
+                                capture_output=True, text=True,
+                                timeout=30,
                             )
-                            break
+                            if merge.returncode != 0:
+                                # Even -X ours failed (e.g. unrelated
+                                # histories edge case).  Abort merge
+                                # to clean up MERGING state so next
+                                # attempt starts fresh.
+                                subprocess.run(
+                                    ["git", "merge", "--abort"],
+                                    cwd=repo_dir,
+                                    capture_output=True, timeout=10,
+                                )
+                                logger.warning(
+                                    "[EnsurePush] %s/%s merge -X ours "
+                                    "failed: %s",
+                                    agent_id[:12], repo_name,
+                                    merge.stderr.strip()[:200],
+                                )
                     else:
-                        failed = True
                         logger.warning(
                             "[EnsurePush] %s/%s failed after 3 "
                             "attempts",
                             agent_id[:12], repo_name,
                         )
                 except Exception as exc:
-                    failed = True
                     logger.warning(
                         "[EnsurePush] %s error: %s",
                         agent_id[:12], exc,
@@ -1136,7 +1112,6 @@ class WorkspaceManager:
                 "[EnsurePush] Pushed %d repo(s) from %d agent(s)",
                 pushed, len(self._clones),
             )
-        return not failed
 
     def _fix_remote_url(self, repo_dir: str, repo_name: str) -> None:
         """Ensure origin remote points to the correct bare repo.
@@ -1521,24 +1496,28 @@ class WorkspaceManager:
         # so shared-readonly-guard's `if [ "$ROLE" = "code-backend" ]` check
         # matches. Fall back to `role` for legacy paths where template is
         # empty (but read-only guard then defaults to deny-for-all).
-        settings_dir = os.path.join(clone_path, ".claude")
-        settings_path = os.path.join(
-            settings_dir, "settings.local.json",
-        )
         if os.environ.get("HIVECORE_PEER_PUSH", "1") != "0":
-            os.makedirs(settings_dir, exist_ok=True)
-            settings = _build_peer_comm_settings(
-                agent_id=agent_id,
-                agent_role=template or role,
-            )
-            with open(settings_path, "w", encoding="utf-8") as _f:
-                json.dump(settings, _f, indent=2, ensure_ascii=False)
-            logger.debug(
-                "[peer-comm] wrote %s (agent_id=%s role=%s)",
-                settings_path, agent_id, role,
-            )
-        elif os.path.isfile(settings_path):
-            os.remove(settings_path)
+            try:
+                settings_dir = os.path.join(clone_path, ".claude")
+                os.makedirs(settings_dir, exist_ok=True)
+                settings = _build_peer_comm_settings(
+                    agent_id=agent_id,
+                    agent_role=template or role,
+                )
+                settings_path = os.path.join(
+                    settings_dir, "settings.local.json",
+                )
+                with open(settings_path, "w", encoding="utf-8") as _f:
+                    json.dump(settings, _f, indent=2, ensure_ascii=False)
+                logger.debug(
+                    "[peer-comm] wrote %s (agent_id=%s role=%s)",
+                    settings_path, agent_id, role,
+                )
+            except Exception as _exc:
+                logger.warning(
+                    "[peer-comm] failed to write settings.local.json: %s",
+                    _exc,
+                )
 
         # .claude/skills/ — lifecycle skills injected per role
         all_skills = {

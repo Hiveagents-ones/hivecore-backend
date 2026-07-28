@@ -17,15 +17,11 @@ PLAN_GRANULARITY = {
 PLAN_GUIDANCE = """\
 你是前端项目的主要构建者。规划时注意：
 - 你的子任务应从项目初始化开始（框架、构建工具、目录结构、路由）
-- 路由规划必须包含 catch-all(404) 路由；受保护路由要规划未认证时
-  重定向到登录页的行为
 - 如果有设计师 Agent 共享仓库，你先完成组件结构和业务逻辑，
   设计师后续在你的代码上优化样式
 - 保持组件文件职责单一，方便其他人修改
 - dependencies_on_others: 如果需要后端 API，声明非阻塞依赖（blocking=false），
   先用 mock 数据开发
-- startup manifest 中每个 service 的 cwd 必须是相对 runner 工作区的
-  非空路径；禁止 /workspace 绝对路径和包含 `..` 的路径
 
 ## 容器环境约束
 
@@ -47,7 +43,6 @@ from ._base import (
     SECTION_REFLECTION,
     SECTION_SERVICE_MGMT,
     SECTION_WORKFLOW,
-    STARTUP_MANIFEST_CWD_GATE,
 )
 
 # Subtask completion gate (see _base.COMPLETION_GATE). Frontend build
@@ -57,7 +52,8 @@ from ._base import (
 # under the 120s ceiling (a full `vite build` can blow past it). When
 # no server is up yet, fall back to a one-shot production build so a
 # broken build still trips the gate.
-COMPLETION_GATE = STARTUP_MANIFEST_CWD_GATE + r"""
+COMPLETION_GATE = r"""
+set -u
 echo "[completion-gate:code-frontend] start (port=${MY_SERVICE_PORT:-unset})"
 PORT="${MY_SERVICE_PORT:-}"
 if [ -n "$PORT" ]; then
@@ -135,46 +131,6 @@ CLAUDE_MD = """\
 - `npm run build` 零错误
 - 开发服务器启动后页面可访问
 - 核心功能可操作（增删改查/导航/表单提交）
-- 任何未匹配路径渲染 404 页，不得白屏（见下节硬性规则）
-- 页面引用的资源路径（含回退占位）全部可加载，无 404
-  （见「资源回退健壮性」硬性规则）
-
-## 路由健壮性（硬性规则）
-
-验收会实际访问未在需求中列出的路径，以下规则**无条件适用**：
-
-1. **catch-all(404) 路由必须存在**：SPA/多页路由的路由表必须包含
-   catch-all 路由（如 `path="*"`），任何未匹配路径必须渲染友好的
-   404 页面（含返回首页入口），**严禁白屏或空组件**。
-2. **受保护路由未认证必须重定向**：需要认证才能访问的路由，
-   在未认证状态下访问时必须重定向到登录页，
-   不得渲染空白页面或抛出未捕获错误。
-3. **子区域惯例登录路径必须可达**：若项目存在需要独立登录的子区域
-   （如独立的管理后台），其惯例登录路径（子区域根路径 + `/login`）
-   必须可达——直接渲染该子区域的登录页，或重定向到实际登录页。
-
-自检（deliver 前）：用 curl / Playwright 访问一个随机不存在的路径、
-各受保护路由、各子区域的惯例登录路径，确认渲染的是 404 页/登录页
-而非白屏。
-
-## 资源回退健壮性（硬性规则）
-
-验收会实际检查条目视图中每张图片等资源是否真的能加载，以下规则**无条件适用**：
-
-1. **必须渲染记录的真实资源字段**：条目视图（列表 / 卡片 / 详情等）
-   必须把记录自带的资源字段（如图片 URL）完整传递并渲染，
-   **禁止**因字段缺失而静默回退到**不存在的文件路径**
-   （如硬编码一个从未创建过的占位图路径——渲染出来就是 404 裂图）。
-2. **回退占位资源必须真实存在**：确需回退占位时，占位资源必须真实可加载——
-   用内联 SVG（data URI 或组件内嵌），或确认存在于 `public/` 的静态文件。
-   引用任何静态占位路径前，先确认该文件已落盘。
-3. **数据链中资源字段不得丢失**：API 响应 → 状态管理 → 组件 props 的
-   传递链上，资源字段必须逐层透传，不得在中间层被剪掉、改名或吞掉——
-   字段在链路上丢了，组件只能走回退，问题被静默掩盖。
-
-自检（deliver 前）：用 curl / 浏览器逐一访问页面引用的资源路径
-（含所有回退占位路径），确认全部可加载；任何 404 都必须修复——
-补齐真实文件或改为内联 SVG，**严禁带着裂图交付**。
 
 {network}
 {service_mgmt}

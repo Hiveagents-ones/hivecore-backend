@@ -1,48 +1,14 @@
 """v115-2: Task retry backoff + prior_failures field."""
 import inspect
-from types import SimpleNamespace
-
-import pytest
 
 from orchestration import container_orchestrator as co
 
 
 def test_v115_retry_constants_defined():
     assert hasattr(co, "_V115_RETRY_BACKOFF")
-    assert co._V115_RETRY_BACKOFF == [0, 0]
+    assert co._V115_RETRY_BACKOFF == [60, 120]
     assert hasattr(co, "_V115_MAX_RETRIES")
     assert co._V115_MAX_RETRIES == 2
-
-
-@pytest.mark.asyncio
-async def test_v115_redispatch_reports_whether_push_succeeded():
-    orchestrator = object.__new__(co.ContainerOrchestrator)
-    orchestrator._agent_instances = {
-        "agent-a": SimpleNamespace(url="http://agent-a"),
-    }
-    orchestrator._task_dispatch_cache = {
-        ("agent-a", "task-1"): {"task_id": "task-1", "status": "failed"},
-    }
-
-    async def _push_success(_url, _tasks):
-        return {"ok": True}
-
-    orchestrator.executor = SimpleNamespace(
-        push_tasks_to_agent=_push_success,
-    )
-    assert await orchestrator._redispatch_task_v115(
-        "agent-a", "task-1",
-    ) is True
-
-    async def _push_failure(_url, _tasks):
-        return None
-
-    orchestrator.executor = SimpleNamespace(
-        push_tasks_to_agent=_push_failure,
-    )
-    assert await orchestrator._redispatch_task_v115(
-        "agent-a", "task-1",
-    ) is False
 
 
 def test_v115_retry_handler_source():

@@ -85,12 +85,10 @@ AGENT_SRC=""
 # whose ../deploy points at main branch but we want feat-branch agent files.
 if [ -n "${PUSH_AGENT_SRC:-}" ] && [ -d "$PUSH_AGENT_SRC/agent_server" ]; then
     AGENT_SRC="$PUSH_AGENT_SRC"
-elif [ -d "../hive_runtime/agent/agent_server" ]; then
-    AGENT_SRC="../hive_runtime/agent"
-elif [ -d "../deploy/agent/agent_server" ]; then
-    AGENT_SRC="../deploy/agent"
 elif [ -d deploy/agent/agent_server ]; then
     AGENT_SRC="deploy/agent"
+elif [ -d "../deploy/agent/agent_server" ]; then
+    AGENT_SRC="../deploy/agent"
 elif [ -d "$BUILD_CTX/deploy/agent/agent_server" ]; then
     AGENT_SRC="$BUILD_CTX/deploy/agent"
 fi
@@ -100,8 +98,6 @@ if [ -n "$AGENT_SRC" ]; then
     cp -r "$AGENT_SRC/peer_comm"     "$TMP_DIR/agent/"
     cp -r "$AGENT_SRC/mcp_manager"   "$TMP_DIR/agent/"
     cp -r "$AGENT_SRC/reflection"    "$TMP_DIR/agent/"
-    # user-gate MCP server (P3) — silent skip on older deploy repos
-    [ -d "$AGENT_SRC/user_gate" ] && cp -r "$AGENT_SRC/user_gate" "$TMP_DIR/agent/"
     cp    "$AGENT_SRC/claude_runner.py" "$TMP_DIR/agent/"
     [ -f "$AGENT_SRC/a2a_serve.py" ] && cp "$AGENT_SRC/a2a_serve.py" "$TMP_DIR/agent/"
     # Agent start.sh (contains CODE_BUNDLE_URL hot update + sidecar support)
@@ -268,7 +264,6 @@ mkdir -p "$TMP_DIR/orchestrator/agent-config/hooks"
 
 AGENT_CFG_SRC=""
 for cand in \
-    "../hive_runtime/orchestrator/agent-config" \
     "../deploy/orchestrator/agent-config" \
     "deploy/orchestrator/agent-config"
 do

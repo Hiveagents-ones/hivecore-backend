@@ -6,7 +6,6 @@ from rest_framework.routers import DefaultRouter
 from .views import (
     ExecutionRoundViewSet,
     ExecutionArtifactViewSet,
-    ScheduledRoundViewSet,
     AgentSelectionDecisionViewSet,
     ProjectExecuteView,
     ActiveExecutionsView,
@@ -17,8 +16,6 @@ from .views import (
     InfoGatherCallbackView,
     OrchestratorCallbackView,
     ExecutionTopologyView,
-    MarkWaitingUserView,
-    SaveContinuationKeyView,
 )
 from .preview_views import (
     PreviewStatusView,
@@ -35,16 +32,12 @@ router = DefaultRouter()
 router.register(r'rounds', ExecutionRoundViewSet, basename='execution-round')
 router.register(r'artifacts', ExecutionArtifactViewSet, basename='execution-artifact')
 router.register(r'selections', AgentSelectionDecisionViewSet, basename='agent-selection')
-router.register(r'scheduled-rounds', ScheduledRoundViewSet, basename='scheduled-round')
 
 urlpatterns = [
     path('', include(router.urls)),
     path('active/', ActiveExecutionsView.as_view(), name='execution-active'),
     # Topology endpoint for monitoring flow diagram
     path('rounds/<uuid:pk>/topology/', ExecutionTopologyView.as_view(), name='execution-topology'),
-    # Internal callback: orchestrator marks a round waiting for user input (P3)
-    path('rounds/<uuid:pk>/mark-waiting-user/', MarkWaitingUserView.as_view(), name='mark-waiting-user'),
-    path('rounds/<uuid:pk>/save-continuation/', SaveContinuationKeyView.as_view(), name='save-continuation'),
     # Internal callback for async tool execution
     path('tool-callback/', ToolCallbackView.as_view(), name='tool-callback'),
     # Internal callback for ECS container ready notification

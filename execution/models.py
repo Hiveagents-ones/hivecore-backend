@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 """Execution models for tracking project execution state."""
-import hashlib
 import uuid
 from decimal import Decimal
 
 from django.conf import settings
-from django.db import models, transaction
+from django.db import models
 from django.utils import timezone
 
 from tenants.mixins import TenantModelMixin
@@ -21,12 +20,10 @@ class ExecutionRound(TenantModelMixin):
     STATUS_CHOICES = [
         ('pending', 'Pending'),
         ('running', 'Running'),
-        ('waiting_user', 'Waiting for User'),
         ('completed', 'Completed'),
         ('failed', 'Failed'),
         ('cancelled', 'Cancelled'),
     ]
-    TERMINAL_STATUSES = ('completed', 'failed', 'cancelled')
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     project = models.ForeignKey(
@@ -173,191 +170,26 @@ class ExecutionRound(TenantModelMixin):
         self.status = 'running'
         self.started_at = timezone.now()
         self.save(update_fields=['status', 'started_at', 'updated_at'])
-        self._sync_project_snapshot()
 
     def complete(self, summary=''):
-        """Mark a non-terminal round as completed exactly once."""
-        with transaction.atomic():
-            current = type(self).objects.select_for_update().get(pk=self.pk)
-            if current.status in self.TERMINAL_STATUSES:
-                self.refresh_from_db()
-                return False
-            current.status = 'completed'
-            current.completed_at = timezone.now()
-            current.summary = summary
-            current.save(update_fields=[
-                'status', 'completed_at', 'summary', 'updated_at',
-            ])
-        self.refresh_from_db()
-        self._sync_project_snapshot()
-        self._queue_status_sms('已交付')
-        return True
+        """Mark the round as completed."""
+        self.status = 'completed'
+        self.completed_at = timezone.now()
+        self.summary = summary
+        self.save(update_fields=['status', 'completed_at', 'summary', 'updated_at'])
 
     def fail(self, error_message):
-        """Mark a non-terminal round as failed exactly once."""
-        with transaction.atomic():
-            current = type(self).objects.select_for_update().get(pk=self.pk)
-            if current.status in self.TERMINAL_STATUSES:
-                self.refresh_from_db()
-                return False
-            current.status = 'failed'
-            current.completed_at = timezone.now()
-            current.error_message = error_message
-            current.save(update_fields=[
-                'status', 'completed_at', 'error_message', 'updated_at',
-            ])
-        self.refresh_from_db()
-        self._sync_project_snapshot()
-        self._queue_status_sms('执行失败')
-        return True
+        """Mark the round as failed."""
+        self.status = 'failed'
+        self.completed_at = timezone.now()
+        self.error_message = error_message
+        self.save(update_fields=['status', 'completed_at', 'error_message', 'updated_at'])
 
     def cancel(self):
-        """Cancel without overwriting another terminal state."""
-        with transaction.atomic():
-            current = type(self).objects.select_for_update().get(pk=self.pk)
-            if current.status in self.TERMINAL_STATUSES:
-                self.refresh_from_db()
-                return False
-            current.status = 'cancelled'
-            current.completed_at = timezone.now()
-            current.execution_phase = 'cancelled'
-            update_fields = [
-                'status', 'completed_at', 'execution_phase', 'updated_at',
-            ]
-            ctx = dict(current.ecs_context or {})
-            if ctx.pop('user_gate', None) is not None:
-                current.ecs_context = ctx
-                update_fields.append('ecs_context')
-            current.save(update_fields=update_fields)
-        self.refresh_from_db()
-        self._sync_project_snapshot()
-        return True
-
-    def mark_waiting_user(self, gate: dict | None = None):
-        """Mark the round as waiting for a user decision (P3 user-gate).
-
-        Set when an agent invokes the ``request_confirmation`` MCP tool and
-        the orchestrator detects the blocked task.  Billing continues while
-        the round waits; a periodic sweeper fails it out if the user never
-        replies (see ``orchestration.tasks.check_stale_executions``).
-
-        Args:
-            gate (`dict | None`, optional):
-                Confirmation-request metadata (``question`` / ``agent_id`` /
-                ``task_id`` / ``request_id``). Persisted under
-                ``ecs_context['user_gate']`` so a page reload can re-hydrate
-                the confirmation card (the SSE event alone is ephemeral).
-        """
-        was_waiting = self.status == 'waiting_user'
-        self.status = 'waiting_user'
-        update_fields = ['status', 'updated_at']
-        if gate:
-            ctx = dict(self.ecs_context or {})
-            question = str(gate.get('question', ''))[:2000]
-            question_digest = str(gate.get('question_digest', '')).strip()
-            if not question_digest:
-                question_digest = hashlib.sha256(
-                    question.encode('utf-8')
-                ).hexdigest()
-            ctx['user_gate'] = {
-                'execution_round_id': str(self.id),
-                'scope': str(gate.get('scope', 'task_runtime'))[:64],
-                'state': 'pending',
-                'question': question,
-                'question_digest': question_digest,
-                'agent_id': str(gate.get('agent_id', ''))[:100],
-                'task_id': str(gate.get('task_id', ''))[:100],
-                'request_id': str(gate.get('request_id', ''))[:100],
-                'requested_at': timezone.now().isoformat(),
-            }
-            self.ecs_context = ctx
-            update_fields.append('ecs_context')
-        self.save(update_fields=update_fields)
-        self._sync_project_snapshot()
-        if not was_waiting:
-            self._queue_status_sms('等待您确认')
-
-    def _sync_project_snapshot(self):
-        """Mirror this round's status into ``Project.execution_snapshot``.
-
-        The project list serializer reads ``execution_snapshot`` straight
-        from the DB, and before this hook only the delivery pipeline ever
-        wrote it — so list-level states (waiting_user badges in particular)
-        were invisible. Merge-updates the ``status`` / ``round_number`` keys
-        and preserves everything else. Best-effort: never raises.
-        """
-        try:
-            from api.models import Project
-            project = Project.objects.filter(id=self.project_id).first()
-            if project is None:
-                return
-            snapshot = dict(project.execution_snapshot or {})
-            snapshot['status'] = self.status
-            snapshot['round_number'] = self.round_number
-            Project.objects.filter(id=self.project_id).update(
-                execution_snapshot=snapshot,
-            )
-        except Exception:
-            import logging
-            logging.getLogger(__name__).exception(
-                'execution_snapshot sync failed for round=%s', self.id,
-            )
-
-    def _queue_status_sms(self, status_text):
-        """Best-effort SMS notify on state transitions (P3 offline notify).
-
-        Never raises — notification failure must not break the round
-        state machine. Delivery is delegated to
-        :func:`observability.sms_notify.queue_round_status_sms`, which
-        no-ops when Tencent SMS is not configured (tests/dev).
-        """
-        try:
-            from observability.sms_notify import queue_round_status_sms
-            queue_round_status_sms(self, status_text)
-        except Exception:
-            import logging
-            logging.getLogger(__name__).exception(
-                'status SMS queue failed for round=%s', self.id,
-            )
-
-    def resume_from_waiting(self):
-        """Resume a waiting_user round back to running after a user reply.
-
-        Called by the ``user_gate_reply`` action once the answer has been
-        published to the execution channel; the agent's board loop is woken
-        by the orchestrator forwarding the reply to the sidecar.
-        """
-        self.status = 'running'
-        update_fields = ['status', 'updated_at']
-        ctx = dict(self.ecs_context or {})
-        if ctx.pop('user_gate', None) is not None:
-            self.ecs_context = ctx
-            update_fields.append('ecs_context')
-        self.save(update_fields=update_fields)
-        self._sync_project_snapshot()
-
-    def record_user_gate_reply(self, answer: str) -> dict:
-        """Persist one immutable reply for the current active user gate.
-
-        The caller is responsible for holding the row lock and verifying the
-        request identity.  Keeping the history in ``ecs_context`` avoids a
-        migration while preserving evidence for acceptance.
-        """
-        ctx = dict(self.ecs_context or {})
-        gate = dict(ctx.get('user_gate') or {})
-        entry = {
-            **gate,
-            'event': 'replied',
-            'state': 'approved' if answer == 'yes' else 'rejected',
-            'answer': answer,
-            'replied_at': timezone.now().isoformat(),
-        }
-        history = list(ctx.get('user_gate_history') or [])
-        history.append(entry)
-        ctx['user_gate_history'] = history
-        self.ecs_context = ctx
-        self.save(update_fields=['ecs_context', 'updated_at'])
-        return entry
+        """Mark the round as cancelled."""
+        self.status = 'cancelled'
+        self.completed_at = timezone.now()
+        self.save(update_fields=['status', 'completed_at', 'updated_at'])
 
     def update_stats(self, tokens=0, cost=0, llm_calls=0):
         """Update aggregated stats."""
@@ -960,8 +792,7 @@ class PreviewSession(TenantModelMixin):
 
     Attributes:
         execution_round: The execution round this preview belongs to
-        status: Current preview status
-            (pending/building/running/stopping/stopped/error)
+        status: Current preview status (pending/building/running/stopped/error)
         preview_type: Type of preview (static/frontend/backend/fullstack)
         preview_config: AI-generated configuration for the preview
         container_ip: Public IP of the ECS container
@@ -974,7 +805,6 @@ class PreviewSession(TenantModelMixin):
         ('pending', 'Pending'),
         ('building', 'Building'),
         ('running', 'Running'),
-        ('stopping', 'Stopping'),
         ('stopped', 'Stopped'),
         ('error', 'Error'),
     ]
@@ -1087,11 +917,7 @@ class PreviewSession(TenantModelMixin):
         Returns:
             Wildcard subdomain URL, or empty string if not ready.
         """
-        if (
-            self.status == "running"
-            and self.round_prefix
-            and not self.is_expired
-        ):
+        if self.status == "running" and self.round_prefix:
             from django.conf import settings
             domain = getattr(settings, "PREVIEW_DOMAIN", "ones.yisuitec.com")
             return f"https://p{self.round_prefix}.{domain}/"
@@ -1131,7 +957,7 @@ class PreviewSession(TenantModelMixin):
     @property
     def is_expired(self) -> bool:
         """Check if preview session has expired."""
-        return timezone.now() >= self.expires_at
+        return timezone.now() > self.expires_at
 
     def extend_expiry(self, hours: int = 24):
         """Extend preview expiry time.
@@ -1140,9 +966,7 @@ class PreviewSession(TenantModelMixin):
             hours: Number of hours to extend (default 24)
         """
         from datetime import timedelta
-        now = timezone.now()
-        base = max(now, self.expires_at)
-        self.expires_at = base + timedelta(hours=hours)
+        self.expires_at = timezone.now() + timedelta(hours=hours)
         self.save(update_fields=['expires_at'])
 
     def mark_building(self):
@@ -2135,109 +1959,3 @@ class PersonaProfile(models.Model):
 
     def __str__(self) -> str:
         return f'{self.persona_id} ({self.name})'
-
-
-class ScheduledRound(TenantModelMixin):
-    """A subscription-style recurring execution schedule for a project.
-
-    Fires a new :class:`ExecutionRound` for its project on a fixed
-    interval.  This is the v1 (interval-based) form of scheduled
-    execution — the ``requirement_template`` is used verbatim as the
-    round's ``requirement_text`` on each firing.  A cron-expression
-    form is intentionally deferred to avoid pulling ``croniter`` into
-    the minimal dependency set.
-
-    Dispatch is driven by the Celery Beat task
-    ``execution.scheduled_rounds.dispatch_scheduled_rounds`` (every 5
-    minutes).  Firing is guarded so scheduled rounds never stack on top
-    of an in-flight round, never fire when the tenant's balance is
-    exhausted, and auto-pause after too many consecutive failures.
-
-    Attributes:
-        project (`api.Project`):
-            The project each fired round belongs to.
-        name (`str`):
-            Human-readable schedule name shown in the UI.
-        requirement_template (`str`):
-            Verbatim requirement text used for every fired round.
-        options (`dict`):
-            Passed through to ``ExecutionRound.options``.  The
-            dispatcher merges platform defaults under any keys set
-            here, so an empty dict yields the standard option set.
-        interval_minutes (`int`):
-            Minimum spacing between fired rounds, in minutes.
-        enabled (`bool`):
-            Whether the schedule is active.  Auto-set to False when
-            ``consecutive_failures`` reaches ``max_consecutive_failures``.
-        next_run_at (`datetime`):
-            Earliest time the next round may fire.  Advanced by
-            ``interval_minutes`` after every dispatch decision.
-        last_round_id (`str`):
-            UUID (as string) of the most recently fired ExecutionRound;
-            used to reconcile the previous round's outcome into
-            ``consecutive_failures``.
-        consecutive_failures (`int`):
-            Count of consecutively-failed fired rounds.  Reset to 0 on
-            a completed round.
-        max_consecutive_failures (`int`):
-            Threshold at which the schedule auto-pauses.
-        bundle_version (`str`):
-            Optional ``BundleRelease.version`` pin for fired rounds.
-            Empty string uses the current production bundle.
-    """
-
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    project = models.ForeignKey(
-        'api.Project',
-        on_delete=models.CASCADE,
-        related_name='scheduled_rounds',
-    )
-
-    name = models.CharField(max_length=200)
-    requirement_template = models.TextField(
-        help_text='Verbatim requirement_text used for every fired round',
-    )
-    options = models.JSONField(
-        default=dict,
-        help_text='Passed through to ExecutionRound.options; dispatcher '
-                  'merges platform defaults under these keys',
-    )
-
-    interval_minutes = models.PositiveIntegerField(
-        help_text='Minimum spacing between fired rounds, in minutes',
-    )
-    enabled = models.BooleanField(default=True)
-    next_run_at = models.DateTimeField(
-        db_index=True,
-        help_text='Earliest time the next round may fire',
-    )
-
-    last_round_id = models.CharField(
-        max_length=255, blank=True, default='',
-        help_text='UUID of the most recently fired ExecutionRound',
-    )
-    consecutive_failures = models.PositiveIntegerField(default=0)
-    max_consecutive_failures = models.PositiveIntegerField(
-        default=3,
-        help_text='Auto-pause (enabled=False) once reached',
-    )
-
-    bundle_version = models.CharField(
-        max_length=64, blank=True, default='',
-        help_text='Optional BundleRelease.version pin for fired rounds '
-                  '(empty = current production)',
-    )
-
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        ordering = ['-created_at']
-        indexes = [
-            models.Index(fields=['enabled', 'next_run_at']),
-            models.Index(fields=['project']),
-        ]
-
-    def __str__(self) -> str:
-        state = 'on' if self.enabled else 'off'
-        return f'ScheduledRound<{self.name}> [{state}] every {self.interval_minutes}m'

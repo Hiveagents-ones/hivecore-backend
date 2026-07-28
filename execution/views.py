@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
 """Views for execution app."""
-import hashlib
 import logging
 from decimal import Decimal
 
 from django.conf import settings
 from django.shortcuts import get_object_or_404
-from django.db import models, transaction
+from django.db import models
 
 from core._exceptions import BusinessError
 
@@ -44,7 +43,6 @@ from .models import (
     ExecutionArtifact,
     ExecutionLog,
     ExecutionProgress,
-    ScheduledRound,
 )
 from .serializers import (
     ExecutionRoundListSerializer,
@@ -56,25 +54,7 @@ from .serializers import (
     ExecutionArtifactDetailSerializer,
     ExecutionLogSerializer,
     ExecutionProgressSerializer,
-    ScheduledRoundSerializer,
-    round_usage_records,
 )
-
-
-def _normalize_user_gate_answer(answer) -> str:
-    """Normalize confirmation answers for the gate state machine."""
-    text = str(answer).strip()
-    if text.lower() in {
-        'yes', 'true', 'y', '1', 'confirm', 'approve', 'approved', 'ok',
-        '同意', '是', '确认', '好',
-    }:
-        return 'yes'
-    if text.lower() in {
-        'no', 'false', 'n', '0', 'reject', 'rejected', 'deny', 'cancel',
-        '拒绝', '否', '取消', '不',
-    }:
-        return 'no'
-    return text or 'no'
 
 
 def _read_patch_text(oss_key: str) -> str:
@@ -127,9 +107,9 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         whose ``span_id`` is scoped to this round (prefix
         ``round_{round_id}_``, covering both the per-agent
         ``_agent_`` records from A5 and the pre-existing chunk-billing
-        ``_chunk_`` records). Unscoped legacy records are excluded because
-        they cannot be assigned safely when project rounds overlap. Records
-        with ``agent_name ==
+        ``_chunk_`` records). Falls back to all of the project's usage
+        records when no round-scoped span exists yet (e.g. legacy rounds
+        recorded before A5 landed). Records with ``agent_name ==
         "ClaudeCode (chunk)"`` (no per-agent attribution) are folded into
         a synthetic ``"团队共用"`` bucket.
 
@@ -145,12 +125,17 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
                 "cost"}], "round_total_cost"}``, where ``cost`` and
                 ``round_total_cost`` are denominated in CNY (¥), matching
                 ``UsageRecord.cost_usd`` / ``ExecutionRound.total_cost_usd``.
-                A non-zero stored round total is authoritative; otherwise the
-                total falls back to the scoped records above.
         """
         er = self.get_object()
 
-        records = round_usage_records(er)
+        span_prefix = f"round_{er.id}_"
+        records = UsageRecord.objects.filter(
+            tenant_id=er.tenant_id, span_id__startswith=span_prefix,
+        )
+        if not records.exists():
+            records = UsageRecord.objects.filter(
+                tenant_id=er.tenant_id, project_id=er.project_id,
+            )
 
         agg = {}
         for r in records:
@@ -168,15 +153,9 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
             for v in agg.values()
         ]
 
-        round_total_cost = er.total_cost_usd
-        if not round_total_cost:
-            round_total_cost = records.aggregate(
-                total_cost=Sum("cost_usd"),
-            )["total_cost"] or 0
-
         return Response({
             "agents": agents,
-            "round_total_cost": float(round_total_cost),
+            "round_total_cost": float(er.total_cost_usd or 0),
         })
 
     def get_queryset(self):
@@ -200,14 +179,15 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         """
         round_obj = self.get_object()
 
-        # Only explicit round spans are safe when rounds overlap. Legacy
-        # unscoped rows cannot be attributed by timestamp without leaking
-        # concurrent usage, so an empty queryset intentionally aggregates to
-        # zero.
-        usage_stats = round_usage_records(round_obj).aggregate(
+        # Get usage stats from observability
+        usage_stats = UsageRecord.objects.filter(
+            tenant=round_obj.tenant,
+            # Match by time range if no direct FK
+            timestamp__gte=round_obj.started_at,
+        ).aggregate(
             total_tokens=Sum('total_tokens'),
             total_cost=Sum('cost_usd'),
-        )
+        ) if round_obj.started_at else {'total_tokens': 0, 'total_cost': 0}
 
         # Get progress if exists
         progress_data = None
@@ -243,14 +223,8 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         """
         round_obj = self.get_object()
 
-        if round_obj.status not in ['pending', 'running', 'waiting_user']:
+        if round_obj.status not in ['pending', 'running']:
             raise BusinessError(4070003, params={"current_status": round_obj.status})
-
-        if not round_obj.cancel():
-            raise BusinessError(
-                4070003,
-                params={"current_status": round_obj.status},
-            )
 
         # Cancel Celery task if running
         if round_obj.celery_task_id:
@@ -260,38 +234,7 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
             except Exception:
                 pass  # Best effort cancellation
 
-        # Converge the DB polling fallback and Redis/Centrifugo stream to the
-        # same terminal state. Otherwise the execution page can keep showing
-        # stale retry agents as running after the ECI has been deleted.
-        try:
-            from .models import ExecutionProgress
-            from .tasks import _publish_progress, _publish_status_change
-
-            progress, _ = ExecutionProgress.objects.get_or_create(
-                execution_round=round_obj,
-            )
-            progress.current_phase = 'cancelled'
-            progress.current_agent = ''
-            progress.current_task = ''
-            progress.last_event = 'execution_cancelled'
-            progress.last_event_data = {'status': 'cancelled'}
-            progress.save(update_fields=[
-                'current_phase', 'current_agent', 'current_task',
-                'last_event', 'last_event_data', 'updated_at',
-            ])
-            _publish_progress(
-                round_obj, 'cancelled', 'Execution cancelled',
-                progress.progress_percent,
-            )
-            _publish_status_change(
-                round_obj, 'cancelled', 'Execution cancelled',
-            )
-        except Exception as exc:
-            logger.warning(
-                "Failed to publish converged cancellation state for %s: %s",
-                round_obj.id,
-                exc,
-            )
+        round_obj.cancel()
 
         # Stop ECS container to avoid resource leak
         ecs_context = round_obj.ecs_context
@@ -347,122 +290,6 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
             'user_acceptance': round_obj.user_acceptance,
             'user_feedback': round_obj.user_feedback,
             'user_accepted_at': round_obj.user_accepted_at.isoformat(),
-        })
-
-    @extend_schema(tags=["执行"], summary="用户介入回复")
-    @action(detail=True, methods=['post'], url_path='user-gate-reply')
-    def user_gate_reply(self, request, pk=None):
-        """Answer an agent's ``request_confirmation`` user-gate (P3).
-
-        POST /api/v1/execution/rounds/{id}/user-gate-reply/
-        {
-            "answer": "yes" | "no" | <free text>,
-            "request_id": "<the gate request id>",   # required
-            "agent_id": "<agent that asked>",         # optional
-            "task_id": "<blocked task id>"            # optional
-        }
-
-        Publishes the answer to the round's execution channel (which the
-        orchestrator's ``_user_gate_watcher`` consumes and forwards to the
-        sidecar), then resumes the round from ``waiting_user`` to
-        ``running``.
-        """
-        answer = request.data.get('answer')
-        if answer is None:
-            raise BusinessError(4990004, params={"field": "answer"})
-
-        request_id = str(request.data.get('request_id', '')).strip()
-        round_snapshot = self.get_object()
-        if not request_id and round_snapshot.status != 'waiting_user':
-            raise BusinessError(
-                4070003,
-                params={'current_status': round_snapshot.status},
-            )
-        if not request_id:
-            return Response(
-                {'error': 'request_id is required'},
-                status=status.HTTP_409_CONFLICT,
-            )
-        answer_str = _normalize_user_gate_answer(answer)
-        publish_data = None
-        with transaction.atomic():
-            # Source: execution/models.py:205 mark_waiting_user stores the
-            # active slot; this lock makes the compare-and-set transition
-            # atomic across concurrent replies and mark callbacks.
-            round_obj = ExecutionRound.objects.select_for_update().get(
-                id=round_snapshot.id,
-            )
-            ctx = dict(round_obj.ecs_context or {})
-            gate = dict(ctx.get('user_gate') or {})
-            history = list(ctx.get('user_gate_history') or [])
-            prior = next(
-                (
-                    entry for entry in history
-                    if entry.get('request_id') == request_id
-                ),
-                None,
-            )
-            if round_obj.status != 'waiting_user':
-                if prior and prior.get('answer') == answer_str:
-                    return Response({
-                        'id': str(round_obj.id),
-                        'status': round_obj.status,
-                        'request_id': request_id,
-                        'answer': answer_str,
-                        'idempotent': True,
-                    })
-                raise BusinessError(
-                    4070003, params={'current_status': round_obj.status},
-                )
-            if not gate or gate.get('state') != 'pending' or (
-                gate.get('request_id') != request_id
-            ):
-                return Response(
-                    {'error': 'request_id does not match active gate'},
-                    status=status.HTTP_409_CONFLICT,
-                )
-
-            entry = round_obj.record_user_gate_reply(answer_str)
-            publish_data = {
-                'execution_round_id': str(round_obj.id),
-                'agent_id': gate.get('agent_id', ''),
-                'task_id': gate.get('task_id', ''),
-                'request_id': request_id,
-                'answer': answer_str,
-                'question_digest': entry.get('question_digest', ''),
-                'scope': entry.get('scope', 'task_runtime'),
-            }
-            # Runtime gates resume their board. A rejected deterministic
-            # round gate is terminal, so no worker can start afterwards.
-            if (
-                gate.get('scope') == 'round_preflight'
-                and answer_str != 'yes'
-            ):
-                round_obj.fail('用户拒绝了执行前确认')
-                # The immutable rejected entry above is the evidence.  A
-                # terminal round must not retain a contradictory active
-                # ``pending`` slot that a later recovery could mistake for
-                # an actionable confirmation.
-                ctx = dict(round_obj.ecs_context or {})
-                if ctx.pop('user_gate', None) is not None:
-                    round_obj.ecs_context = ctx
-                    round_obj.save(update_fields=['ecs_context', 'updated_at'])
-            else:
-                round_obj.resume_from_waiting()
-
-        from observability.pubsub import publish_event
-        publish_event(
-            tenant_id=str(round_obj.tenant_id or ''),
-            event_type='user_gate_reply',
-            data=publish_data,
-            execution_round_id=str(round_obj.id),
-        )
-
-        return Response({
-            'id': str(round_obj.id),
-            'status': round_obj.status,
-            'request_id': request_id,
-            'answer': answer_str,
         })
 
     @extend_schema(tags=["执行"], summary="轮次 Agent 选择记录")
@@ -813,80 +640,6 @@ class ExecutionArtifactViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSe
             })
 
 
-@extend_schema_view(
-    list=extend_schema(tags=["周期执行"], summary="周期任务列表"),
-    create=extend_schema(tags=["周期执行"], summary="创建周期任务"),
-    retrieve=extend_schema(tags=["周期执行"], summary="周期任务详情"),
-    partial_update=extend_schema(tags=["周期执行"], summary="更新周期任务"),
-    destroy=extend_schema(tags=["周期执行"], summary="删除周期任务"),
-)
-class ScheduledRoundViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
-    """CRUD + pause/resume for recurring execution schedules (P2).
-
-    list:    GET    /api/v1/execution/scheduled-rounds/?project=<id>
-    create:  POST   /api/v1/execution/scheduled-rounds/
-    detail:  GET    /api/v1/execution/scheduled-rounds/{id}/
-    update:  PATCH  /api/v1/execution/scheduled-rounds/{id}/
-    delete:  DELETE /api/v1/execution/scheduled-rounds/{id}/
-    pause:   POST   /api/v1/execution/scheduled-rounds/{id}/pause/
-    resume:  POST   /api/v1/execution/scheduled-rounds/{id}/resume/
-
-    Firing itself is owned by the Celery Beat dispatcher
-    (``execution.scheduled_rounds.dispatch_scheduled_rounds``); this
-    ViewSet only manages the schedule rows. PUT is disabled — partial
-    updates keep dispatch bookkeeping fields intact.
-    """
-
-    queryset = ScheduledRound.objects.all()
-    serializer_class = ScheduledRoundSerializer
-    permission_classes = [IsAuthenticatedOrAPIKey]
-    http_method_names = ['get', 'post', 'patch', 'delete']
-
-    def get_queryset(self):
-        qs = super().get_queryset()
-        project_id = self.request.query_params.get('project')
-        if project_id:
-            qs = qs.filter(project_id=project_id)
-        return qs
-
-    @extend_schema(tags=["周期执行"], summary="暂停周期任务")
-    @action(detail=True, methods=['post'])
-    def pause(self, request, pk=None):
-        """Disable the schedule; in-flight rounds are unaffected."""
-        sched = self.get_object()
-        sched.enabled = False
-        sched.save(update_fields=['enabled', 'updated_at'])
-        return Response(self.get_serializer(sched).data)
-
-    @extend_schema(tags=["周期执行"], summary="恢复周期任务")
-    @action(detail=True, methods=['post'])
-    def resume(self, request, pk=None):
-        """Re-enable the schedule and clear the failure streak.
-
-        ``next_run_at`` is left untouched: a past timestamp simply
-        means the next Beat tick (≤5 min) may fire immediately.
-        """
-        sched = self.get_object()
-        sched.enabled = True
-        sched.consecutive_failures = 0
-        sched.save(update_fields=[
-            'enabled', 'consecutive_failures', 'updated_at',
-        ])
-        return Response(self.get_serializer(sched).data)
-
-    @extend_schema(tags=["周期执行"], summary="周期任务运营场景模板库")
-    @action(detail=False, methods=['get'])
-    def templates(self, request):
-        """Return the curated operational-scenario schedule templates.
-
-        A static, tenant-independent catalogue used by the "从模板创建"
-        flow to prefill the create form. Returned verbatim (no pagination
-        or serializer) — see ``execution.schedule_templates``.
-        """
-        from .schedule_templates import SCHEDULE_TEMPLATES
-        return Response(SCHEDULE_TEMPLATES)
-
-
 @extend_schema(tags=["执行"], summary="启动项目执行", methods=["POST"])
 class ProjectExecuteView(APIView):
     """Start project execution.
@@ -895,54 +648,6 @@ class ProjectExecuteView(APIView):
     """
 
     permission_classes = [IsAuthenticatedOrAPIKey]
-
-    @staticmethod
-    def _structured_requirement_text(project, fallback: str) -> str:
-        """Build execution scope from the rows the worker will activate.
-
-        The browser conversation contains every historical iteration, often
-        including mutually exclusive copy changes.  Once extraction has
-        produced structured requirements, the rows selected by the shared
-        first-round/continuation policy and their
-        delivery standards are the authoritative scope.  The submitted text
-        remains a fallback for conversations without extracted requirements.
-        """
-        if not project.main_conversation_id:
-            return fallback
-
-        from api.models import Requirement
-        from execution.requirement_scope import requirements_for_round
-
-        requirements = list(
-            requirements_for_round(project, Requirement, ExecutionRound)
-            .select_for_update()
-            .prefetch_related("delivery_standards")
-            .order_by("created_at", "id")
-        )
-        if not requirements:
-            return fallback
-
-        type_labels = {
-            Requirement.RequirementType.CONSTRAINT: "约束",
-            Requirement.RequirementType.PREFERENCE: "偏好",
-            Requirement.RequirementType.DELIVERY_STANDARD: "交付标准",
-        }
-        lines = ["当前待执行的结构化需求："]
-        for index, requirement in enumerate(requirements, start=1):
-            type_label = type_labels.get(requirement.type)
-            if type_label:
-                lines.append(f"[{type_label}] {requirement.content}")
-            else:
-                lines.append(f"{index}. {requirement.content}")
-            if requirement.role:
-                lines.append(f"   负责人领域：{requirement.role}")
-            standards = list(requirement.delivery_standards.all())
-            if standards:
-                lines.append("   验收标准：")
-                lines.extend(
-                    f"   - {standard.content}" for standard in standards
-                )
-        return "\n".join(lines)
 
     def post(self, request, project_id):
         from api.models import Project
@@ -1023,42 +728,31 @@ class ProjectExecuteView(APIView):
         last_round = ExecutionRound.objects.filter(project=project).order_by('-round_number').first()
         next_round_number = (last_round.round_number + 1) if last_round else 1
 
-        # Persist the round, its progress, and the lifecycle pointer as one
-        # unit before any worker can observe or start the new execution.
-        with transaction.atomic():
-            requirement_text = self._structured_requirement_text(
-                project,
-                data['requirement'],
-            )
-            execution_round = ExecutionRound.objects.create(
-                tenant=tenant,
-                project=project,
-                round_number=next_round_number,
-                requirement_text=requirement_text,
-                options={
-                    'max_rounds': data['max_rounds'],
-                    'parallel': data['parallel'],
-                    'pr_mode': data['pr_mode'],
-                    'skip_validation': data['skip_validation'],
-                    'edit_mode': data['edit_mode'],
-                    'submitted_requirement': data['requirement'],
-                },
-                status='pending',
-            )
+        # Create execution round
+        execution_round = ExecutionRound.objects.create(
+            tenant=tenant,
+            project=project,
+            round_number=next_round_number,
+            requirement_text=data['requirement'],
+            options={
+                'max_rounds': data['max_rounds'],
+                'parallel': data['parallel'],
+                'pr_mode': data['pr_mode'],
+                'skip_validation': data['skip_validation'],
+                'edit_mode': data['edit_mode'],
+            },
+            status='pending',
+        )
 
-            ExecutionProgress.objects.create(
-                execution_round=execution_round,
-                current_phase='queued',
-                total_requirements=1,  # Will be updated during execution
-            )
+        # Create progress tracker
+        ExecutionProgress.objects.create(
+            execution_round=execution_round,
+            current_phase='queued',
+            total_requirements=1,  # Will be updated during execution
+        )
 
-            project.latest_execution_round_id = str(execution_round.id)
-            project.save(update_fields=['latest_execution_round_id'])
-
-            # Team initialization is part of launch preparation. If it fails,
-            # roll back the pending round and pointer so a retry is not
-            # blocked.
-            self._ensure_team_members(project)
+        # Auto-create team members if project doesn't have any
+        self._ensure_team_members(project)
 
         # Try Celery first, fallback to thread execution
         task_id = None
@@ -1100,7 +794,7 @@ class ProjectExecuteView(APIView):
                 """Run A2A execution in a background thread (no Celery)."""
                 import asyncio
                 try:
-                    from orchestration.tasks import _execute_a2a_async
+                    from orchestration.tasks import _execute_project_a2a_async
 
                     class _FakeCeleryTask:
                         class request:
@@ -1110,7 +804,7 @@ class ProjectExecuteView(APIView):
                     asyncio.set_event_loop(loop)
                     try:
                         loop.run_until_complete(
-                            _execute_a2a_async(
+                            _execute_project_a2a_async(
                                 str(execution_round.id), _FakeCeleryTask()
                             )
                         )
@@ -2141,198 +1835,6 @@ class InitCallbackView(APIView):
         return Response({'status': 'ok'})
 
 
-@extend_schema(tags=["执行回调"], summary="标记等待用户介入", methods=["POST"])
-class MarkWaitingUserView(APIView):
-    """Mark a round as ``waiting_user`` (P3 user-gate).
-
-    POST /api/v1/execution/rounds/{pk}/mark-waiting-user/
-
-    Internal VPC API called by the ContainerOrchestrator when its
-    user-gate scanner spots an agent task blocked on a
-    ``request_confirmation`` prompt. Idempotent: already-waiting rounds
-    return OK; terminal rounds are ignored so a late scan can't revive them.
-    """
-
-    authentication_classes = []
-    permission_classes = []
-
-    def post(self, request, pk):
-        """Transition a running round to waiting_user."""
-        from .models import ExecutionRound
-
-        try:
-            round_obj = ExecutionRound.objects.get(id=pk)
-        except ExecutionRound.DoesNotExist:
-            return Response(
-                {'error': 'ExecutionRound not found'},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-
-        gate = {
-            'question': request.data.get('question', ''),
-            'agent_id': request.data.get('agent_id', ''),
-            'task_id': request.data.get('task_id', ''),
-            'request_id': request.data.get('request_id', ''),
-            'scope': request.data.get('scope', 'task_runtime'),
-            'question_digest': request.data.get('question_digest', ''),
-        }
-        if not gate['question_digest']:
-            gate['question_digest'] = hashlib.sha256(
-                str(gate['question']).encode('utf-8')
-            ).hexdigest()
-        request_id = str(gate['request_id']).strip()
-        with transaction.atomic():
-            round_obj = ExecutionRound.objects.select_for_update().get(id=pk)
-            context = round_obj.ecs_context or {}
-            active = dict(context.get('user_gate') or {})
-            answered = None
-            for entry in reversed(context.get('user_gate_history') or []):
-                if not isinstance(entry, dict):
-                    continue
-                if (
-                    entry.get('execution_round_id') == str(round_obj.id)
-                    and entry.get('scope') == gate['scope']
-                    and entry.get('question_digest')
-                    == gate['question_digest']
-                    and (
-                        gate['scope'] == 'round_preflight'
-                        or entry.get('request_id') == request_id
-                    )
-                    and (
-                        str(entry.get('answer', '')).strip()
-                        or entry.get('state') in ('approved', 'rejected')
-                    )
-                ):
-                    answered = dict(entry)
-                    break
-            if answered is not None:
-                return Response({
-                    'status': round_obj.status,
-                    'note': 'already_answered',
-                    'gate': answered,
-                })
-            if not request_id:
-                if round_obj.status == 'waiting_user':
-                    return Response({
-                        'status': 'waiting_user', 'note': 'already_waiting',
-                        'gate': active,
-                    })
-                if round_obj.status not in ('running', 'pending'):
-                    return Response(
-                        {'status': 'ignored', 'reason': round_obj.status},
-                    )
-                return Response(
-                    {'error': 'request_id is required'},
-                    status=status.HTTP_409_CONFLICT,
-                )
-            if round_obj.status == 'waiting_user':
-                same_identity = (
-                    active.get('request_id') == request_id
-                    and active.get('scope') == gate['scope']
-                    and active.get('question_digest')
-                    == gate['question_digest']
-                    and active.get('execution_round_id') == str(round_obj.id)
-                )
-                if same_identity:
-                    return Response({
-                        'status': 'waiting_user', 'note': 'idempotent',
-                        'gate': active,
-                    })
-                replaces_stale_preflight = (
-                    active.get('scope') == 'round_preflight'
-                    and gate['scope'] == 'round_preflight'
-                    and active.get('execution_round_id') == str(round_obj.id)
-                    and active.get('request_id') != request_id
-                    and active.get('question_digest')
-                    != gate['question_digest']
-                )
-                if not replaces_stale_preflight:
-                    return Response(
-                        {
-                            'error': 'another user gate is already active',
-                            'gate': active,
-                        },
-                        status=status.HTTP_409_CONFLICT,
-                    )
-                round_obj.mark_waiting_user(gate=gate)
-                active = dict(
-                    (round_obj.ecs_context or {}).get('user_gate') or {}
-                )
-                return Response({
-                    'status': 'waiting_user',
-                    'note': 'replaced_stale_preflight',
-                    'gate': active,
-                })
-
-            if round_obj.status not in ('running', 'pending'):
-                logger.info(
-                    "[MarkWaitingUser] Ignoring round %s in terminal/invalid "
-                    "state %s", pk, round_obj.status,
-                )
-                return Response(
-                    {'status': 'ignored', 'reason': round_obj.status},
-                )
-
-            round_obj.mark_waiting_user(gate=gate)
-            active = dict((round_obj.ecs_context or {}).get('user_gate') or {})
-        logger.info(
-            "[MarkWaitingUser] Round %s -> waiting_user (agent=%s, req=%s)",
-            pk, request.data.get('agent_id', ''),
-            request.data.get('request_id', ''),
-        )
-        return Response({'status': 'waiting_user', 'gate': active})
-
-
-@extend_schema(tags=["执行回调"], summary="落库续接快照 key", methods=["POST"])
-class SaveContinuationKeyView(APIView):
-    """Persist a rescue-uploaded continuation tarball key (overdraft path).
-
-    POST /api/v1/execution/rounds/{pk}/save-continuation/
-    Body: {"continuation_s3_key": "deliveries/.../continuation/repos.tar.gz"}
-
-    Internal VPC API called by the ContainerOrchestrator's user-gate
-    watcher after a ``user_gate_abort`` rescue upload, so the overdraft
-    sweeper can fail the round without losing its in-flight work and
-    continuation can restore from it. Locked merge — must not clobber
-    concurrent ecs_context writers (dwell-billing checkpoints).
-    """
-
-    authentication_classes = []
-    permission_classes = []
-
-    def post(self, request, pk):
-        """Merge continuation_s3_key into the round's ecs_context."""
-        from django.db import transaction
-
-        from .models import ExecutionRound
-
-        key = str(request.data.get('continuation_s3_key', '') or '')
-        if not key:
-            return Response(
-                {'error': 'continuation_s3_key required'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        with transaction.atomic():
-            round_obj = (
-                ExecutionRound.objects
-                .select_for_update()
-                .filter(id=pk)
-                .first()
-            )
-            if round_obj is None:
-                return Response(
-                    {'error': 'ExecutionRound not found'},
-                    status=status.HTTP_404_NOT_FOUND,
-                )
-            ctx = dict(round_obj.ecs_context or {})
-            ctx['continuation_s3_key'] = key
-            ExecutionRound.objects.filter(id=pk).update(ecs_context=ctx)
-        logger.info(
-            "[SaveContinuation] Round %s continuation_s3_key=%s", pk, key,
-        )
-        return Response({'status': 'saved'})
-
-
 @extend_schema(tags=["执行回调"], summary="容器构建完成回调", methods=["POST"])
 class FinalizeCallbackView(APIView):
     """Receive finalize completion callback from ECS container Task Agent.
@@ -2686,17 +2188,8 @@ class OrchestratorCallbackView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        # Idempotency: terminal callbacks must not replay result processing,
-        # billing settlement, or artifact creation.  A failed round can become
-        # terminal before its container callback arrives (for example, when a
-        # round-preflight gate is rejected), so cleanup still has to be retried
-        # before returning.
+        # Idempotency: skip if already completed / failed
         if execution_round.status in ("completed", "failed", "cancelled"):
-            if execution_round.status == "failed" and not preview_ready:
-                self._cleanup_failed_container(
-                    execution_round.ecs_context or {},
-                    force=self._is_round_preflight_rejected(execution_round),
-                )
             logger.info(
                 "[OrchestratorCallback] Already %s, ignoring: %s",
                 execution_round.status, execution_round_id,
@@ -2732,27 +2225,16 @@ class OrchestratorCallbackView(APIView):
 
         # Post-processing: update DB, create artifacts, etc.
         try:
-            update_applied = _update_execution_round(execution_round, result)
-            if not update_applied:
-                logger.info(
-                    "[OrchestratorCallback] Terminal transition lost to %s: %s",
-                    execution_round.status,
-                    execution_round_id,
-                )
-                return Response({
-                    "status": "ignored",
-                    "reason": execution_round.status,
-                })
+            _update_execution_round(execution_round, result)
         except Exception as exc:
             logger.exception(
                 "[OrchestratorCallback] _update_execution_round failed: %s",
                 exc,
             )
-            if not execution_round.fail(str(exc)[:500]):
-                return Response({
-                    "status": "ignored",
-                    "reason": execution_round.status,
-                })
+            execution_round.status = "failed"
+            execution_round.error_message = str(exc)[:500]
+            execution_round.completed_at = timezone.now()
+            execution_round.save()
 
         # Ingest observability data from container JSONL (best-effort)
         try:
@@ -2818,89 +2300,41 @@ class OrchestratorCallbackView(APIView):
         if container_group_id and not preview_ready and not result.get("success"):
             # Only delete on failure; on success, preview_decision_task
             # handles container lifecycle (keep for preview or stop).
-            self._cleanup_failed_container(ecs_context)
+            # Skip delete if container is in standby (KEEP_ALIVE=1) — lets
+            # POST /re-accept work on failed rounds.
+            if not self._container_in_standby(ecs_context):
+                import os as _os
+                try:
+                    keep_minutes = int(
+                        _os.environ.get("KEEP_FAILED_CONTAINER_MINUTES", "0")
+                    )
+                except ValueError:
+                    keep_minutes = 0
+                if keep_minutes > 0:
+                    from execution.tasks import delete_eci_container_delayed
+                    delete_eci_container_delayed.apply_async(
+                        args=[container_group_id],
+                        countdown=keep_minutes * 60,
+                    )
+                    logger.info(
+                        "[OrchestratorCallback] Scheduled delete of %s in %dm "
+                        "(KEEP_FAILED_CONTAINER_MINUTES)",
+                        container_group_id, keep_minutes,
+                    )
+                else:
+                    self._delete_eci_container(container_group_id)
+            else:
+                logger.info(
+                    "[OrchestratorCallback] Container %s in standby, "
+                    "skipping delete (POST /shutdown to exit)",
+                    container_group_id,
+                )
 
         logger.info(
             "[OrchestratorCallback] Completed: %s success=%s",
             execution_round_id, result.get("success"),
         )
         return Response({"status": "ok"})
-
-    @staticmethod
-    def _is_round_preflight_rejected(execution_round) -> bool:
-        """Return whether the round ended before any executable work began."""
-        if execution_round.error_message == "用户拒绝了执行前确认":
-            return True
-
-        history = (execution_round.ecs_context or {}).get(
-            "user_gate_history",
-            [],
-        )
-        if not isinstance(history, list):
-            return False
-        for entry in reversed(history):
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("scope") != "round_preflight":
-                continue
-            return (
-                entry.get("state") == "rejected"
-                or str(entry.get("answer", "")).strip().lower()
-                not in ("", "yes")
-            )
-        return False
-
-    def _cleanup_failed_container(
-        self,
-        ecs_context: dict,
-        *,
-        force: bool = False,
-    ) -> None:
-        """Best-effort cleanup for a failed round's container.
-
-        This operation is intentionally retryable: duplicate terminal
-        callbacks may call it again so a transient cloud deletion failure
-        does not permanently leak the container.
-        """
-        container_group_id = ecs_context.get(
-            "container_group_id",
-            ecs_context.get("task_arn", ""),
-        )
-        if not container_group_id:
-            return
-
-        # Skip delete if container is in standby (KEEP_ALIVE=1) — lets
-        # POST /re-accept work on failed deliveries.  A rejected round-entry
-        # preflight never produced a delivery, so its standby has nothing to
-        # re-accept and must be removed.
-        if not force and self._container_in_standby(ecs_context):
-            logger.info(
-                "[OrchestratorCallback] Container %s in standby, "
-                "skipping delete (POST /shutdown to exit)",
-                container_group_id,
-            )
-            return
-
-        import os as _os
-        try:
-            keep_minutes = int(
-                _os.environ.get("KEEP_FAILED_CONTAINER_MINUTES", "0")
-            )
-        except ValueError:
-            keep_minutes = 0
-        if keep_minutes > 0:
-            from execution.tasks import delete_eci_container_delayed
-            delete_eci_container_delayed.apply_async(
-                args=[container_group_id],
-                countdown=keep_minutes * 60,
-            )
-            logger.info(
-                "[OrchestratorCallback] Scheduled delete of %s in %dm "
-                "(KEEP_FAILED_CONTAINER_MINUTES)",
-                container_group_id, keep_minutes,
-            )
-        else:
-            self._delete_eci_container(container_group_id)
 
     @staticmethod
     def _container_in_standby(ecs_context: dict) -> bool:

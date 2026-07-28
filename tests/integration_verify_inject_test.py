@@ -43,23 +43,6 @@ def test_backend_plan_gets_integration_verify():
     assert "curl" in desc
 
 
-def test_verify_subtask_inherits_locked_service_contract():
-    plan = {
-        "template": "code-frontend",
-        "subtasks": [{
-            "id": "s1",
-            "target_service": "frontend",
-            "deployment_effect": "modify_existing",
-        }],
-    }
-
-    result = _inject_integration_verify_subtask(plan, "Agent-1")
-    verify = result["subtasks"][-1]
-
-    assert verify["target_service"] == "frontend"
-    assert verify["deployment_effect"] == "none"
-
-
 def test_design_plan_no_integration_verify():
     plan = {"template": "design", "subtasks": [{"id": "s1"}]}
     result = _inject_integration_verify_subtask(plan, "Agent-3")

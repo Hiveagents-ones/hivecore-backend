@@ -34,9 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import copy
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -210,12 +208,10 @@ except Exception as _v121b_exc:  # noqa: BLE001
     )
 
 
-# Agent templates that imply an independent deployment unit. Distinct
-# categories normally map to distinct repos. A locked historical repository
-# may also remain shared when services.json proves either one real deployment
-# with cross-specialty collaborators or one isolated runner/port per category.
-# Non-deployable templates (design, research, qa) share repos with the
-# deployable team members.
+# Agent templates that imply an independent deployment unit — each
+# distinct category of these templates in a team must map to its own
+# repo in consensus.repos.  Non-deployable templates (design, research,
+# qa) share repos with the deployable team members.
 # Update this set when adding new deployable agent categories.
 _DEPLOYABLE_TEMPLATES = frozenset({
     "code-frontend", "code-backend", "code-mobile",
@@ -250,7 +246,7 @@ _REPO_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
 
 
 # v115-2a: task-level retry with exponential backoff
-_V115_RETRY_BACKOFF = [0, 0]  # retry while the sidecar board loop is alive
+_V115_RETRY_BACKOFF = [60, 120]  # seconds between retry 1 → 2
 _V115_MAX_RETRIES = 2
 
 
@@ -277,28 +273,6 @@ _TASK_RULES_RECAP = (
     "- 写 `fetch('/api/xxx')` 前先 edit `/workspace/shared/contracts/"
     "api_spec.json` 声明该 path。"
     "未声明的 URL 会被 PreCheck flag 进下轮 feedback。\n"
-    "- 需求文本里的确认约束由平台在本轮入口做**一次中央预检**。"
-    "任务末尾若已有‘本轮平台预检已由用户统一批准’，不得再次调用 "
-    "`mcp__user-gate__request_confirmation` 请求同一确认；只有执行中"
-    "出现原需求之外、必须由用户新决策的事项，才允许发起运行时确认。\n"
-    "- **动作类任务**（发布/上线/修改线上内容/执行外部操作）完成后"
-    "**必须**在 `/workspace/shared/execution_evidence.json` 登记证据：\n"
-    "  `{\"version\":\"v1\",\"actions\":[{\"req_id\":\"<需求ID>\","
-    "\"action\":\"<做了什么>\",\"verify\":{\"type\":\"http\","
-    "\"url\":\"<可验证URL>\",\"expect_contains\":\"<页面应含的文本>\"}}]}`\n"
-    "  verify.type 也可为 `command`（`cmd` 字段，exit 0 视为成功）。"
-    "验收器会**机械执行** verify——登记不可验证的空话=该需求判 FAIL；"
-    "不登记=动作类需求无证据同样判 FAIL。追加用 read-modify-write，"
-    "不要覆盖其他任务的条目。\n"
-)
-
-
-_ROUND_PREFLIGHT_APPROVED_NOTICE = (
-    "\n\n---\n"
-    "✅ **本轮平台预检已由用户统一批准**：中央确认令牌已绑定到本任务。"
-    "不得再次调用 `mcp__user-gate__request_confirmation` 请求相同确认；"
-    "直接按已批准的需求执行。只有任务执行中出现了原需求之外、必须由用户"
-    "新决策的事项，才允许发起新的确认。\n"
 )
 
 
@@ -335,79 +309,12 @@ _MANAGER_R2_COLLABORATIVE_INSTRUCTION = (
 )
 
 
-# P4 confirmation broadcast: task decomposition rewrites requirement
-# text and demonstrably drops process constraints (project 800 r1-r3:
-# "须经用户确认" never reached any subtask description, so neither the
-# agent BLOCKING rule nor the plan-critic 5b rule ever saw a trigger
-# word). Detection is mechanical — same intent as the acceptance
-# guardrail regex — and the notice is broadcast to EVERY task of the
-# round: cheap, 100% recall, and it re-arms the downstream defenses.
-_CONFIRMATION_REQ_RE = re.compile(
-    r"request_confirmation|向我确认|向用户确认|需.{0,3}(?:我|用户).{0,3}确认"
-    r"|经(?:我|用户).{0,3}(?:确认|同意)|征得.{0,6}同意|确认后(?:再|才)"
-    r"|获得.{0,4}确认|(?:我|用户)确认后",
-)
-
-
-def _confirmation_notice_for(requirement_text: str) -> str:
-    """Build the per-task confirmation broadcast for this round.
-
-    Extracts the requirement lines that demand user confirmation and
-    wraps them in a hard notice. Empty string when nothing matches —
-    tasks then carry no extra text.
-    """
-    if not requirement_text:
-        return ""
-    hits = [
-        line.strip()
-        for line in re.split(r"[\n。]", requirement_text)
-        if line.strip() and _CONFIRMATION_REQ_RE.search(line)
-    ]
-    if not hits:
-        return ""
-    quoted = "\n".join(f"> {h}" for h in hits[:5])[:800]
-    return (
-        "\n\n---\n"
-        "⚠️ **用户确认要求（平台强制,由中央预检统一处理）**：\n"
-        "本项目需求中包含以下必须【先经用户确认再实施】的内容：\n"
-        f"{quoted}\n"
-        "该确认由 orchestrator 在规划和写入前创建唯一中央 gate；"
-        "worker/plan/critic 不得为同一要求再次调用 "
-        "`mcp__user-gate__request_confirmation`。收到中央批准令牌后直接"
-        "实施；未收到令牌时 sidecar 必须拒绝启动任务。\n"
-    )
-
-
-def _confirmation_question_for(requirement_text: str) -> str:
-    """Build the deterministic preflight question for a gated round."""
-    requirement_text = (requirement_text or "").strip()
-    if not requirement_text or not _confirmation_notice_for(requirement_text):
-        return ""
-    return (
-        "请确认是否允许团队按以下要求实施；确认前不会修改代码：\n"
-        f"{requirement_text[:1500]}"
-    )
-
-
-def _append_rules_recap(
-    task: dict,
-    confirmation_notice: str = "",
-    confirmation_question: str = "",
-    confirmation_approval: dict[str, Any] | None = None,
-) -> dict:
+def _append_rules_recap(task: dict) -> dict:
     """v107.1 C — append blocking-rules recap to task.description.
 
     Only appended if not already present (idempotent; safe against
     board re-push scenarios).  Returns a new dict; caller should
     replace the original.
-
-    Args:
-        task: Task dict whose description gets the recap.
-        confirmation_notice: Optional per-round confirmation broadcast
-            from :func:`_confirmation_notice_for` (P4).
-        confirmation_approval: Approved round-preflight identity. Runtime
-            tasks inserted after the initial dispatch must inherit this
-            token or the sidecar will correctly reject them as stale.
     """
     if not isinstance(task, dict):
         return task
@@ -423,77 +330,9 @@ def _append_rules_recap(
     if str(meta.get("plan_critique_critic", "")).lower() == "true":
         return task
     desc = task.get("description") or ""
-    new_desc = desc
-    if "BLOCKING（再次提醒）" not in new_desc:
-        new_desc += _TASK_RULES_RECAP
-    if confirmation_notice and "用户确认要求（平台强制" not in new_desc:
-        new_desc += confirmation_notice
-    new_task = {**task, "description": new_desc}
-    if confirmation_notice and confirmation_question:
-        new_meta = dict(meta)
-        new_meta["user_gate_preflight_required"] = "true"
-        new_meta["user_gate_preflight_question"] = confirmation_question
-        approval = confirmation_approval or {}
-        expected_digest = hashlib.sha256(
-            confirmation_question.encode("utf-8"),
-        ).hexdigest()
-        if (
-            str(approval.get("answer", "")).lower() == "yes"
-            and str(approval.get("state", "")).lower() == "approved"
-            and approval.get("execution_round_id")
-            and approval.get("request_id")
-            and approval.get("question_digest") == expected_digest
-        ):
-            new_meta.update({
-                "user_gate_preflight_approved": "true",
-                "execution_round_id": str(
-                    approval["execution_round_id"],
-                ),
-                "user_gate_preflight_request_id": str(
-                    approval["request_id"],
-                ),
-                "user_gate_preflight_question_digest": expected_digest,
-            })
-        new_task["metadata"] = new_meta
-    return new_task
-
-
-def _merge_artifact_success(
-    current: bool | None,
-    declared: object,
-) -> bool | None:
-    """Merge explicit artifact outcomes with failure as a sticky state."""
-    if current is False:
-        return False
-    if isinstance(declared, bool):
-        return declared
-    return current
-
-
-def _finalize_node_execution_result(
-    output: dict[str, Any],
-    *,
-    artifact_success: bool | None,
-    terminal_state: str,
-) -> None:
-    """Resolve node success without promoting an explicit failed artifact."""
-    if output.get("error"):
-        output["success"] = False
-        return
-    if terminal_state and terminal_state != "completed":
-        output["success"] = False
-        output["error"] = f"Task ended: {terminal_state}"
-        return
-    if artifact_success is not None:
-        output["success"] = artifact_success
-        if not artifact_success:
-            output["error"] = "Agent artifact reported failure"
-        return
-    if terminal_state == "completed":
-        output["success"] = True
-        return
-    if output.get("artifacts") or output.get("output_text"):
-        output["success"] = True
+    if "BLOCKING（再次提醒）" in desc:
+        return task
+    return {**task, "description": desc + _TASK_RULES_RECAP}
 
 
 # ── v126 T7: plan-critique integration helpers ──────────────────────
@@ -585,112 +424,6 @@ def _bidirectional_back_edges(
     return expanded
 
 
-def _dependency_failure_closure(
-    failed_task_id: str,
-    dependents_map: dict[str, list[tuple[str, str]]],
-) -> list[tuple[str, str]]:
-    """Return every downstream task invalidated by failure.
-
-    Args:
-        failed_task_id (`str`):
-            The terminal failed or cancelled task id.
-        dependents_map (`dict`):
-            Lowercase dependency id to ``(task_id, agent_id)`` dependents.
-
-    Returns:
-        `list[tuple[str, str]]`:
-            Downstream tasks in breadth-first order, deduplicated without
-            returning the source task even if malformed input contains a
-            cycle.
-    """
-    source_key = str(failed_task_id or "").lower()
-    queue = [source_key]
-    seen = {source_key}
-    invalidated: list[tuple[str, str]] = []
-
-    while queue:
-        current = queue.pop(0)
-        for task_id, agent_id in dependents_map.get(current, []):
-            task_key = str(task_id or "").lower()
-            if not task_key or task_key in seen:
-                continue
-            seen.add(task_key)
-            invalidated.append((task_id, agent_id))
-            queue.append(task_key)
-
-    return invalidated
-
-
-def _pending_dependency_keys(
-    task_id: str,
-    dependency_map: dict[str, set[str]],
-    completed: set[str],
-) -> set[str]:
-    """Return canonical dependency ids that must finish before a board task.
-
-    Board execution is sequential but a failed task may be redispatched with
-    the same id.  Therefore same-agent ordering cannot safely be inferred from
-    list position: every dependency edge must remain explicitly blocked until
-    its completion callback is observed.
-    """
-    completed_keys = {str(item or "").lower() for item in completed}
-    return {
-        str(dep_id or "").lower()
-        for dep_id in dependency_map.get(task_id, set())
-        if dep_id and str(dep_id).lower() not in completed_keys
-    }
-
-
-def _reset_board_retry_tracking(
-    task_id: str,
-    seen_task_ids: set[str],
-    completed_task_ids: set[str],
-    task_results: list[dict],
-) -> None:
-    """Forget a failed attempt so a same-id retry can emit a new result."""
-    seen_task_ids.discard(task_id)
-    completed_task_ids.discard(task_id)
-    task_results[:] = [
-        result for result in task_results
-        if result.get("board_task_id") != task_id
-    ]
-
-
-def _merge_board_summary_results(
-    current_results: list[dict],
-    summary_results: object,
-) -> list[dict]:
-    """Merge a sidecar summary without losing stable board task identity."""
-    merged = [dict(item) for item in current_results if isinstance(item, dict)]
-    positions = {
-        str(item.get("board_task_id") or item.get("task_id") or ""): index
-        for index, item in enumerate(merged)
-        if item.get("board_task_id") or item.get("task_id")
-    }
-    if not isinstance(summary_results, list):
-        return merged
-    for raw_item in summary_results:
-        if not isinstance(raw_item, dict):
-            continue
-        item = dict(raw_item)
-        task_id = str(
-            item.get("board_task_id") or item.get("task_id") or ""
-        )
-        if task_id:
-            item["board_task_id"] = task_id
-        if task_id in positions:
-            # Stream artifacts can carry fields absent from the compact
-            # sidecar summary.  Keep them while accepting new summary fields.
-            combined = item
-            combined.update(merged[positions[task_id]])
-            merged[positions[task_id]] = combined
-        else:
-            if task_id:
-                positions[task_id] = len(merged)
-            merged.append(item)
-    return merged
-
-
 # ── Cycle-negotiation roundtable ──────────────────────────────────────
 # When R5 detects a circular dependency, instead of blindly cutting a
 # back-edge (which only forces an execution order without resolving the
@@ -766,33 +499,7 @@ def _make_cycle_negotiation_tool() -> dict:
                 },
                 "new_subtasks": {
                     "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string"},
-                            "description": {"type": "string"},
-                            "parent_requirements": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                            },
-                            "files": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                            },
-                            "target_service": {"type": "string"},
-                            "deployment_effect": {
-                                "type": "string",
-                                "enum": [
-                                    "none", "modify_existing", "add_service",
-                                ],
-                            },
-                        },
-                        "required": [
-                            "id", "description", "parent_requirements",
-                            "files", "target_service",
-                            "deployment_effect",
-                        ],
-                    },
+                    "items": {"type": "object"},
                     "description": (
                         "split 时,拆分后的新子任务数组"
                         "(每个含 id/description/parent_requirements)"
@@ -1201,249 +908,6 @@ def _repo_file_exists(norm_path: str, repo_path: str) -> bool:
         # repo-name-prefixed form: "frontend/src/App.tsx" under /workspace
         candidates.append(os.path.join(parent, norm_path))
     return any(os.path.exists(c) for c in candidates)
-
-
-def _rework_stage_progress(
-    round_num: int, stage: str, count: int = 0,
-) -> tuple[str, str]:
-    """Build the ``(phase, message)`` pair for a rework-round transition.
-
-    Fix rounds (R2+) previously went silent between the consensus tail
-    (``consensus_r5_5``) and the merge step — the board execution that
-    dominates wall-clock time never emitted a progress event, so
-    ``ExecutionProgress.current_phase`` stayed on the stale consensus
-    label for the whole hour. This helper centralises the phase tags
-    for the two missing transitions so they stay within the phase
-    vocabulary consumers already map (``planning`` / ``executing``).
-
-    Args:
-        round_num (`int`):
-            The 1-based execution round number.
-        stage (`str`):
-            ``"roundtable"`` — rework consensus about to start;
-            ``"board"`` — fix tasks dispatched, board execution running.
-        count (`int`, optional):
-            Contextual count shown in the message: pending fix items
-            for ``"roundtable"``, feedback entries for ``"board"``.
-
-    Returns:
-        `tuple[str, str]`:
-            ``(phase, message)`` where ``phase`` is an existing
-            progress-phase tag (never a new enum value).
-    """
-    if stage == "roundtable":
-        return (
-            "planning",
-            f"[Round {round_num}] 返工圆桌讨论中({count} 项待修复)...",
-        )
-    if stage == "board":
-        return (
-            "executing",
-            f"[Round {round_num}] 修复任务执行中({count} 项反馈)...",
-        )
-    raise ValueError(f"unknown rework stage: {stage!r}")
-
-
-# File extensions agents can inspect programmatically (images render in
-# browsers / vision tools; text formats can be read and diffed). The
-# ``machine_readable`` label derived from this set is parsed verbatim by
-# the acceptance layer — keep the label format stable.
-_MACHINE_READABLE_EXTS = frozenset({
-    "png", "jpg", "jpeg", "gif", "webp", "svg",
-    "txt", "md", "csv", "json", "xml", "yaml", "yml", "html", "htm",
-})
-
-# Supported archive suffixes, longest first so ``.tar.gz`` wins over
-# ``.gz``-agnostic splitext behaviour.
-_ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar", ".zip")
-
-
-def _machine_readable_label(filename: str) -> str:
-    """Return the ``machine_readable`` index label for a material file.
-
-    Args:
-        filename (`str`):
-            File name (or relative path) of the material.
-
-    Returns:
-        `str`:
-            ``"yes"`` if the extension is a known image/text format that
-            agents can verify programmatically, ``"no"`` otherwise.
-    """
-    ext = os.path.splitext(filename)[1].lstrip(".").lower()
-    return "yes" if ext in _MACHINE_READABLE_EXTS else "no"
-
-
-def _archive_kind(filename: str) -> str:
-    """Classify a file name by supported archive format.
-
-    Args:
-        filename (`str`):
-            File name (or path) to classify.
-
-    Returns:
-        `str`:
-            ``"zip"`` for ``.zip``, ``"tar"`` for ``.tar``/``.tar.gz``/
-            ``.tgz``, empty string for unsupported formats.
-    """
-    low = filename.lower()
-    if low.endswith(".zip"):
-        return "zip"
-    if low.endswith((".tar", ".tar.gz", ".tgz")):
-        return "tar"
-    return ""
-
-
-def _archive_base_name(filename: str) -> str:
-    """Strip the archive suffix from a file name.
-
-    Args:
-        filename (`str`):
-            Archive file name, e.g. ``"assets.tar.gz"``.
-
-    Returns:
-        `str`:
-            Base name without the archive suffix, e.g. ``"assets"``.
-    """
-    low = filename.lower()
-    for suffix in _ARCHIVE_SUFFIXES:
-        if low.endswith(suffix):
-            return filename[: -len(suffix)]
-    return os.path.splitext(filename)[0]
-
-
-def _safe_extract_archive(
-    archive_path: str,
-    dest_dir: str,
-    max_entries: int = 500,
-    max_bytes: int = 500 * 1024 * 1024,
-) -> list[str]:
-    """Safely expand a zip/tar archive into ``dest_dir``.
-
-    Supported formats: ``.zip`` (via :mod:`zipfile`) and ``.tar`` /
-    ``.tar.gz`` / ``.tgz`` (via :mod:`tarfile`); both imported lazily.
-
-    Safety constraints:
-
-    - Path traversal: members whose names contain ``..`` or are
-      absolute paths are skipped individually.
-    - Bomb guard: extraction stops with a warning once ``max_entries``
-      files were written or the cumulative declared uncompressed size
-      would exceed ``max_bytes``; files extracted so far are returned.
-    - Never raises: any error (corrupt archive, IO failure,
-      unsupported format) logs a warning and returns ``[]``.
-
-    Args:
-        archive_path (`str`):
-            Path of the archive file to expand.
-        dest_dir (`str`):
-            Directory to expand into (created if missing).
-        max_entries (`int`, optional):
-            Maximum number of file entries to extract.
-        max_bytes (`int`, optional):
-            Maximum cumulative uncompressed bytes to extract.
-
-    Returns:
-        `list[str]`:
-            Relative paths (``/``-separated) of files written under
-            ``dest_dir``; ``[]`` on any failure.
-    """
-    kind = _archive_kind(archive_path)
-    if not kind:
-        logger.warning(
-            "Unsupported archive format, not extracting: %s", archive_path,
-        )
-        return []
-
-    def _unsafe(member_name: str) -> bool:
-        return (
-            not member_name
-            or ".." in member_name
-            or member_name.startswith(("/", "\\"))
-            or bool(re.match(r"^[A-Za-z]:", member_name))
-        )
-
-    extracted: list[str] = []
-    total_bytes = 0
-    try:
-        import shutil
-
-        os.makedirs(dest_dir, exist_ok=True)
-        if kind == "zip":
-            import zipfile
-
-            with zipfile.ZipFile(archive_path) as zf:
-                for info in zf.infolist():
-                    if info.is_dir():
-                        continue
-                    rel = info.filename
-                    if _unsafe(rel):
-                        logger.warning(
-                            "Skipping unsafe archive member: %s", rel,
-                        )
-                        continue
-                    if (
-                        len(extracted) >= max_entries
-                        or total_bytes + info.file_size > max_bytes
-                    ):
-                        logger.warning(
-                            "Archive %s truncated at %d entries / %d "
-                            "bytes (limits: %d entries, %d bytes)",
-                            archive_path, len(extracted), total_bytes,
-                            max_entries, max_bytes,
-                        )
-                        break
-                    target = os.path.join(dest_dir, rel)
-                    os.makedirs(
-                        os.path.dirname(target) or dest_dir,
-                        exist_ok=True,
-                    )
-                    with zf.open(info) as src, open(target, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    total_bytes += info.file_size
-                    extracted.append(rel.replace("\\", "/"))
-        else:
-            import tarfile
-
-            with tarfile.open(archive_path) as tf:
-                for member in tf:
-                    if not member.isfile():
-                        continue
-                    rel = member.name
-                    if _unsafe(rel):
-                        logger.warning(
-                            "Skipping unsafe archive member: %s", rel,
-                        )
-                        continue
-                    if (
-                        len(extracted) >= max_entries
-                        or total_bytes + member.size > max_bytes
-                    ):
-                        logger.warning(
-                            "Archive %s truncated at %d entries / %d "
-                            "bytes (limits: %d entries, %d bytes)",
-                            archive_path, len(extracted), total_bytes,
-                            max_entries, max_bytes,
-                        )
-                        break
-                    src = tf.extractfile(member)
-                    if src is None:
-                        continue
-                    target = os.path.join(dest_dir, rel)
-                    os.makedirs(
-                        os.path.dirname(target) or dest_dir,
-                        exist_ok=True,
-                    )
-                    with src, open(target, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    total_bytes += member.size
-                    extracted.append(rel.replace("\\", "/"))
-    except Exception as exc:
-        logger.warning(
-            "Failed to extract archive %s: %s", archive_path, exc,
-        )
-        return []
-    return extracted
 
 
 def _should_run_plan_critique(
@@ -1977,168 +1441,6 @@ _INTEGRATION_VERIFY_TEMPLATES: dict[str, str] = {
 }
 
 
-def _verify_delivery_repos_by_agent(
-    project_spec: dict,
-    config_map: dict[str, dict],
-) -> dict[str, list[str]]:
-    """Return the one service verifier assigned to each delivery repo.
-
-    Repo collaborators are allowed to edit the same repository, but only its
-    scaffold agent owns service lifecycle and final delivery verification.
-    When no repo spec exists, retain a safe single-repo fallback for code
-    templates while excluding design, product, and other non-code roles.
-    """
-    active_agents = set(config_map)
-    repos = (
-        project_spec.get("repos", [])
-        if isinstance(project_spec, dict)
-        else []
-    )
-    result: dict[str, list[str]] = {}
-    if isinstance(repos, list) and repos:
-        for repo in repos:
-            if not isinstance(repo, dict):
-                continue
-            repo_name = str(repo.get("name") or "").strip()
-            if not repo_name:
-                continue
-            collaborators = [
-                str(agent_id)
-                for agent_id in (repo.get("agents") or [])
-                if str(agent_id) in active_agents
-            ]
-            verifier = str(repo.get("scaffold_agent") or "")
-            if verifier not in active_agents:
-                verifier = collaborators[0] if collaborators else ""
-            if verifier:
-                result.setdefault(verifier, []).append(repo_name)
-        return result
-
-    for agent_id, config in config_map.items():
-        template = str((config or {}).get("template") or "")
-        if template.startswith("code-"):
-            result[agent_id] = ["main"]
-            break
-    return result
-
-
-def _build_verify_delivery_description(
-    repo_names: list[str],
-    agent_id: str = "your-agent-id",
-) -> str:
-    """Build a repository-scoped, service-manager-only verify task."""
-    scope = ", ".join(repo_names)
-    return (
-        "所有编码任务完成后，执行仓库范围内的验证和交付检查。\n\n"
-        f"你是以下仓库的唯一交付验证者：{scope}\n"
-        "禁止创建、修改或启动其他仓库，也禁止在 `/workspace` 根目录"
-        "创建项目文件。\n\n"
-        "1. 逐个进入上述仓库，读取现有代码、package.json/pyproject 等"
-        "真实定义；不得猜测启动命令。\n"
-        "2. 只写或修正 `/workspace/shared/startup_"
-        f"{agent_id}.json`，使用"
-        " `{\"services\":[...]}` 结构，并为每个服务声明 name/type/slug/"
-        "label/cwd/install/build/start/port/health。\n"
-        "每个 service 的 cwd 必须是相对 runner 工作区的非空路径；"
-        "禁止 /workspace 绝对路径和包含 `..` 的路径。\n"
-        "禁止写 `startup_manifest.json` 或其他 Agent 的启动清单。\n"
-        "3. 只在上述仓库中执行 manifest 声明的 install 和 build。\n"
-        "4. 从 `/workspace/shared/services.json` 读取分配给你的 service"
-        " name、port 和 cwd，只能用 `svc-start <name> <port> <cwd> "
-        "<start_cmd>` 启动。禁止直接清端口、杀进程或后台启动。\n"
-        "5. curl 自己服务的 health 和 api_spec.json 中由自己实现的端点；"
-        "404、5xx 或连接失败时，只能修改上述仓库，最多修复重试两次。\n"
-        "6. 不要手工 force push，也不要覆盖其他 Agent 的提交；board"
-        " 收尾流程会统一提交并安全集成交付。\n"
-    )
-
-
-def _build_verify_delivery_task(
-    repo_names: list[str],
-    agent_id: str,
-    work_tasks: list[dict],
-    completed: set[str],
-    template: str = "",
-) -> tuple[dict, set[str]]:
-    """Build a verify task that cannot overtake unfinished agent work."""
-    completed_keys = {str(item or "").lower() for item in completed}
-    dependencies = {
-        str(task.get("task_id") or "")
-        for task in work_tasks
-        if task.get("task_id")
-        and str(task.get("task_id")).lower() not in completed_keys
-    }
-    task = {
-        "task_id": f"{agent_id}/task-verify-deliver",
-        "description": _build_verify_delivery_description(
-            repo_names, agent_id,
-        ),
-        "status": "blocked" if dependencies else "pending",
-        "metadata": _completion_gate_metadata(template),
-    }
-    return task, dependencies
-
-
-def _completion_gate_metadata(template: str) -> dict[str, str]:
-    """Return task metadata for a template-declared completion gate."""
-    if not template:
-        return {}
-    from orchestration.agent_templates import get_completion_gate
-
-    gate = get_completion_gate(template)
-    return {"completion_gate": gate} if gate else {}
-
-
-def _build_fix_verify_delivery_task(
-    agent_id: str,
-    template: str,
-) -> dict:
-    """Build the fix-round verify task for one configured agent."""
-    return {
-        "task_id": f"{agent_id}/fix-verify-deliver",
-        "description": (
-            "修复完成后，执行以下验证和交付步骤：\n\n"
-            "## Step 1: 更新 startup manifest\n\n"
-            f"只更新 `/workspace/shared/startup_{agent_id}.json`"
-            "（格式：`{\"services\": [{\"name\",\"cwd\",\"install\","
-            "\"build\",\"start\",\"port\",\"health\"}]}`）。\n"
-            "每个 service 的 cwd 必须是相对 runner 工作区的非空路径；"
-            "禁止 /workspace 绝对路径和包含 `..` 的路径。\n\n"
-            "禁止写 `startup_manifest.json` 或其他 Agent 的"
-            "启动清单。\n\n"
-            "## Step 2: 重新构建并启动服务\n\n"
-            "执行 manifest 声明的 install + build（如果有），然后只用"
-            "服务管理命令启动：\n\n"
-            "```bash\n"
-            "svc-start <name> <port> <cwd> <start_cmd>\n"
-            "curl -sf --max-time 8 http://localhost:<port><health>\n"
-            "```\n"
-            "**验证通过后保持服务运行。**\n\n"
-            "## Step 2.5: 端点完整性检查\n\n"
-            "读取 `/workspace/shared/contracts/api_spec.json` "
-            "（如存在），对你实现的每个端点跑 curl。"
-            "返回 200/400/401 都算 OK，**404 或 connection "
-            "refused 必须修复再提交**。前端则 "
-            "`curl --max-time 8 http://localhost:<port>/` 验证 HTML 返回"
-            "含预期关键词。\n\n"
-            "## Step 2.6: 本轮改动波及面复核\n\n"
-            "所有被本轮修改影响的页面资源（图片实际加载 "
-            "naturalWidth>0、链接可达、数据完整）必须逐一"
-            "复核；上一轮验收已通过的功能不得被本轮改动"
-            "破坏，发现回归立即修复后再交付。\n\n"
-            "## Step 3: 提交并推送代码\n\n"
-            "```bash\n"
-            "git add -A && git commit -m 'fix: 修复验收问题'\n"
-            "git pull --no-rebase origin main\n"
-            "git push origin main\n"
-            "```\n"
-            "push 失败则 pull 后重试，最多 3 次。"
-        ),
-        "status": "pending",
-        "metadata": _completion_gate_metadata(template),
-    }
-
-
 def _inject_integration_verify_subtask(
     plan: dict,
     agent_id: str,
@@ -2175,21 +1477,10 @@ def _inject_integration_verify_subtask(
         for s in existing
     ):
         return plan  # idempotent: already injected
-    inherited_target_service = next(
-        (
-            str(subtask.get("target_service") or "")
-            for subtask in existing
-            if isinstance(subtask, dict)
-            and subtask.get("target_service")
-        ),
-        "",
-    )
     new_subtasks = list(existing) + [
         {
             "id": verify_id,
             "description": _INTEGRATION_VERIFY_TEMPLATES[template],
-            "target_service": inherited_target_service,
-            "deployment_effect": "none",
         },
     ]
     return {**plan, "subtasks": new_subtasks}
@@ -2503,241 +1794,6 @@ _FRONTEND_API_CALL_PATTERN = (
         \(\s*['"`](/api/[^'"`?]+)
     )"""
 )
-_PRECHECK_HTTP_METHODS = {
-    "get", "post", "put", "delete", "patch", "head", "options",
-}
-_PRECHECK_OWNERSHIP_FIELDS = ("provider", "x-provider", "owner")
-
-
-def _normalize_precheck_api_contracts(
-    api_contracts: object,
-    repos: object,
-) -> list[dict]:
-    """Normalize current and legacy contract shapes for PreCheck.
-
-    Consensus uses a flat list of contract dictionaries, while persisted
-    projects may still contain the on-disk ``{"paths": {...}}`` shape.
-    PreCheck runs for both the initial acceptance and every re-validation,
-    so it must consume either representation without iterating dict keys as
-    contract objects.
-    """
-    repo_names: set[str] = set()
-    owner_repos: dict[str, set[str]] = {}
-    if isinstance(repos, list):
-        for repo in repos:
-            if not isinstance(repo, dict):
-                continue
-            repo_name = repo.get("name")
-            agents = repo.get("agents")
-            if not isinstance(repo_name, str) or not repo_name.strip():
-                continue
-            repo_name = repo_name.strip()
-            repo_names.add(repo_name)
-            if not isinstance(agents, list):
-                continue
-            for agent_id in agents:
-                if isinstance(agent_id, str) and agent_id.strip():
-                    agent_id = agent_id.strip()
-                    owner_repos.setdefault(agent_id, set()).add(repo_name)
-
-    raw_contracts: list[dict] = []
-    if isinstance(api_contracts, list):
-        for entry in api_contracts:
-            if isinstance(entry, dict):
-                raw_contracts.append(dict(entry))
-            else:
-                logger.warning(
-                    "[PreCheck] skipping non-dict contract entry: %r",
-                    type(entry).__name__,
-                )
-    elif isinstance(api_contracts, dict):
-        paths = api_contracts.get("paths")
-        if not isinstance(paths, dict):
-            logger.warning(
-                "[PreCheck] legacy contract 'paths' must be a dict, got %s",
-                type(paths).__name__,
-            )
-            return []
-
-        for path, metadata in paths.items():
-            if not isinstance(metadata, dict):
-                logger.warning(
-                    "[PreCheck] skipping contract path %r with %s metadata",
-                    path, type(metadata).__name__,
-                )
-                continue
-            operation_keys = [
-                key for key in metadata
-                if isinstance(key, str)
-                and key.lower() in _PRECHECK_HTTP_METHODS
-            ]
-            if operation_keys:
-                path_ownership = {
-                    field: metadata[field]
-                    for field in _PRECHECK_OWNERSHIP_FIELDS
-                    if field in metadata
-                }
-                inherited = {
-                    key: value for key, value in metadata.items()
-                    if key not in operation_keys
-                    and key not in _PRECHECK_OWNERSHIP_FIELDS
-                }
-                for operation_key in operation_keys:
-                    operation = metadata.get(operation_key)
-                    if not isinstance(operation, dict):
-                        logger.warning(
-                            "[PreCheck] skipping %s %r with %s operation",
-                            operation_key.upper(), path,
-                            type(operation).__name__,
-                        )
-                        continue
-                    contract = dict(inherited)
-                    contract.update(operation)
-                    contract["path"] = path
-                    contract["method"] = operation_key.upper()
-                    contract["_precheck_ownership_layers"] = {
-                        "operation": {
-                            field: operation[field]
-                            for field in _PRECHECK_OWNERSHIP_FIELDS
-                            if field in operation
-                        },
-                        "path": path_ownership,
-                    }
-                    raw_contracts.append(contract)
-                continue
-
-            contract = dict(metadata)
-            contract["path"] = path
-            raw_contracts.append(contract)
-    else:
-        logger.warning(
-            "[PreCheck] api_contracts must be list or dict, got %s",
-            type(api_contracts).__name__,
-        )
-        return []
-
-    def _resolve_ownership_field(
-        field: str,
-        raw_value: object,
-        path: str,
-        layer_name: str,
-    ) -> str:
-        """Resolve one ownership field to exactly one declared repo."""
-        if not isinstance(raw_value, str):
-            logger.warning(
-                "[PreCheck] contract %s %s-level %s must be str, got %s",
-                path, layer_name, field, type(raw_value).__name__,
-            )
-            return ""
-        candidate = raw_value.strip()
-        if not candidate:
-            logger.warning(
-                "[PreCheck] contract %s %s-level %s is empty",
-                path, layer_name, field,
-            )
-            return ""
-
-        if field != "owner" and candidate in repo_names:
-            return candidate
-        matches = owner_repos.get(candidate, set())
-        if len(matches) == 1:
-            return next(iter(matches))
-        logger.warning(
-            "[PreCheck] contract %s %s-level %s=%r maps to %d repos",
-            path, layer_name, field, raw_value, len(matches),
-        )
-        return ""
-
-    def _resolve_provider(contract: dict, path: str) -> str:
-        """Resolve ownership with operation-before-path precedence.
-
-        Within one layer the deterministic order is provider, x-provider,
-        owner.  Conflicting fields are logged before the first field wins.
-        """
-        layers = contract.pop("_precheck_ownership_layers", None)
-        if isinstance(layers, dict):
-            operation_layer = layers.get("operation")
-            path_layer = layers.get("path")
-            if isinstance(operation_layer, dict) and operation_layer:
-                ownership = operation_layer
-                layer_name = "operation"
-            elif isinstance(path_layer, dict):
-                ownership = path_layer
-                layer_name = "path"
-            else:
-                ownership = {}
-                layer_name = "path"
-        else:
-            ownership = {
-                field: contract[field]
-                for field in _PRECHECK_OWNERSHIP_FIELDS
-                if field in contract
-            }
-            layer_name = "contract"
-
-        resolved: list[tuple[str, object, str]] = []
-        for field in _PRECHECK_OWNERSHIP_FIELDS:
-            if field not in ownership:
-                continue
-            raw_value = ownership[field]
-            repo_name = _resolve_ownership_field(
-                field, raw_value, path, layer_name,
-            )
-            if repo_name:
-                resolved.append((field, raw_value, repo_name))
-
-        if not resolved:
-            logger.warning(
-                "[PreCheck] contract %s has no resolvable %s ownership",
-                path, layer_name,
-            )
-            return ""
-
-        winner_field, winner_value, winner_repo = resolved[0]
-        conflicts = [entry for entry in resolved if entry[2] != winner_repo]
-        if conflicts:
-            method = contract.get("method", "?")
-            logger.warning(
-                "[PreCheck] %s %s ownership conflict at %s level: %r; "
-                "using %s=%r -> %s",
-                method, path, layer_name, resolved,
-                winner_field, winner_value, winner_repo,
-            )
-        return winner_repo
-
-    normalized: list[dict] = []
-    for contract in raw_contracts:
-        path = contract.get("path")
-        if not isinstance(path, str) or not path.strip():
-            logger.warning(
-                "[PreCheck] skipping contract with invalid path: %r", path,
-            )
-            continue
-        path = path.strip()
-
-        raw_method = contract.get("method")
-        if raw_method is None or raw_method == "":
-            method = "GET"
-        elif isinstance(raw_method, str) and raw_method.strip():
-            method = raw_method.strip().upper()
-        else:
-            logger.warning(
-                "[PreCheck] skipping contract %s with invalid method: %r",
-                path, raw_method,
-            )
-            continue
-        if method.lower() not in _PRECHECK_HTTP_METHODS:
-            logger.warning(
-                "[PreCheck] skipping contract %s with unsupported method %r",
-                path, method,
-            )
-            continue
-
-        contract["path"] = path
-        contract["method"] = method
-        contract["provider"] = _resolve_provider(contract, path)
-        normalized.append(contract)
-    return normalized
 
 
 def _check_contract_drift(
@@ -2882,34 +1938,6 @@ def _is_frontend_service(name: str, framework: str) -> bool:
     return False
 
 
-def _is_authoritative_frontend_service(
-    name: str,
-    framework: str,
-) -> bool:
-    """Conservatively classify frontend declarations for self-proxy checks.
-
-    Framework metadata is an explicit service-type signal, while names are
-    accepted only at token boundaries.  This intentionally avoids reusing the
-    broader substring name heuristic in ``_is_frontend_service``: short tokens
-    such as ``ui`` also occur inside backend names like ``build-api``.
-    """
-    framework_tokens = set(
-        re.findall(r"[a-z0-9]+", (framework or "").lower()),
-    )
-    if framework_tokens & (
-        set(_FRONTEND_FRAMEWORK_TOKENS) | {"frontend"}
-    ):
-        return True
-
-    name_tokens = re.findall(r"[a-z0-9]+", (name or "").lower())
-    if set(name_tokens) & {"frontend", "web", "client", "ui"}:
-        return True
-    return any(
-        name_tokens[index:index + 2] == ["front", "end"]
-        for index in range(len(name_tokens) - 1)
-    )
-
-
 def _collect_declared_backend_ports(
     shared_dir: str | None,
     delivery_dir: str | None,
@@ -3014,130 +2042,6 @@ def _collect_declared_backend_ports(
     return ports
 
 
-def _collect_declared_frontend_ports(
-    shared_dir: str | None,
-    consensus: dict | None,
-) -> set[int]:
-    """Collect frontend ports declared by consensus or services.json.
-
-    Unlike backend-port collection, startup manifests are intentionally
-    excluded: this set only identifies a proxy target that loops back to an
-    authoritative frontend service declaration.  An unknown target remains
-    outside the no-backend port-contract check.
-    """
-    ports: set[int] = set()
-
-    def _add(name: str, framework: str, port: object) -> None:
-        if (
-            not isinstance(port, bool)
-            and isinstance(port, int)
-            and port > 0
-            and _is_authoritative_frontend_service(name, framework)
-        ):
-            ports.add(port)
-
-    for repo in (consensus or {}).get("repos", []) or []:
-        if isinstance(repo, dict):
-            _add(
-                repo.get("name", ""),
-                repo.get("framework", ""),
-                repo.get("port", 0),
-            )
-
-    if shared_dir:
-        svc_path = os.path.join(shared_dir, "services.json")
-        if os.path.isfile(svc_path):
-            try:
-                with open(svc_path, encoding="utf-8") as f:
-                    svc_data = json.load(f)
-                services = (
-                    svc_data.get("services", {})
-                    if isinstance(svc_data, dict)
-                    else {}
-                )
-                if isinstance(services, dict):
-                    for name, meta in services.items():
-                        if isinstance(meta, dict):
-                            _add(
-                                name,
-                                meta.get("framework", ""),
-                                meta.get("port", 0),
-                            )
-            except (OSError, ValueError):
-                pass
-
-    return ports
-
-
-def _realpath_within(root: str, candidate: str) -> bool:
-    """Return whether candidate resolves inside root, including symlinks."""
-    try:
-        real_root = os.path.realpath(root)
-        real_candidate = os.path.realpath(candidate)
-        return os.path.commonpath([real_root, real_candidate]) == real_root
-    except (OSError, ValueError):
-        return False
-
-
-def _parse_manifest_services(manifest_files: list[str]) -> list[dict]:
-    """Parse startup manifests into service dicts, port-deduplicated.
-
-    Tolerates malformed agent-written manifests: non-object roots and
-    bare-string entries in ``services`` (e.g. ``["backend"]``) are
-    skipped with a warning instead of raising — an unguarded ``.get()``
-    on such an entry killed an entire fix round (round bd5578b1).
-
-    Args:
-        manifest_files (`list[str]`):
-            Paths of ``startup_*.json`` / ``startup_manifest.json``
-            files to parse, in priority order.
-
-    Returns:
-        `list[dict]`:
-            Service dicts with unique ``port`` values.  Entries gain a
-            ``_source_dir`` key when a matching agent workspace
-            directory exists (where deps are installed, unlike the
-            bare delivery clone).
-    """
-    all_services: list[dict] = []
-    seen_ports: set = set()
-    for fpath in manifest_files:
-        try:
-            with open(fpath, encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict):
-                logger.warning(
-                    "[CollectURLs] Manifest %s root is %s, not an "
-                    "object — skipping", fpath, type(data).__name__,
-                )
-                continue
-            source_dir = ""
-            fname = os.path.basename(fpath)
-            if fname.startswith("startup_") and fname.endswith(".json"):
-                agent_id = fname[len("startup_"):-len(".json")]
-                candidate = f"/workspace/agent-{agent_id}"
-                if os.path.isdir(candidate):
-                    source_dir = candidate
-            for svc in data.get("services", []) or []:
-                if not isinstance(svc, dict):
-                    logger.warning(
-                        "[CollectURLs] Skipping non-object service "
-                        "entry in %s: %r", fpath, svc,
-                    )
-                    continue
-                port = svc.get("port", 0)
-                if port and port not in seen_ports:
-                    if source_dir:
-                        svc["_source_dir"] = source_dir
-                    all_services.append(svc)
-                    seen_ports.add(port)
-        except (json.JSONDecodeError, OSError) as exc:
-            logger.warning(
-                "[CollectURLs] Failed to parse %s: %s", fpath, exc,
-            )
-    return all_services
-
-
 def _check_port_contract(
     shared_dir: str | None,
     delivery_dir: str | None,
@@ -3149,9 +2053,9 @@ def _check_port_contract(
     Parses (via regex, without executing JS) every ``vite.config.*``
     and CRA-style ``package.json`` proxy under ``delivery_dir``, and
     flags any proxy target port that is not in the declared backend
-    port set.  When no backend is declared, a target matching a declared
-    frontend port is flagged as a self-proxy; unknown external ports and
-    projects with no proxy configuration are still skipped.
+    port set.  Pure frontend / documentation projects (no declared
+    backend port) and projects with no proxy configuration are skipped
+    with zero output.
 
     Args:
         shared_dir (`str | None`):
@@ -3168,8 +2072,7 @@ def _check_port_contract(
             (matched source line), ``proxy_port``, ``expected_ports``,
             ``expected_port`` (single port when unambiguous, else
             ``None``), and ``message`` (one-line fix instruction).
-            Empty when consistent, no proxy, or no-backend proxy target
-            does not match a declared frontend port.
+            Empty when consistent, no backend declared, or no proxy.
     """
     if not delivery_dir or not os.path.isdir(delivery_dir):
         return []
@@ -3177,10 +2080,8 @@ def _check_port_contract(
     backend_ports = _collect_declared_backend_ports(
         shared_dir, delivery_dir, consensus,
     )
-    frontend_ports = _collect_declared_frontend_ports(
-        shared_dir, consensus,
-    )
-    if not backend_ports and not frontend_ports:
+    if not backend_ports:
+        # Pure frontend / doc project — nothing to validate against.
         return []
 
     sorted_ports = sorted(backend_ports)
@@ -3225,8 +2126,6 @@ def _check_port_contract(
                         continue
                     if proxy_port in backend_ports:
                         continue
-                    if not backend_ports and proxy_port not in frontend_ports:
-                        continue
                     # Recover the full source line for the report.
                     line_start = text.rfind("\n", 0, m.start()) + 1
                     line_end = text.find("\n", m.start())
@@ -3237,21 +2136,6 @@ def _check_port_contract(
                     if dedup_key in seen:
                         continue
                     seen.add(dedup_key)
-                    if not backend_ports:
-                        issues.append({
-                            "type": "self_proxy",
-                            "file": rel,
-                            "line": line_text,
-                            "proxy_port": proxy_port,
-                            "expected_ports": [],
-                            "expected_port": None,
-                            "message": (
-                                f"{rel} proxy target {proxy_port} 指向 "
-                                "frontend 自身监听端口，形成 self-proxy；"
-                                "请移除该 proxy 或声明独立 backend 端口"
-                            ),
-                        })
-                        continue
                     if single_port is not None:
                         fix = (
                             f"{rel} proxy target {proxy_port} 应改为 "
@@ -3878,108 +2762,6 @@ def _auto_partition_repos(unique_agents: list[dict]) -> list[dict]:
             "scaffold_agent": dep_aids[0],
         })
     return repos
-
-
-def _rebind_consensus_runtime_owners(
-    memory_spec: dict,
-    memory_services: dict | None,
-    config_map: dict[str, dict],
-) -> tuple[dict, dict | None]:
-    """Bind stable remembered architecture to the current agent roster."""
-    stable_spec = copy.deepcopy(memory_spec)
-    stable_services = copy.deepcopy(memory_services)
-    current_agents = [
-        {**(config or {}), "agent_id": agent_id}
-        for agent_id, config in config_map.items()
-    ]
-    current_repos = _auto_partition_repos(current_agents)
-    by_name = {
-        str(repo.get("name") or ""): repo for repo in current_repos
-    }
-    by_category = {
-        _infer_repo_category(repo): repo
-        for repo in current_repos
-        if _infer_repo_category(repo)
-    }
-    bindings: dict[str, dict] = {}
-
-    stable_repos = stable_spec.get("repos", []) or []
-    is_monorepo_rebind = (
-        len(stable_repos) == 1 and len(current_repos) > 1
-    )
-
-    for repo in stable_repos:
-        if not isinstance(repo, dict):
-            continue
-        name = str(repo.get("name") or "")
-        current = by_name.get(name) or by_category.get(
-            _infer_repo_category(repo),
-        )
-        for field in (
-            "agents",
-            "scaffold_agent",
-            "initializer_agent",
-            "service_runners",
-        ):
-            repo.pop(field, None)
-        if is_monorepo_rebind:
-            collaborators = []
-            for current_repo in current_repos:
-                for agent_id in current_repo.get("agents") or []:
-                    if agent_id not in collaborators:
-                        collaborators.append(agent_id)
-            initializer = str(
-                (current or current_repos[0]).get("scaffold_agent")
-                or ""
-            )
-        elif current:
-            collaborators = list(current.get("agents") or [])
-            initializer = str(current.get("scaffold_agent") or "")
-        else:
-            continue
-        repo["agents"] = collaborators
-        repo["scaffold_agent"] = initializer
-        repo["initializer_agent"] = initializer
-        repo["service_runners"] = [initializer] if initializer else []
-        bindings[name] = repo
-
-    if isinstance(stable_services, dict):
-        for service_name, service in (
-            stable_services.get("services") or {}
-        ).items():
-            if not isinstance(service, dict):
-                continue
-            binding = bindings.get(str(service_name))
-            probe = {
-                "name": service_name,
-                "framework": service.get("framework", ""),
-            }
-            category = _infer_repo_category(probe)
-            current_binding = by_name.get(str(service_name))
-            if current_binding is None and category:
-                current_binding = by_category.get(category)
-            for field in (
-                "agents",
-                "scaffold_agent",
-                "initializer_agent",
-                "service_runners",
-            ):
-                service.pop(field, None)
-            owner = current_binding or binding
-            if owner is None:
-                continue
-            initializer = str(
-                owner.get("initializer_agent")
-                or owner.get("scaffold_agent")
-                or ""
-            )
-            service["agents"] = list(owner.get("agents") or [])
-            service["initializer_agent"] = initializer
-            service["service_runners"] = (
-                [initializer] if initializer else []
-            )
-
-    return stable_spec, stable_services
 
 
 # -----------------------------------------------------------------------
@@ -4997,35 +3779,6 @@ class ContainerSSEBridge:
             "target_agent_id": target_agent_id,
         })
 
-    def on_user_gate_request(
-        self,
-        question: str,
-        agent_id: str,
-        task_id: str,
-        request_id: str,
-    ) -> None:
-        """Emit agent_user_gate_request — an agent is waiting on the user."""
-        self._publish("agent_user_gate_request", {
-            "execution_round_id": self.execution_round_id,
-            "question": question[:2000],
-            "agent_id": agent_id,
-            "agent_name": self._resolve_name(agent_id),
-            "task_id": task_id,
-            "request_id": request_id,
-        })
-
-    def on_user_gate_resolved(
-        self,
-        request_id: str,
-        answer: str,
-    ) -> None:
-        """Emit user_gate_resolved — the user's reply reached the agent."""
-        self._publish("user_gate_resolved", {
-            "execution_round_id": self.execution_round_id,
-            "request_id": request_id,
-            "answer": answer,
-        })
-
 
 def _guess_language(file_path: str) -> str:
     """Guess programming language from file extension."""
@@ -5067,11 +3820,6 @@ class _A2AExecutor:
     def __init__(self, sse: ContainerSSEBridge, execution_round_id: str | None = None) -> None:
         self.sse = sse
         self.execution_round_id = execution_round_id
-        # P4 confirmation broadcast text, injected by ContainerOrchestrator
-        # (this class has no requirement of its own).
-        self.confirmation_notice = ""
-        self.confirmation_question = ""
-        self.confirmation_approval: dict[str, Any] = {}
         self._httpx_clients: dict[str, Any] = {}
         # Board task description cache.  start artifact carries the
         # description but the complete artifact only has board_task_id;
@@ -5152,8 +3900,6 @@ class _A2AExecutor:
         }
 
         self.sse.on_agent_status(node_id, agent_role, "working", "Starting...")
-        artifact_success: bool | None = None
-        terminal_state = ""
 
         try:
             # Get or create httpx client
@@ -5196,10 +3942,6 @@ class _A2AExecutor:
 
                 if isinstance(inner, TaskStatusUpdateEvent):
                     state = inner.status.state.value
-                    if state in (
-                        "completed", "failed", "canceled", "cancelled",
-                    ):
-                        terminal_state = state
                     msg_text = ""
                     if inner.status.message and inner.status.message.parts:
                         for part in inner.status.message.parts:
@@ -5218,17 +3960,12 @@ class _A2AExecutor:
                     output["artifacts"].append(art_data)
                     if art_data.get("data"):
                         output["usage"] = art_data["data"].get("usage", {})
-                        artifact_success = _merge_artifact_success(
-                            artifact_success,
-                            art_data["data"].get("success"),
-                        )
                     self.sse.on_agent_artifact(
                         node_id, agent_role, art_data.get("data", {})
                     )
 
                 elif isinstance(inner, Task):
                     state = inner.status.state.value
-                    terminal_state = state
                     output["success"] = state == "completed"
                     # Extract text from Task status message
                     if inner.status and inner.status.message:
@@ -5263,11 +4000,8 @@ class _A2AExecutor:
                         if hasattr(root, "text"):
                             output["output_text"] += root.text
 
-            _finalize_node_execution_result(
-                output,
-                artifact_success=artifact_success,
-                terminal_state=terminal_state,
-            )
+            if not output["error"] and (output["artifacts"] or output["output_text"]):
+                output["success"] = True
 
         except Exception as exc:
             logger.exception("[%s] A2A request failed", agent_role)
@@ -5311,13 +4045,7 @@ class _A2AExecutor:
         Returns:
             Updated board state dict, or None on failure.
         """
-        tasks = [
-            _append_rules_recap(
-                t, self.confirmation_notice, self.confirmation_question,
-                self.confirmation_approval,
-            )
-            for t in tasks
-        ]
+        tasks = [_append_rules_recap(t) for t in tasks]
         client = await self._get_http_client(agent_url)
         try:
             resp = await client.post(
@@ -5429,13 +4157,7 @@ class _A2AExecutor:
         Returns:
             Insert result dict, or None on failure.
         """
-        tasks = [
-            _append_rules_recap(
-                t, self.confirmation_notice, self.confirmation_question,
-                self.confirmation_approval,
-            )
-            for t in tasks
-        ]
+        tasks = [_append_rules_recap(t) for t in tasks]
         client = await self._get_http_client(agent_url)
         try:
             resp = await client.post(
@@ -5525,7 +4247,6 @@ class _A2AExecutor:
         output: dict[str, Any],
         seen_task_ids: set[str],
         on_task_complete: Any,
-        on_task_failed: Any = None,
         interval: float = 15.0,
         max_duration: float = 1800.0,
     ) -> None:
@@ -5551,9 +4272,6 @@ class _A2AExecutor:
                 Task ids already surfaced to the orchestrator.
             on_task_complete (`Any`):
                 ``async (task_id, data) -> None`` completion callback.
-            on_task_failed (`Any`):
-                ``async (task_id, data) -> bool`` failure callback.  A true
-                return value means the task was redispatched for retry.
             interval (`float`, optional):
                 Seconds between reconcile passes.
             max_duration (`float`, optional):
@@ -5577,7 +4295,6 @@ class _A2AExecutor:
                     output=output,
                     seen_task_ids=seen_task_ids,
                     on_task_complete=on_task_complete,
-                    on_task_failed=on_task_failed,
                 )
             except Exception:
                 logger.warning(
@@ -5612,16 +4329,15 @@ class _A2AExecutor:
         output: dict[str, Any],
         seen_task_ids: set[str],
         on_task_complete: Any,
-        on_task_failed: Any = None,
     ) -> dict[str, int]:
         """Reconcile orchestrator progress against the agent's task board.
 
         The task board is the source of truth; the A2A event stream is only
-        an accelerator.  For every terminal task that the orchestrator has
-        not yet surfaced, a recovered result is synthesized and appended to
-        ``output["task_results"]``.  Completed tasks are pushed through
-        *on_task_complete*; failed tasks are pushed through *on_task_failed*
-        so retry and dependency cancellation still run after a disconnect.
+        an accelerator.  For every task the board marks ``completed`` that
+        the orchestrator has not yet surfaced, a recovered result is
+        synthesized, appended to ``output["task_results"]`` and pushed
+        through *on_task_complete*.  A permanently silent stream can no
+        longer desync progress because the board is polled directly.
 
         Args:
             agent_url (`str`):
@@ -5639,9 +4355,6 @@ class _A2AExecutor:
                 place as new completed tasks are reconciled.
             on_task_complete (`Any`):
                 ``async (task_id, data) -> None`` completion callback.
-            on_task_failed (`Any`):
-                ``async (task_id, data) -> bool`` failure callback.  A true
-                return value means the task was redispatched for retry.
 
         Returns:
             `dict[str, int]`:
@@ -5681,49 +4394,7 @@ class _A2AExecutor:
                 )
                 if on_task_complete:
                     await on_task_complete(tid, recovered)
-            elif status in ("failed", "cancelled"):
-                if tid in seen_task_ids:
-                    continue
-                recovered = {
-                    "board_task_id": tid,
-                    "success": False,
-                    "delivered": False,
-                    "elapsed_seconds": 0.0,
-                    "usage": {},
-                    "error": str(
-                        t.get("error")
-                        or f"Task reached terminal board state: {status}"
-                    ),
-                    "recovered_on_reconnect": True,
-                    "board_status": status,
-                }
-                output["task_results"].append(recovered)
-                seen_task_ids.add(tid)
-                self._board_task_completed.add(tid)
-                retry_scheduled = False
-                if on_task_failed:
-                    retry_scheduled = bool(
-                        await on_task_failed(tid, recovered)
-                    )
-                if retry_scheduled:
-                    _reset_board_retry_tracking(
-                        tid,
-                        seen_task_ids,
-                        self._board_task_completed,
-                        output["task_results"],
-                    )
-                    stats["pending"] += 1
-                    logger.info(
-                        "[%s] Reconciled failed task %s and scheduled retry",
-                        agent_role, tid,
-                    )
-                    continue
-                stats["recovered"] += 1
-                logger.info(
-                    "[%s] Reconciled %s task %s from board",
-                    agent_role, status, tid,
-                )
-            else:
+            elif status not in ("failed", "cancelled"):
                 stats["pending"] += 1
         return stats
 
@@ -5738,7 +4409,6 @@ class _A2AExecutor:
         on_task_complete: Any,
         all_done: asyncio.Event,
         interval: float,
-        on_task_failed: Any = None,
     ) -> None:
         """Periodically reconcile the board while the stream is consumed.
 
@@ -5764,9 +4434,6 @@ class _A2AExecutor:
                 Signalled when the board reports no pending tasks.
             interval (`float`):
                 Seconds between reconciliation passes.
-            on_task_failed (`Any`):
-                ``async (task_id, data) -> bool`` failure callback.  A true
-                return value means the task was redispatched for retry.
         """
         while not all_done.is_set():
             try:
@@ -5782,7 +4449,6 @@ class _A2AExecutor:
                     output=output,
                     seen_task_ids=seen_task_ids,
                     on_task_complete=on_task_complete,
-                    on_task_failed=on_task_failed,
                 )
             except Exception:  # pylint: disable=broad-except
                 logger.warning(
@@ -5921,8 +4587,6 @@ class _A2AExecutor:
         http_client = None
         _consecutive_fails = 0
         _seen_task_ids: set[str] = set()
-        _processed_generation = 0
-        _last_disconnect_generation = 0
 
         while _consecutive_fails <= max_reconnects:
             try:
@@ -5954,6 +4618,12 @@ class _A2AExecutor:
                         ),
                     ),
                 )
+                _seen_task_ids = {
+                    r.get("board_task_id", "")
+                    for r in output["task_results"]
+                    if r.get("board_task_id")
+                }
+
                 # Recover from artifacts lost during streaming
                 # disconnects: on reconnect, reconcile against the
                 # agent's taskboard and fire callbacks for any tasks
@@ -5962,16 +4632,14 @@ class _A2AExecutor:
                 # transient disconnect permanently desyncs
                 # orchestrator progress and cross-agent deps.
                 if _consecutive_fails > 0:
-                    reconnect_stats = await self._reconcile_board(
+                    await self._reconcile_board(
                         agent_url=agent_url,
                         agent_role=agent_role,
                         agent_id=agent_id,
                         output=output,
                         seen_task_ids=_seen_task_ids,
                         on_task_complete=on_task_complete,
-                        on_task_failed=on_task_failed,
                     )
-                    _processed_generation += reconnect_stats["recovered"]
 
                 # v117-B2: re-push in-flight tasks before resuming stream so
                 # the agent's persistent board (v117-B1) is fully synced.
@@ -6013,7 +4681,6 @@ class _A2AExecutor:
                         on_task_complete=on_task_complete,
                         all_done=_all_done,
                         interval=RECONCILE_INTERVAL,
-                        on_task_failed=on_task_failed,
                     )
                 )
                 try:
@@ -6106,7 +4773,6 @@ class _A2AExecutor:
                                 output["task_results"].append(data)
                                 if board_tid:
                                     _seen_task_ids.add(board_tid)
-                                    _processed_generation += 1
                                     # Mark this task as completed so the
                                     # exit-time flush doesn't double-emit
                                     # a cancel signal for it.
@@ -6192,23 +4858,13 @@ class _A2AExecutor:
                                     if task_success and on_task_complete:
                                         await on_task_complete(board_tid, data)
                                     elif not task_success and on_task_failed:
-                                        retry_scheduled = await on_task_failed(
-                                            board_tid, data,
-                                        )
-                                        if retry_scheduled:
-                                            _reset_board_retry_tracking(
-                                                board_tid,
-                                                _seen_task_ids,
-                                                self._board_task_completed,
-                                                output["task_results"],
-                                            )
+                                        await on_task_failed(board_tid, data)
 
                             elif art_id == "board-summary":
                                 data = art_data.get("data", {})
                                 output["usage"] = data.get("usage", {})
-                                output["task_results"] = _merge_board_summary_results(
-                                    output["task_results"],
-                                    data.get("task_results"),
+                                output["task_results"] = (
+                                    data.get("task_results", output["task_results"])
                                 )
 
                         elif isinstance(inner, Task):
@@ -6227,31 +4883,6 @@ class _A2AExecutor:
                     _watchdog.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await _watchdog
-
-                # A short-lived stream can finish before the periodic
-                # watchdog's first poll.  Reconcile once synchronously so
-                # cancelled tasks and any final artifact lost at stream
-                # shutdown still trigger their terminal callbacks.
-                final_stats = await self._reconcile_board(
-                    agent_url=agent_url,
-                    agent_role=agent_role,
-                    agent_id=agent_id,
-                    output=output,
-                    seen_task_ids=_seen_task_ids,
-                    on_task_complete=on_task_complete,
-                    on_task_failed=on_task_failed,
-                )
-                if final_stats["pending"] > 0:
-                    logger.info(
-                        "[%s] Final reconcile found %d pending task(s); "
-                        "re-entering board execution",
-                        agent_role, final_stats["pending"],
-                    )
-                    if http_client:
-                        await http_client.aclose()
-                        http_client = None
-                    await asyncio.sleep(1)
-                    continue
 
                 # Streaming ended normally — no reconnect needed
                 break
@@ -6276,18 +4907,21 @@ class _A2AExecutor:
                 )
                 if reconnectable and _consecutive_fails < max_reconnects:
                     # Reset counter if streaming made genuine progress
-                    if _processed_generation > _last_disconnect_generation:
-                        new_progress = (
-                            _processed_generation
-                            - _last_disconnect_generation
-                        )
+                    _current_ids = {
+                        r.get("board_task_id", "")
+                        for r in output["task_results"]
+                        if r.get("board_task_id")
+                    }
+                    _genuinely_new = _current_ids - _seen_task_ids
+                    if _genuinely_new:
                         logger.info(
                             "[%s] Streaming progressed (%d new "
-                            "processed task event(s)), resetting reconnect "
+                            "task(s): %s), resetting reconnect "
                             "counter",
-                            agent_role, new_progress,
+                            agent_role, len(_genuinely_new),
+                            ", ".join(list(_genuinely_new)[:3]),
                         )
-                        _last_disconnect_generation = _processed_generation
+                        _seen_task_ids = _current_ids
                         _consecutive_fails = 0
                     elif isinstance(exc, _StreamIdleTimeout):
                         # An idle timeout is only a *failure* if the agent
@@ -6343,7 +4977,6 @@ class _A2AExecutor:
                         output=output,
                         seen_task_ids=_seen_task_ids,
                         on_task_complete=on_task_complete,
-                        on_task_failed=on_task_failed,
                     )
                 break
 
@@ -6412,11 +5045,8 @@ class _RequirementWatcherContext:
     node_agent: dict[str, str]               # node_id -> agent_id
     agent_tasks_map: dict[str, list[dict]]   # agent_id -> [task dicts]
     dependents_map: dict[str, list[tuple[str, str]]]
-    failure_dependents_map: dict[str, list[tuple[str, str]]]
     cross_blocks: dict[str, set[str]]
     completed: set[str]
-    verify_tasks: dict[str, str]             # verifier agent -> active task id
-    runtime_verify_lock: asyncio.Lock = dc_field(default_factory=asyncio.Lock)
 
     # Known requirement state — populated on first change event
     known_requirement_ids: set[str] = dc_field(default_factory=set)
@@ -6866,25 +5496,6 @@ def _make_submit_plan_tool() -> dict:
                                 "items": {"type": "string"},
                                 "description": "涉及的文件路径",
                             },
-                            "target_service": {
-                                "type": "string",
-                                "description": (
-                                    "此子任务修改的 services.json 服务名；"
-                                    "若文件尚未生成，使用 consensus repo name"
-                                ),
-                            },
-                            "deployment_effect": {
-                                "type": "string",
-                                "enum": [
-                                    "none",
-                                    "modify_existing",
-                                    "add_service",
-                                ],
-                                "description": (
-                                    "是否改变部署拓扑；新增服务、端口或"
-                                    "独立进程必须选择 add_service"
-                                ),
-                            },
                             "depends_on": {
                                 "type": "array",
                                 "items": {"type": "string"},
@@ -6894,7 +5505,6 @@ def _make_submit_plan_tool() -> dict:
                         "required": [
                             "id", "description",
                             "parent_requirements", "files",
-                            "target_service", "deployment_effect",
                         ],
                     },
                 },
@@ -7062,25 +5672,12 @@ class ContainerOrchestrator:
         self.executor = _A2AExecutor(sse=self.sse, execution_round_id=self.execution_round_id)
         # Wire dual-write so per-task lifecycle artifacts land in
         # AgentTaskItem (WorkSpace gantt source).
-        self.executor.confirmation_notice = _confirmation_notice_for(
-            getattr(self, "requirement", "") or "",
-        )
-        self.executor.confirmation_question = _confirmation_question_for(
-            getattr(self, "requirement", "") or "",
-        )
         self.executor._on_board_task_status_change = self._dual_write_board_task_status
         # Wire v117-B2 reconnect repush (method lives here, fires in the
         # executor's streaming-reconnect path).
         self.executor._repush_pending_on_reconnect = (
             self._v117_repush_pending_on_reconnect
         )
-        # Round-owned deterministic preflight state.  Unlike runtime user
-        # gates attached to a board task, this is created before any board
-        # is pushed/executed and is therefore the sole owner of an explicit
-        # requirement-level confirmation.
-        self._round_preflight_gate: dict[str, Any] | None = None
-        self._round_preflight_reply: asyncio.Future | None = None
-        self._round_preflight_result: asyncio.Future | None = None
 
         self._agent_instances: dict[str, Any] = {}
 
@@ -7270,23 +5867,9 @@ class ContainerOrchestrator:
             ),
         )
 
-    def _set_cached_task_status(
-        self,
-        agent_id: str,
-        task_id: str,
-        status: str,
-    ) -> bool:
-        """Mirror a live task-board transition into the dispatch cache."""
-        cache = getattr(self, "_task_dispatch_cache", None) or {}
-        task = cache.get((agent_id, task_id))
-        if not isinstance(task, dict):
-            return False
-        task["status"] = status
-        return True
-
     async def _redispatch_task_v115(
         self, agent_id: str, task_id: str,
-    ) -> bool:
+    ) -> None:
         """v115-2a: re-send a task after retry backoff via push_tasks_to_agent.
 
         Looks up the agent URL from ``self._agent_instances`` and the original
@@ -7298,10 +5881,6 @@ class ContainerOrchestrator:
                 The agent role ID that owns the task.
             task_id (`str`):
                 The board task ID to retry.
-
-        Returns:
-            `bool`:
-                True only when the task was accepted by the live board.
         """
         inst = self._agent_instances.get(agent_id)
         if not inst:
@@ -7309,14 +5888,14 @@ class ContainerOrchestrator:
                 "[v115-2a] redispatch %s/%s: no agent instance found, skip",
                 agent_id, task_id,
             )
-            return False
+            return
         agent_url = getattr(inst, "url", None)
         if not agent_url:
             logger.warning(
                 "[v115-2a] redispatch %s/%s: agent instance has no URL, skip",
                 agent_id, task_id,
             )
-            return False
+            return
         task_dict = self._task_dispatch_cache.get((agent_id, task_id))
         if not task_dict:
             logger.warning(
@@ -7324,7 +5903,7 @@ class ContainerOrchestrator:
                 "(task built before cache was populated?), skip",
                 agent_id, task_id,
             )
-            return False
+            return
         # v140 — force-reset status to "pending" before re-pushing.
         # Original cached `status` may be "blocked" (set at consensus
         # time when cross-agent deps existed).  Those deps were
@@ -7350,20 +5929,17 @@ class ContainerOrchestrator:
                     "[v115-2a] redispatched task %s/%s to %s",
                     agent_id, task_id, agent_url,
                 )
-                return True
             else:
                 logger.warning(
                     "[v115-2a] push_tasks_to_agent returned None for "
                     "%s/%s (agent may be unreachable)",
                     agent_id, task_id,
                 )
-                return False
         except Exception as _e:
             logger.warning(
                 "[v115-2a] push_tasks_to_agent raised for %s/%s: %s",
                 agent_id, task_id, _e,
             )
-            return False
 
     async def _invoke_agent_for_plan(
         self,
@@ -7371,11 +5947,11 @@ class ContainerOrchestrator:
         planner_prompt: str,
         timeout: float = 300.0,
     ) -> str:
-        """Request a plan JSON through the sidecar's read-only A2A path.
+        """v126 T7: request a plan JSON from an agent without real edit.
 
-        The request intentionally bypasses the shared worker task board.
-        Plan critique is batched, so board-backed synthetic tasks would start
-        competing board executors and race on ``current_task_id``.
+        Pushes a synthetic task tagged `plan-critique-plan-only` to the
+        agent's taskboard. Agent is expected (per SECTION_PLAN_CRITIQUE)
+        to return only a JSON block and not invoke edit/write/bash.
 
         Returns the agent's text response, or empty string on timeout /
         failure. Caller parses via parse_planner_output.
@@ -7384,51 +5960,52 @@ class ContainerOrchestrator:
         inst = self._agent_instances.get(agent_id)
         if not inst:
             return ""
-        confirmation_notice = getattr(
-            self.executor, "confirmation_notice", "",
+        # v126 T7 fix: task_id uses `-` not `/` — the A2A sidecar routes
+        # `/taskboard/tasks/{task_id}` with a single path segment; embedding
+        # slashes makes the URL `/taskboard/tasks/plan-critique/<agent>/<ts>`
+        # which has 3 extra segments → FastAPI returns 405, the poll loop
+        # times out 300s, and every critique degrades to force_pass.
+        # Round 157 logged 245 × 405 before being killed.
+        synthetic_task = {
+            "task_id": f"plan-critique-{agent_id}-{int(time.monotonic()*1000)}",
+            "description": planner_prompt,
+            "status": "pending",
+            "metadata": {
+                "plan_critique_plan_only": "true",
+                "skip_plan_critique": "true",  # don't recursively gate
+            },
+        }
+        # Push + poll a dedicated "plan reply" channel; for MVP we reuse
+        # the existing executor.push_tasks_to_agent and poll the task
+        # board for the completed synthetic task's output.
+        board = await self.executor.push_tasks_to_agent(
+            inst.url, [synthetic_task],
         )
-        direct_prompt = planner_prompt
-        gate = getattr(self, "_round_preflight_gate", None) or {}
-        preflight_approved = (
-            gate.get("state") == "approved"
-            and gate.get("answer") == "yes"
-        )
-        if confirmation_notice and preflight_approved:
-            direct_prompt += (
-                "\n\n本轮需求确认已由 orchestrator 中央预检统一批准。"
-                "该批准在正式任务分发时绑定；不要加入第二次确认步骤。"
-            )
-        direct_prompt += (
-            "\n\n你现在处于只读计划阶段。不得在计划阶段调用任何确认工具；"
-            "计划中不得加入 `mcp__user-gate__request_confirmation`；"
-            "需求级确认由平台中央预检唯一处理。只输出计划要求的 JSON。"
-        )
-        node_id = (
-            f"plan-critique-{agent_id}-{int(time.monotonic() * 1000)}"
-        )
-        try:
-            result = await asyncio.wait_for(
-                self.executor.execute_node(
-                    node_id=node_id,
-                    agent_url=inst.url,
-                    agent_role=agent_id,
-                    context=direct_prompt,
-                    metadata={
-                        "plan_critique_plan_only": "true",
-                        "skip_plan_critique": "true",
-                    },
-                ),
-                timeout=timeout,
-            )
-        except (asyncio.TimeoutError, Exception) as exc:
-            logger.warning(
-                "[plan-critique] direct planner request failed for %s: %s",
-                agent_id, exc,
-            )
+        if board is None:
             return ""
-        if not result.get("success"):
-            return ""
-        return str(result.get("output_text", "") or "")
+        # v119.16 — wake the sidecar's board_loop via A2A streaming.
+        # push_tasks_to_agent only POSTs to /tasks; the sidecar's
+        # execute() is invoked only on incoming A2A messages.  Without
+        # this wake, the synthetic task sits pending forever and
+        # _await_plan_reply times out (round 165 RCA).
+        # Background task so we can poll concurrently — the streaming
+        # call returns when the sidecar has drained the board (which
+        # includes the synthetic task we just pushed).
+        import asyncio as _asyncio
+        _asyncio.create_task(self.executor.execute_board(
+            agent_url=inst.url,
+            agent_role=agent_id,
+            context=(
+                "Plan-critique synthetic task pushed to your board. "
+                "Run it via the standard board flow."
+            ),
+            agent_id=agent_id,
+        ))
+        return await self._await_plan_reply(
+            agent_id=agent_id,
+            task_id=synthetic_task["task_id"],
+            timeout=timeout,
+        )
 
     async def _invoke_agent_for_critic(
         self,
@@ -7436,11 +6013,11 @@ class ContainerOrchestrator:
         critic_prompt: str,
         timeout: float = 300.0,
     ) -> str:
-        """Run a critic prompt through the sidecar's read-only A2A path.
+        """Push a critic synthetic task to the agent sidecar.
 
-        Uses metadata ``plan_critique_critic="true"`` so the sidecar routes
-        directly to ``_handle_critic_query`` without mutating or executing
-        the shared worker task board.
+        Mirrors `_invoke_agent_for_plan` but uses metadata
+        ``plan_critique_critic="true"`` so the sidecar routes to
+        ``_handle_critic_query`` (read-only critic prompt).
 
         .. warning::
             Requires sidecar Task 3 (``_handle_critic_query``) to be
@@ -7468,33 +6045,39 @@ class ContainerOrchestrator:
         inst = self._agent_instances.get(agent_id)
         if not inst:
             return ""
-        node_id = (
-            f"plan-critique-critic-{agent_id}-"
-            f"{uuid.uuid4().hex[:12]}"
+        synthetic_task = {
+            "task_id": (
+                f"plan-critique-critic-{agent_id}-"
+                f"{uuid.uuid4().hex[:12]}"
+            ),
+            "description": critic_prompt,
+            "status": "pending",
+            "metadata": {
+                "plan_critique_critic": "true",
+                "skip_plan_critique": "true",  # prevent recursion
+            },
+        }
+        board = await self.executor.push_tasks_to_agent(
+            inst.url, [synthetic_task],
         )
-        try:
-            result = await asyncio.wait_for(
-                self.executor.execute_node(
-                    node_id=node_id,
-                    agent_url=inst.url,
-                    agent_role=agent_id,
-                    context=critic_prompt,
-                    metadata={
-                        "plan_critique_critic": "true",
-                        "skip_plan_critique": "true",
-                    },
-                ),
-                timeout=timeout,
-            )
-        except (asyncio.TimeoutError, Exception) as exc:
-            logger.warning(
-                "[plan-critique] direct critic request failed for %s: %s",
-                agent_id, exc,
-            )
+        if board is None:
             return ""
-        if not result.get("success"):
-            return ""
-        return str(result.get("output_text", "") or "")
+        # Wake the sidecar's board loop (mirrors _invoke_agent_for_plan)
+        import asyncio as _asyncio
+        _asyncio.create_task(self.executor.execute_board(
+            agent_url=inst.url,
+            agent_role=agent_id,
+            context=(
+                "Plan-critique critic synthetic task pushed to your "
+                "board. Run it via the standard board flow."
+            ),
+            agent_id=agent_id,
+        ))
+        return await self._await_plan_reply(
+            agent_id=agent_id,
+            task_id=synthetic_task["task_id"],
+            timeout=timeout,
+        )
 
     async def _await_plan_reply(
         self,
@@ -7585,19 +6168,6 @@ class ContainerOrchestrator:
         board_done: set = getattr(
             getattr(self, "executor", None), "_board_task_completed", set(),
         ) or set()
-        live_board = await self.executor.get_agent_taskboard(agent_url)
-        if live_board is None:
-            logger.warning(
-                "[v117-B2] reconnect: live board unavailable for %s; "
-                "skip re-push to avoid overwriting unknown task states",
-                agent_id,
-            )
-            return 0
-        live_status = {
-            str(task.get("task_id") or ""): str(task.get("status") or "")
-            for task in (live_board.get("tasks") or [])
-            if isinstance(task, dict) and task.get("task_id")
-        }
         pending = []
         for key, task in cache.items():
             if not isinstance(key, tuple) or len(key) != 2:
@@ -7605,31 +6175,13 @@ class ContainerOrchestrator:
             cached_agent_id, _task_id = key
             if cached_agent_id != agent_id:
                 continue
-            cached_status = (
-                str(task.get("status") or "")
-                if isinstance(task, dict)
-                else ""
-            )
-            # Preserve all explicit terminal cache states.  The executor's
-            # historical `_board_task_completed` set means "terminal for
-            # shutdown flush", so it can also contain failed/cancelled ids.
-            if cached_status in (
-                "completed", "failed", "cancelled", "canceled",
-            ):
+            # Skip tasks we've confirmed completed
+            if isinstance(task, dict) and task.get("status") == "completed":
                 continue
             if _task_id in board_done:
                 if isinstance(task, dict):
                     task["status"] = "completed"
                 continue
-            if _task_id in live_status:
-                if isinstance(task, dict):
-                    task["status"] = live_status[_task_id]
-                continue
-            if isinstance(task, dict):
-                if cached_status in (
-                    "in_progress", "running", "working",
-                ):
-                    task["status"] = "pending"
             pending.append(task)
         if not pending:
             return 0
@@ -7776,16 +6328,6 @@ class ContainerOrchestrator:
         project_id = round_data.get("project")
         self.project_id = str(project_id) if project_id else self.project_id
         self.requirement = round_data.get("requirement_text", "") or self.requirement
-        # Refresh the P4 confirmation broadcast for the new requirement.
-        try:
-            self.executor.confirmation_notice = _confirmation_notice_for(
-                self.requirement or "",
-            )
-            self.executor.confirmation_question = _confirmation_question_for(
-                self.requirement or "",
-            )
-        except Exception:
-            logger.exception("[user-gate] notice refresh failed")
         options = round_data.get("options") or {}
         self.max_rounds = options.get("max_rounds", self.max_rounds)
         self.skip_acceptance = options.get("skip_validation", self.skip_acceptance)
@@ -8208,8 +6750,7 @@ class ContainerOrchestrator:
                 utterance_parts.append(f"- {c.get('content', '')}")
 
         utterance = "\n".join(utterance_parts) or project_description or ""
-        if not self.requirement:
-            self.requirement = utterance
+        self.requirement = utterance  # Update for downstream
 
         intent = IntentRequest(
             user_id=f"project-{self.project_id}",
@@ -8455,155 +6996,11 @@ class ContainerOrchestrator:
             )
             return profile, None
 
-        def _build_team_selector_model():
-            """Build a callable model for TeamSelector._call_model.
-
-            Contract (来源: src/hivecore_core/aa/_team_selector.py:510-559):
-            ``model(messages, **kwargs)`` where messages may contain a
-            ``system`` role entry; returns normalized ``.content`` blocks
-            plus a compatibility ``.text`` value.
-            Without this wiring ``_analyze_dependencies`` silently falls
-            back to heuristics (0 edges → task graph loses all ordering).
-            """
-            from orchestration._coupling_estimator import _llm_client_and_model
-
-            client, model_name = _llm_client_and_model()
-
-            class _Resp:
-                """Normalize Anthropic response blocks for TeamSelector."""
-
-                def __init__(self, response) -> None:
-                    self.content: list[dict] = []
-                    text_parts: list[str] = []
-                    for block in (response.content or []):
-                        block_type = getattr(block, "type", "")
-                        if block_type == "text":
-                            text = getattr(block, "text", "")
-                            self.content.append({
-                                "type": "text",
-                                "text": text,
-                            })
-                            text_parts.append(text)
-                        elif block_type == "tool_use":
-                            self.content.append({
-                                "type": "tool_use",
-                                "id": getattr(block, "id", ""),
-                                "name": getattr(block, "name", ""),
-                                "input": getattr(block, "input", {}) or {},
-                            })
-                    self.text = "".join(text_parts)
-
-            def _anthropic_tools(tools: list[dict]) -> list[dict]:
-                """Convert TeamSelector's OpenAI tools to Anthropic tools."""
-                converted: list[dict] = []
-                for tool in tools:
-                    function = tool.get("function") or {}
-                    converted.append({
-                        "name": function.get("name", ""),
-                        "description": function.get("description", ""),
-                        "input_schema": function.get("parameters") or {
-                            "type": "object",
-                            "properties": {},
-                        },
-                    })
-                return converted
-
-            def _anthropic_messages(messages: list[dict]) -> list[dict]:
-                """Convert TeamSelector tool turns to Anthropic messages."""
-                converted: list[dict] = []
-                pending_tool_results: list[dict] = []
-
-                def _flush_tool_results() -> None:
-                    if pending_tool_results:
-                        converted.append({
-                            "role": "user",
-                            "content": list(pending_tool_results),
-                        })
-                        pending_tool_results.clear()
-
-                for message in messages:
-                    role = message.get("role", "")
-                    if role == "system":
-                        continue
-                    if role == "tool":
-                        pending_tool_results.append({
-                            "type": "tool_result",
-                            "tool_use_id": message.get(
-                                "tool_call_id", "",
-                            ),
-                            "content": message.get("content", ""),
-                        })
-                        continue
-
-                    _flush_tool_results()
-                    tool_calls = message.get("tool_calls") or []
-                    if role == "assistant" and tool_calls:
-                        blocks: list[dict] = []
-                        content = message.get("content", "")
-                        if isinstance(content, str) and content:
-                            blocks.append({
-                                "type": "text",
-                                "text": content,
-                            })
-                        for tool_call in tool_calls:
-                            function = tool_call.get("function") or {}
-                            arguments = function.get("arguments") or {}
-                            if isinstance(arguments, str):
-                                arguments = json.loads(arguments)
-                            blocks.append({
-                                "type": "tool_use",
-                                "id": tool_call.get("id", ""),
-                                "name": function.get("name", ""),
-                                "input": arguments,
-                            })
-                        converted.append({
-                            "role": "assistant",
-                            "content": blocks,
-                        })
-                    elif role in ("user", "assistant"):
-                        converted.append({
-                            "role": role,
-                            "content": message.get("content", ""),
-                        })
-
-                _flush_tool_results()
-                return converted
-
-            def _model(messages: list, **kwargs):
-                system = "\n".join(
-                    m.get("content", "") for m in messages
-                    if m.get("role") == "system"
-                ) or None
-                chat = _anthropic_messages(messages)
-                extra: dict = {}
-                if kwargs.get("tools"):
-                    extra["tools"] = _anthropic_tools(kwargs["tools"])
-                resp = client.messages.create(
-                    model=model_name,
-                    max_tokens=2048,
-                    system=system,
-                    messages=chat,
-                    **extra,
-                )
-                return _Resp(resp)
-
-            return _model
-
         orchestrator = AssistantOrchestrator(
             system_registry=SystemRegistry(),
             spawn_factory=_container_spawn_factory,
             enable_multi_agent=True,
         )
-        try:
-            orchestrator.set_team_selector_model(_build_team_selector_model())
-            logger.info(
-                "TeamSelector model wired — LLM dependency analysis enabled"
-            )
-        except Exception as exc:
-            logger.warning(
-                "TeamSelector model wiring failed, dependency analysis "
-                "falls back to heuristics: %s", exc,
-            )
         orchestrator.register_candidates(candidate_profiles)
 
         logger.info(
@@ -9068,15 +7465,6 @@ class ContainerOrchestrator:
         - /workspace/shared/references/   — user-uploaded documents
         - /workspace/shared/prototypes/   — design session EPGZ files
         - /workspace/shared/references/_index.md — manifest for agents
-
-        Uploaded archives (``.zip`` / ``.tar`` / ``.tar.gz`` / ``.tgz``)
-        are safely expanded into ``references/<archive-basename>/`` and
-        the manifest lists their member files instead of the opaque
-        archive name. Every manifest entry carries a trailing
-        ``— machine_readable: yes/no`` label (parsed verbatim by the
-        acceptance layer): image/text formats are ``yes``, everything
-        else is ``no``. Failed or unsupported expansion keeps the
-        original single-line entry.
         """
         refs_dir = os.path.join(self._shared_dir, "references")
         proto_dir = os.path.join(self._shared_dir, "prototypes")
@@ -9092,15 +7480,12 @@ class ContainerOrchestrator:
 
         for finfo in project_files:
             name = finfo.get("name", "unknown")
-            file_type = finfo.get("file_type", "?")
-            extracted = finfo.get("extracted_text", "")
-            summary = finfo.get("content_summary", "")
-            url = finfo.get("url", "")
-            safe_name = name.replace("/", "_").replace("\\", "_")
 
             # Write extracted text as readable reference
-            has_text_ref = False
+            extracted = finfo.get("extracted_text", "")
+            summary = finfo.get("content_summary", "")
             if extracted or summary:
+                safe_name = name.replace("/", "_").replace("\\", "_")
                 ref_path = os.path.join(refs_dir, f"{safe_name}.md")
                 with open(ref_path, "w", encoding="utf-8") as f:
                     f.write(f"# {name}\n\n")
@@ -9108,50 +7493,23 @@ class ContainerOrchestrator:
                         f.write(f"## Summary\n\n{summary}\n\n")
                     if extracted:
                         f.write(f"## Content\n\n{extracted}\n")
-                has_text_ref = True
-                logger.info("Reference file: %s → %s", name, ref_path)
-
-            # Also try to download the raw file from S3 for binary refs
-            raw_path = ""
-            if url and not extracted:
-                if self._download_s3_url(url, refs_dir, name):
-                    raw_path = os.path.join(refs_dir, safe_name)
-
-            # Archives: expand into a sibling sub-directory so agents
-            # see the member files instead of an opaque archive name.
-            archive_base = ""
-            archive_entries: list[str] = []
-            if raw_path and _archive_kind(safe_name):
-                archive_base = _archive_base_name(safe_name)
-                archive_entries = _safe_extract_archive(
-                    raw_path, os.path.join(refs_dir, archive_base),
-                )
-
-            if archive_entries:
                 index_lines.append(
-                    f"- **{name}** ({file_type}) — archive expanded "
-                    f"to `references/{archive_base}/` "
-                    f"({len(archive_entries)} files):"
-                )
-                for rel in archive_entries:
-                    index_lines.append(
-                        f"  - `references/{archive_base}/{rel}` "
-                        f"(from archive {name}) — machine_readable: "
-                        f"{_machine_readable_label(rel)}"
-                    )
-            elif has_text_ref:
-                index_lines.append(
-                    f"- **{name}** ({file_type}): "
+                    f"- **{name}** ({finfo.get('file_type', '?')}): "
                     f"`references/{safe_name}.md`"
-                    " — machine_readable: yes"
                 )
+                logger.info("Reference file: %s → %s", name, ref_path)
             else:
                 # No text content — just note the file in the index
+                url = finfo.get("url", "")
                 index_lines.append(
-                    f"- **{name}** ({file_type})"
+                    f"- **{name}** ({finfo.get('file_type', '?')})"
                     + (f" — URL: {url}" if url else " — no text content")
-                    + f" — machine_readable: {_machine_readable_label(name)}"
                 )
+
+            # Also try to download the raw file from S3 for binary refs
+            url = finfo.get("url", "")
+            if url and not extracted:
+                self._download_s3_url(url, refs_dir, name)
 
         # --- Design prototypes ---
         design_sessions = self.config.get("design_sessions", [])
@@ -9327,7 +7685,6 @@ class ContainerOrchestrator:
         self,
         agent_cfg: dict,
         peers: dict[str, dict],
-        self_a2a_url: str = "",
     ) -> str:
         """Build per-agent MCP config JSON for ``--mcp-config``.
 
@@ -9336,22 +7693,9 @@ class ContainerOrchestrator:
            (e.g. mcp-metaso configured in start.sh)
         2. **Manifest MCP servers** from agent's profile (role-specific tools)
         3. **peer-comm** MCP server for A2A inter-agent communication
-        4. **reflection** / **playwright** / **user-gate** built-in servers
 
         Additional MCP servers can be pushed dynamically by the MCP Agent
         via the ``PATCH /agent/mcp-config`` hot-reload endpoint.
-
-        Args:
-            agent_cfg (`dict`):
-                Per-agent config (carries ``agent_id``, manifest MCP, ...).
-            peers (`dict[str, dict]`):
-                Team-peer map (excludes self) for peer-comm.
-            self_a2a_url (`str`, optional):
-                The agent's OWN A2A base URL (e.g. ``http://127.0.0.1:48001``).
-                Used to derive ``A2A_PORT`` for the user-gate server so it can
-                reach this agent's own task board. When blank, the user-gate
-                server falls back to the ``A2A_PORT`` inherited from the
-                sidecar container env (default 48001, see start.sh).
 
         Returns:
             JSON string for Claude CLI ``--mcp-config`` flag, or empty string.
@@ -9411,23 +7755,6 @@ class ContainerOrchestrator:
             "env": {
                 "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright-browsers",
             },
-        }
-
-        # 6. user-gate MCP server — human-in-the-loop confirmation.
-        # ``request_confirmation`` blocks the agent's current task and waits
-        # for a user reply, polling this agent's OWN task board. It needs
-        # A2A_PORT to reach ``http://127.0.0.1:{port}/taskboard``.
-        user_gate_env = {"AGENT_ID": agent_id}
-        _a2a_port = ""
-        if self_a2a_url:
-            # self_a2a_url is "http://127.0.0.1:{port}"; take the trailing port.
-            _a2a_port = self_a2a_url.rsplit(":", 1)[-1].strip("/")
-        if _a2a_port.isdigit():
-            user_gate_env["A2A_PORT"] = _a2a_port
-        servers["user-gate"] = {
-            "command": "python3",
-            "args": ["-m", "user_gate.server"],
-            "env": user_gate_env,
         }
 
         if not servers:
@@ -10251,53 +8578,9 @@ class ContainerOrchestrator:
             )
             return await self.run_hierarchical()
 
-        final_result: dict[str, Any] = {
-            "success": False,
-            "summary": "",
-            "acceptance": {},
-            "files": [],
-            "s3_keys": {},
-            "file_details": [],
-            "rounds": [],
-            "total_rounds": 0,
-        }
-
         # Phase A-1: Fetch data from API and build TaskGraph (new mode)
         # Or use pre-built graph_data from config (legacy mode)
-        legacy_mode = "graph_data" in self.config
-        if not legacy_mode:
-            # New-mode containers may start with an empty requirement. This
-            # fetch is the sole read-only phase allowed before the barrier; it
-            # refreshes the authoritative requirement used to derive the gate.
-            graph_data, agent_configs, llm_config = await self._fetch_and_plan()
-
-        # The deterministic confirmation is the sole pre-write barrier. Legacy
-        # mode reaches it at entry; new mode reaches it immediately after the
-        # read-only fetch above and before contract/reference/skill writes.
-        if _confirmation_question_for(self.requirement):
-            preflight_reply_task = asyncio.create_task(
-                self._user_gate_watcher()
-            )
-            await asyncio.sleep(0)
-            try:
-                gate = await self._await_round_preflight()
-            finally:
-                preflight_reply_task.cancel()
-                try:
-                    await preflight_reply_task
-                except (asyncio.CancelledError, Exception):
-                    pass
-            if gate is None:
-                final_result["summary"] = (
-                    "用户拒绝执行前确认，未启动任何写入或交付流程"
-                )
-                self.sse.on_progress(
-                    phase="failed",
-                    message=final_result["summary"],
-                )
-                return final_result
-
-        if legacy_mode:
+        if "graph_data" in self.config:
             # Legacy mode: Celery already built the graph
             graph_data = self.config["graph_data"]
             agent_configs = self.config["agent_configs"]
@@ -10305,6 +8588,10 @@ class ContainerOrchestrator:
             # Store requirements_data for topology visualization
             if self.config.get("requirements_data"):
                 self._requirements_data = self.config["requirements_data"]
+        else:
+            # New mode: fetch from API and build graph in-container
+            graph_data, agent_configs, llm_config = await self._fetch_and_plan()
+
         # peer-comm push bootstrap: seed shared/contracts/api_spec.json.
         # Placed after both mode branches so agent_configs is guaranteed set
         # (it holds the canonical role enum needed for backend-owner matching).
@@ -10361,6 +8648,17 @@ class ContainerOrchestrator:
         current_graph_data = graph_data
         self.config["_original_graph_data"] = graph_data
         rounds_history: list[dict] = []
+        final_result: dict[str, Any] = {
+            "success": False,
+            "summary": "",
+            "acceptance": {},
+            "files": [],
+            "s3_keys": {},
+            "file_details": [],
+            "rounds": [],
+            "total_rounds": 0,
+        }
+
         self.sse.on_execution_started()
         self._start_live_patch_collector()
 
@@ -10504,14 +8802,6 @@ class ContainerOrchestrator:
                     # None score to 0.0 so downstream comparisons are safe.
                     if score is None:
                         score = 0.0
-
-                # P0: hoist the continuation bundle key so it survives
-                # regardless of which final_result.update path wins —
-                # the per-path update dicts copy selected keys only.
-                if round_result.get("continuation_s3_key"):
-                    final_result["continuation_s3_key"] = (
-                        round_result["continuation_s3_key"]
-                    )
 
                 # Check if passed
                 if (
@@ -11384,23 +9674,7 @@ class ContainerOrchestrator:
                 message=f"[Round {round_num}] Preparing delivery...",
             )
             # Ensure all agent commits are in bare repos before cloning
-            if self.workspace.ensure_all_pushed() is False:
-                self.sse.on_topology_update("accept-main", "failed")
-                round_result["acceptance"] = {
-                    "status": "failed",
-                    "score": 0,
-                    "recommendations": [
-                        "Delivery integration conflict: agent commits "
-                        "could not be merged without overwriting work",
-                    ],
-                }
-                round_result["skill_install_report"] = (
-                    self._build_skill_install_report()
-                )
-                round_result["agent_usage"] = list(
-                    self.executor._agent_usage
-                )
-                return round_result
+            self.workspace.ensure_all_pushed()
 
             delivery_dir = self.workspace.clone_for_acceptance(
                 "/workspace/delivery"
@@ -11435,11 +9709,6 @@ class ContainerOrchestrator:
                 round_result["skill_install_report"] = self._build_skill_install_report()
                 round_result["agent_usage"] = list(self.executor._agent_usage)
                 return round_result
-
-        # Locked topology is an execution invariant, not an acceptance
-        # feature.  Validate it even when callers intentionally skip the
-        # acceptance phase.
-        self._validate_locked_runtime_artifacts()
 
         # Phase E: Acceptance
         if self.skip_acceptance:
@@ -11511,10 +9780,6 @@ class ContainerOrchestrator:
                 self._last_accept_prior_failures = list(self._task_failures)
                 self._task_failures = []
 
-        # Pre-acceptance repair hooks may have touched delivery artifacts.
-        # Recheck immediately before anything is uploaded.
-        self._validate_locked_runtime_artifacts()
-
         self.sse.on_topology_update("accept-main", "completed")
         self._merge_port_mismatch_into_acceptance(acceptance)
         round_result["acceptance"] = acceptance
@@ -11530,7 +9795,6 @@ class ContainerOrchestrator:
         # Try to build frontend project for static delivery
         upload_dir = self.workspace.repo_dir
         build_dir = self._build_frontend_if_needed(upload_dir)
-        self._validate_locked_runtime_artifacts()
 
         if self._use_delivery_repo:
             files = self.workspace.list_files(upload_dir)
@@ -11559,7 +9823,6 @@ class ContainerOrchestrator:
         round_result["files"] = files
         round_result["s3_keys"] = s3_keys
         self._enrich_file_details_with_git(upload_dir, file_details, round_result)
-        self._upload_continuation_bundle(round_result)
         round_result["file_details"] = file_details
         round_result["agent_usage"] = list(self.executor._agent_usage)
         self.sse.on_topology_update("deliver-main", "completed")
@@ -11926,10 +10189,6 @@ class ContainerOrchestrator:
                         "to consensus",
                         len(pending),
                     )
-            _rt_phase, _rt_msg = _rework_stage_progress(
-                round_num, "roundtable", count=len(work_nodes),
-            )
-            self.sse.on_progress(phase=_rt_phase, message=_rt_msg)
             _, consensus_plans = await self._run_consensus(
                 work_nodes, config_map, llm_config,
                 acceptance_feedback=fix_feedback,
@@ -12137,31 +10396,41 @@ class ContainerOrchestrator:
         # key steps so the agent executes them directly.
         for aid, task_list in agent_tasks_map.items():
             if task_list:
-                template = str(
-                    (config_map.get(aid, {}) or {}).get("template") or ""
-                )
-                task_list.append(
-                    _build_fix_verify_delivery_task(aid, template)
-                )
-
-        # A gated fix round is part of the same execution round, not a new
-        # board-local confirmation.  Reuse the persisted central approval
-        # identity so sidecars receive the same complete token as the first
-        # dispatch (normal, ungated fix rounds keep their old behavior).
-        if _confirmation_question_for(self.requirement):
-            gate = await self._await_round_preflight()
-            if gate is None:
-                round_result["acceptance"] = {
-                    "status": "failed",
-                    "score": 0,
-                    "recommendations": ["用户拒绝了执行前确认"],
-                }
-                round_result["skill_install_report"] = (
-                    self._build_skill_install_report()
-                )
-                round_result["agent_usage"] = list(self.executor._agent_usage)
-                return round_result
-            self._attach_round_preflight_approval(agent_tasks_map, gate)
+                task_list.append({
+                    "task_id": f"{aid}/fix-verify-deliver",
+                    "description": (
+                        "修复完成后，执行以下验证和交付步骤：\n\n"
+                        "## Step 1: 更新 startup manifest\n\n"
+                        "更新仓库根目录的 `startup_manifest.json`"
+                        "（格式：`{\"services\": [{\"name\",\"install\","
+                        "\"start\",\"port\",\"health\"}]}`）。\n\n"
+                        "## Step 2: 重新构建并启动服务\n\n"
+                        "```bash\n"
+                        "fuser -k {port}/tcp 2>/dev/null || true\n"
+                        "sleep 1\n"
+                        "# 执行 install + build（如果有）\n"
+                        "stdbuf -oL -eL nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
+                        "sleep 3\n"
+                        "curl -sf http://localhost:{port}{health}\n"
+                        "```\n"
+                        "**验证通过后保持服务运行。**\n\n"
+                        "## Step 2.5: 端点完整性检查\n\n"
+                        "读取 `/workspace/shared/contracts/api_spec.json` "
+                        "（如存在），对你实现的每个端点跑 curl。"
+                        "返回 200/400/401 都算 OK，**404 或 connection "
+                        "refused 必须修复再提交**。前端则 "
+                        "`curl http://localhost:{port}/` 验证 HTML 返回"
+                        "含预期关键词。\n\n"
+                        "## Step 3: 提交并推送代码\n\n"
+                        "```bash\n"
+                        "git add -A && git commit -m 'fix: 修复验收问题'\n"
+                        "git pull --no-rebase origin main\n"
+                        "git push origin main\n"
+                        "```\n"
+                        "push 失败则 pull 后重试，最多 3 次。"
+                    ),
+                    "status": "pending",
+                })
 
         # Clear previous round's completed tasks from agent boards
         # to prevent task ID conflicts (e.g. req-1667 from round N
@@ -12274,17 +10543,6 @@ class ContainerOrchestrator:
             )
 
         if board_coros:
-            _bd_phase, _bd_msg = _rework_stage_progress(
-                round_num, "board",
-                count=len(acceptance_feedback or []),
-            )
-            self.sse.on_progress(
-                phase=_bd_phase,
-                total_tasks=sum(
-                    len(v) for v in agent_tasks_map.values()
-                ),
-                message=_bd_msg,
-            )
             gather_results = await asyncio.gather(
                 *board_coros, return_exceptions=True,
             )
@@ -12379,20 +10637,7 @@ class ContainerOrchestrator:
                 phase="merging",
                 message=f"[Round {round_num}] Re-merging delivery...",
             )
-            if self.workspace.ensure_all_pushed() is False:
-                self.sse.on_topology_update("accept-main", "failed")
-                round_result["acceptance"] = {
-                    "status": "failed",
-                    "score": 0,
-                    "recommendations": [
-                        "Delivery integration conflict: agent commits "
-                        "could not be merged without overwriting work",
-                    ],
-                }
-                round_result["skill_install_report"] = (
-                    self._build_skill_install_report()
-                )
-                return round_result
+            self.workspace.ensure_all_pushed()
 
             delivery_dir = self.workspace.clone_for_acceptance(
                 "/workspace/delivery"
@@ -12402,9 +10647,6 @@ class ContainerOrchestrator:
             # --- Step 5: Collect Agent service URLs ---
             if not self.skip_acceptance:
                 service_url = await self._collect_agent_service_urls()
-
-        # Fix rounds obey the same invariant regardless of acceptance mode.
-        self._validate_locked_runtime_artifacts()
 
         # --- Step 6: Re-run acceptance ---
         if self.skip_acceptance:
@@ -12491,10 +10733,6 @@ class ContainerOrchestrator:
                 self._last_accept_prior_failures = list(self._task_failures)
                 self._task_failures = []
 
-        # Scope guards and micro-fixes run after merge; prohibit either from
-        # mutating the locked deployment boundary before upload.
-        self._validate_locked_runtime_artifacts()
-
         self.sse.on_topology_update("accept-main", "completed")
         self._merge_port_mismatch_into_acceptance(acceptance)
         round_result["acceptance"] = acceptance
@@ -12509,7 +10747,6 @@ class ContainerOrchestrator:
 
         upload_dir = self.workspace.repo_dir
         build_dir = self._build_frontend_if_needed(upload_dir)
-        self._validate_locked_runtime_artifacts()
 
         if self._use_delivery_repo:
             files = self.workspace.list_files(upload_dir)
@@ -12535,7 +10772,6 @@ class ContainerOrchestrator:
         round_result["files"] = files
         round_result["s3_keys"] = s3_keys
         self._enrich_file_details_with_git(upload_dir, file_details, round_result)
-        self._upload_continuation_bundle(round_result)
         round_result["file_details"] = file_details
         round_result["agent_usage"] = list(self.executor._agent_usage)
         self.sse.on_topology_update("deliver-main", "completed")
@@ -13641,15 +11877,6 @@ class ContainerOrchestrator:
             return
         plan = agent_plans_data.setdefault(target_aid, {})
         subtasks = plan.setdefault("subtasks", [])
-        inherited_target_service = next(
-            (
-                str(subtask.get("target_service") or "")
-                for subtask in subtasks
-                if isinstance(subtask, dict)
-                and subtask.get("target_service")
-            ),
-            "",
-        )
         for gap in gaps:
             rid = gap.get("req_id", "unknown")
             subtasks.append({
@@ -13661,8 +11888,6 @@ class ContainerOrchestrator:
                 "files": [f"shared/prototypes/supplement_{rid}.md"],
                 "parent_requirements": [rid] if rid != "unknown" else [],
                 "parent_prototypes": [gap.get("page_name", "")],
-                "target_service": inherited_target_service,
-                "deployment_effect": "none",
             })
         logger.info(
             "[v113-F] Injected %d supplement subtask(s) into agent %s plan",
@@ -13717,109 +11942,6 @@ class ContainerOrchestrator:
         # via git://localhost:9418/ instead of needing repos-vol mount.
         if self._sidecar_mode:
             self.workspace.start_git_daemon()
-
-    def _restore_continuation(self) -> None:
-        """P0: restore the previous delivery for a cross-round continuation.
-
-        Consumes ``config["continuation"]`` injected by the backend when
-        the project already has a completed delivery. Primary path
-        restores the bare-repo tarball (full git history); legacy
-        deliveries fall back to per-file artifacts. On success the
-        round re-enters incremental mode via the same recipe as
-        ``_cleanup_round(preserve_code=True)``.
-        """
-        continuation = self.config.get("continuation") or {}
-        if not continuation or self.config.get("_continuation_restored"):
-            return
-
-        from orchestration import _continuation as cmod
-
-        # Slim config pointer → inflate from OSS (HTTP 414 guard).
-        continuation = cmod.resolve_continuation_payload(continuation)
-        if not continuation:
-            logger.warning(
-                "[continuation] payload unresolvable — greenfield round"
-            )
-            return
-
-        restored = False
-        try:
-            repos_s3_key = continuation.get("repos_s3_key") or ""
-            if repos_s3_key:
-                restored = cmod.restore_repos_tarball(
-                    self.workspace, repos_s3_key
-                )
-            if not restored and continuation.get("artifacts"):
-                restored = cmod.restore_artifact_files(
-                    self.workspace, continuation["artifacts"]
-                )
-        except Exception:
-            logger.exception(
-                "[continuation] restore crashed — greenfield round"
-            )
-            return
-
-        if not restored:
-            logger.warning(
-                "[continuation] restore failed — greenfield round"
-            )
-            return
-
-        self.config["_continuation_restored"] = True
-        cmod.apply_incremental_flags(self.config, continuation)
-        try:
-            notes = cmod.build_continuation_notes(continuation)
-            cmod.write_notes_to_repos(self.workspace, notes)
-        except Exception:
-            logger.warning(
-                "[continuation] notes generation failed — continuing",
-                exc_info=True,
-            )
-        self.sse.on_progress(
-            phase="init",
-            message=(
-                "Continuation: restored delivery from previous round "
-                f"({len(self.config.get('_passed_reqs_snapshot', []))} "
-                "passed reqs protected)"
-            ),
-        )
-        logger.info(
-            "[continuation] restored from round %s — incremental mode on",
-            continuation.get("source_round_id", ""),
-        )
-
-    def _upload_continuation_bundle(self, round_result: dict) -> None:
-        """P0: tar bare delivery repos to OSS for future continuation.
-
-        Uploads ``deliveries/{tenant}/{project}/{round}/continuation/
-        repos.tar.gz`` and records the key in
-        ``round_result["continuation_s3_key"]`` so the backend persists
-        it into ``ExecutionRound.ecs_context``. Non-fatal on failure.
-        """
-        if not self._use_delivery_repo:
-            return
-
-        repos = getattr(self.workspace, "_delivery_repos", {}) or {}
-        if not repos:
-            return
-        try:
-            from orchestration._continuation import build_repos_tarball
-
-            data = build_repos_tarball(repos)
-            key = (
-                f"deliveries/{self.tenant_id}/{self.project_id}/"
-                f"{self.execution_round_id}/continuation/repos.tar.gz"
-            )
-            if _upload_bytes(key, data, "application/gzip"):
-                round_result["continuation_s3_key"] = key
-                logger.info(
-                    "[continuation] repos bundle uploaded: %s (%d bytes)",
-                    key, len(data),
-                )
-        except Exception:
-            logger.exception(
-                "[continuation] bundle upload failed — non-fatal"
-            )
 
     def _write_required_flows(self, consensus: dict) -> None:
         """v113-C: write required_flows from consensus to shared/required-flows.json.
@@ -14128,7 +12250,7 @@ class ContainerOrchestrator:
             )
 
             # 2. === create branch (no user approval) ===
-            create_result: dict = {'created': [], 'failed': [], 'reused': []}
+            create_result: dict = {'created': [], 'failed': []}
             if create_specs:
                 try:
                     import os as _os
@@ -14194,11 +12316,9 @@ class ContainerOrchestrator:
                         eval_tools={},
                     )
                     logger.info(
-                        "[P-G.5] create result: %d created, %d failed, "
-                        "%d reused",
+                        "[P-G.5] create result: %d created, %d failed",
                         len(create_result['created']),
                         len(create_result['failed']),
-                        len(create_result.get('reused', [])),
                     )
                     # P-G.5 Stage 3: enqueue official skill-creator pipeline
                     # for each created skill (fire-and-forget HTTP POST).
@@ -14230,16 +12350,10 @@ class ContainerOrchestrator:
                         "[P-G.5] trigger_skill_creation crashed; "
                         "degrading: skip create branch, keep round running",
                     )
-                    create_result = {'created': [], 'failed': [], 'reused': []}
+                    create_result = {'created': [], 'failed': []}
 
-            # Name-collision skills are reused: the exact-name release
-            # already exists in the registry and the by-name bundle
-            # endpoint can install it, so merge them into the install
-            # list instead of dropping them (round 796 RCA).
             newly_created_names = [
                 c['name'] for c in create_result['created']
-            ] + [
-                r['name'] for r in create_result.get('reused', [])
             ]
 
             # 3. === catalog branch (existing Phase A flow) ===
@@ -14449,9 +12563,6 @@ class ContainerOrchestrator:
         # project_spec.json, before scaffold/agents need the repos) ---
         if self._use_delivery_repo:
             self._init_repos_from_consensus()
-            # P0: cross-round continuation — restore previous delivery
-            # into the fresh bare repos before scaffold/agents run.
-            self._restore_continuation()
 
         # v113-C: write required-flows.json from consensus project_spec
         # (or fallback to ux_validation_protocol default). UX acceptance
@@ -14518,21 +12629,6 @@ class ContainerOrchestrator:
                 work_nodes, config_map, llm_config,
                 acceptance_feedback=self.config.get("acceptance_feedback"),
             )
-            if isinstance(
-                self.config.get("_locked_services_snapshot"), dict,
-            ):
-                from orchestration import _continuation as continuation_module
-
-                migrated = (
-                    continuation_module.migrate_locked_legacy_manifests(
-                        self.workspace,
-                    )
-                )
-                logger.info(
-                    "[continuation] locked runtime migrated %d legacy "
-                    "startup manifest(s) before agent clones",
-                    migrated,
-                )
 
         if scaffold_node and not skip_scaffold:
             nid = scaffold_node["node_id"]
@@ -14725,7 +12821,6 @@ class ContainerOrchestrator:
             cfg.setdefault("agent_id", aid)
             agent_mcp_json = self._build_agent_mcp_config(
                 cfg, peers,
-                self_a2a_url=agent_port_map.get(aid, {}).get("url", ""),
             )
 
             # Build enriched system prompt with identity context
@@ -14880,12 +12975,6 @@ class ContainerOrchestrator:
                             "parent_requirements": _str_join(
                                 _st.get("parent_requirements", []),
                             ),
-                            "target_service": str(
-                                _st.get("target_service") or "",
-                            ),
-                            "deployment_effect": str(
-                                _st.get("deployment_effect") or "",
-                            ),
                         },
                     )
                     _ap_board.add_task(_ap_task)
@@ -15013,12 +13102,16 @@ class ContainerOrchestrator:
             if not agent_id:
                 continue
 
-            # Every unmet dependency starts blocked, including same-agent
-            # edges.  List ordering alone is unsafe because a failed task can
-            # be redispatched with the same id while the sidecar advances to
-            # another pending row.
-            unmet_deps = _pending_dependency_keys(nid, dep_map, completed)
-            initial_status = "blocked" if unmet_deps else "pending"
+            # Determine initial status: if all deps are completed or belong
+            # to the same agent (same board will order them), start as pending.
+            # If any dep is from a different agent and not yet completed, block.
+            deps = dep_map.get(nid, set())
+            cross_agent_deps = {
+                d for d in deps
+                if d not in completed
+                and node_agent.get(d) and node_agent[d] != agent_id
+            }
+            initial_status = "blocked" if cross_agent_deps else "pending"
 
             req_text = node.get("requirement", "")
             if isinstance(req_text, dict):
@@ -15078,19 +13171,9 @@ class ContainerOrchestrator:
                 time.monotonic() - _pc_t0,
             )
 
-        # Inject skill invocations into task lists. Every collaborator runs
-        # setup, but only each repo's scaffold agent may verify service
-        # lifecycle and write its startup manifest.
-        _verify_repos = _verify_delivery_repos_by_agent(
-            self.config.get("_original_consensus") or {},
-            config_map,
-        )
-        _all_work_tasks = [
-            task
-            for task_list in agent_tasks_map.values()
-            for task in task_list
-        ]
-        _verify_dependencies: dict[str, set[str]] = {}
+        # Inject skill invocations into task lists:
+        # - First task: prepend /setup skill call
+        # - Append verify+deliver task at the end
         for aid, task_list in agent_tasks_map.items():
             if not task_list:
                 continue
@@ -15101,53 +13184,90 @@ class ContainerOrchestrator:
                 "然后再开始以下任务：\n\n"
                 + first["description"]
             )
-            repo_names = _verify_repos.get(aid)
-            if not repo_names:
-                continue
-            verify_task, verify_deps = _build_verify_delivery_task(
-                repo_names,
-                aid,
-                _all_work_tasks,
-                completed,
-                template=str(
-                    (config_map.get(aid, {}) or {}).get("template") or ""
+            # Append verify+deliver as final task — inline key steps
+            # so the agent executes them directly without relying on
+            # skill invocation.
+            task_list.append({
+                "task_id": f"{aid}/task-verify-deliver",
+                "description": (
+                    "所有编码任务完成后，执行以下验证和交付步骤：\n\n"
+                    "## Step 1: 写 startup manifest\n\n"
+                    "在你的**仓库根目录**写 `startup_manifest.json`，"
+                    "每个 service 必须声明 type / slug / label / port。\n"
+                    '```json\n'
+                    '{\n'
+                    '  "services": [{\n'
+                    '    "name": "服务名（唯一）",\n'
+                    '    "type": "frontend 或 backend",\n'
+                    '    "slug": "user / admin / merchant / api",\n'
+                    '    "label": "中文显示名（如 用户端 / 管理后台）",\n'
+                    '    "is_primary": true,   // 仅 frontend；一项目一个\n'
+                    '    "cwd": ".",\n'
+                    '    "install": "安装命令",\n'
+                    '    "build": "构建命令（可选）",\n'
+                    '    "start": "启动命令（必须绑定 0.0.0.0）",\n'
+                    '    "port": 端口号,\n'
+                    '    "health": "健康检查路径",\n'
+                    '    "credentials": [\n'
+                    '      {"role": "管理员", "username": "admin",\n'
+                    '       "password": "admin123",\n'
+                    '       "login_url": "/admin/login"}\n'
+                    '    ]\n'
+                    '  }]\n'
+                    '}\n'
+                    '```\n'
+                    "规则：`start` 用 `npx/node/python -m`，禁止裸命令；"
+                    "必须绑定 `0.0.0.0`；`health` 必须返回 2xx。\n"
+                    "多前端项目（用户端+管理后台）请每个前端一个 service，"
+                    "slug 不同，只有一个 `is_primary: true`。\n"
+                    "如果某服务需要登录，在 `credentials` 中列出测试账号。\n\n"
+                    "## Step 2: 安装依赖并构建\n\n"
+                    "执行 manifest 中的 install 和 build 命令。\n\n"
+                    "## Step 3: 启动服务并验证\n\n"
+                    "```bash\n"
+                    "fuser -k {port}/tcp 2>/dev/null || true\n"
+                    "sleep 1\n"
+                    "stdbuf -oL -eL nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
+                    "sleep 3\n"
+                    "curl -sf http://localhost:{port}{health}\n"
+                    "```\n"
+                    "健康检查失败则查看 `/tmp/svc-test.log`，修复后重试（最多 3 次）。\n"
+                    "**验证通过后保持服务运行，不要杀掉进程。**\n\n"
+                    "## Step 3.5: 端点完整性检查\n\n"
+                    "读取 `/workspace/shared/contracts/api_spec.json`（如存在），"
+                    "对你实现的每个端点跑 curl。**2xx/4xx 都算 OK，"
+                    "404/connection refused 必须修复再交付**。"
+                    "前端则 `curl http://localhost:{port}/` 验证 HTML 返回"
+                    "含预期关键词（如项目标题、主组件 class）。\n\n"
+                    "## Step 4: 提交并推送代码\n\n"
+                    "```bash\n"
+                    "git add -A && git commit -m 'feat: 完成开发'\n"
+                    "git pull --no-rebase origin main\n"
+                    "git push origin main\n"
+                    "```\n"
+                    "push 失败则 pull 后重试，最多 3 次。\n\n"
+                    "⚠️ 重要：验证命令失败时，必须先修改代码再重试。"
+                    "连续两次仍失败则跳过并标注原因。"
                 ),
-            )
-            verify_id = verify_task["task_id"]
-            task_list.append(verify_task)
-            node_agent[verify_id] = aid
-            self._task_dispatch_cache[(aid, verify_id)] = verify_task
-            if verify_deps:
-                _verify_dependencies[verify_id] = verify_deps
+                "status": "pending",
+            })
 
-        # The entry barrier above has already covered consensus, skill
-        # creation and scaffold execution.  Keep this dispatch seam so every
-        # board task still receives the exact approved token.
-
-        async def _push_board(aid: str, task_list: list[dict]) -> None:
+        # Push to all agents
+        push_coros = []
+        for aid, task_list in agent_tasks_map.items():
             inst = self._agent_instances.get(aid)
             if inst:
-                await self.executor.push_tasks_to_agent(inst.url, task_list)
-
-        if _confirmation_question_for(self.requirement):
-            dispatched = await self._dispatch_after_round_preflight(
-                agent_tasks_map, _push_board,
-            )
-            if not dispatched:
-                self.sse.on_progress(
-                    phase='executing',
-                    message='用户拒绝执行前确认，未启动任何 Agent board',
+                push_coros.append(
+                    self.executor.push_tasks_to_agent(inst.url, task_list)
                 )
-                return all_outputs
-        else:
-            await self._dispatch_after_round_preflight(
-                agent_tasks_map, _push_board,
+        if push_coros:
+            await asyncio.gather(*push_coros, return_exceptions=True)
+            logger.info(
+                "Pushed tasks to %d agent board(s)", len(push_coros),
             )
-        logger.info("Pushed tasks to %d agent board(s)", len(agent_tasks_map))
 
-        # --- Build dependency index ---
-        # For each node, which nodes are blocking it?  This includes
-        # same-agent edges so retries cannot race their downstream work.
+        # --- Build cross-agent dependency index ---
+        # For each node, which nodes in OTHER agents are blocking it?
         # When a node completes, look up who to unblock.
         #   dependents_map[completed_nid] = [(blocked_nid, blocked_agent_id)]
         #
@@ -15161,80 +13281,43 @@ class ContainerOrchestrator:
         def _ckey(s: str) -> str:
             return (s or "").lower()
 
-        task_owner_by_key = {
-            _ckey(task_id): agent_id
-            for task_id, agent_id in node_agent.items()
-        }
-
-        def _task_owner(task_id: str) -> str:
-            """Resolve ownership, including watcher-inserted runtime tasks."""
-            task_key = _ckey(task_id)
-            cached_owner = task_owner_by_key.get(task_key, "")
-            if cached_owner:
-                return cached_owner
-            for candidate_id, candidate_owner in node_agent.items():
-                if _ckey(candidate_id) == task_key:
-                    task_owner_by_key[task_key] = candidate_owner
-                    return candidate_owner
-            return ""
-
         dependents_map: dict[str, list[tuple[str, str]]] = {}
-        failure_dependents_map: dict[str, list[tuple[str, str]]] = {}
         remaining_nodes = {n["node_id"]: n for n in work_nodes}
         for nid, agent_id in node_agent.items():
             for dep_nid in dep_map.get(nid, set()):
-                failure_dependents_map.setdefault(
-                    _ckey(dep_nid), [],
-                ).append((nid, agent_id))
-                dependents_map.setdefault(_ckey(dep_nid), []).append(
-                    (nid, agent_id)
-                )
-        for verify_id, verify_deps in _verify_dependencies.items():
-            verify_agent = node_agent[verify_id]
-            for dep_nid in verify_deps:
-                failure_dependents_map.setdefault(
-                    _ckey(dep_nid), [],
-                ).append((verify_id, verify_agent))
-                dependents_map.setdefault(_ckey(dep_nid), []).append(
-                    (verify_id, verify_agent)
-                )
+                dep_agent = node_agent.get(dep_nid, "")
+                if dep_agent and dep_agent != agent_id:
+                    dependents_map.setdefault(_ckey(dep_nid), []).append(
+                        (nid, agent_id)
+                    )
 
-        # Track which tasks are still blocked by any dependency.  The
-        # historical variable name is retained because watcher context and
-        # rollback helpers share it.
+        # Track which tasks are still blocked by cross-agent deps.
         # Key: blocked_nid (lowercase), Value: set of dep nids
-        # (lowercase) not yet completed.
+        # (lowercase) from other agents not yet completed.
         cross_blocks: dict[str, set[str]] = {}
         for nid, agent_id in node_agent.items():
-            if nid in _verify_dependencies:
-                x_deps = {
-                    _ckey(dep_id)
-                    for dep_id in _verify_dependencies[nid]
-                }
-            else:
-                x_deps = _pending_dependency_keys(nid, dep_map, completed)
+            deps = dep_map.get(nid, set())
+            x_deps = {
+                _ckey(d) for d in deps
+                if d not in completed
+                and node_agent.get(d, agent_id) != agent_id
+            }
             if x_deps:
                 cross_blocks[_ckey(nid)] = x_deps
 
-        # Activity timestamp shared by completion/failure callbacks and the
-        # phantom-dependency watchdog.  It must be created before callbacks
-        # are passed to ``execute_board`` so real progress resets the timer.
-        _last_recv_at = [time.monotonic()]
-        _dependency_cancelled: set[str] = set()
-        _terminal_failure_recorded: set[str] = set()
-
         # --- Callbacks for board-mode per-task completion ---
+
+        # Track which agents have emitted their terminal verify-deliver.
+        # Once all have, we cancel any remaining blocked tasks so agent
+        # board loops can exit cleanly — without this, one stale blocked
+        # task leaves its board loop waiting forever and the
+        # asyncio.gather below never returns.
+        _verify_delivered: set[str] = set()
 
         async def _on_board_task_complete(
             board_task_id: str, data: dict,
         ) -> None:
             """Called when an agent completes a board task."""
-            _last_recv_at[0] = time.monotonic()
-            task_owner = _task_owner(board_task_id)
-            if task_owner:
-                self._set_cached_task_status(
-                    task_owner, board_task_id, "completed",
-                )
             completed.add(board_task_id)
             self.sse.on_topology_update(board_task_id, "completed")
             if board_task_id in self.task_board.global_tasks:
@@ -15244,7 +13327,69 @@ class ContainerOrchestrator:
             self._accumulate_usage(data.get("usage", {}))
             self._check_requirement_completion(board_task_id, completed)
 
-            # Unblock dependent tasks on any agent.  Both map and
+            # If this is the terminal verify-deliver for an agent,
+            # remember it.  When every agent has reached that point, we
+            # cancel all remaining blocked tasks to let their board
+            # loops exit.
+            if board_task_id.endswith("/task-verify-deliver"):
+                aid_prefix = board_task_id.split("/task-verify-deliver")[0]
+                _verify_delivered.add(aid_prefix)
+                # Match case-insensitively: LLM sometimes shortens or
+                # lowercases agent ids in fine-deps and in board task
+                # ids, so the aid_prefix can drift from the expected
+                # spawn-time id.
+                _lower_delivered = {
+                    x.lower() for x in _verify_delivered
+                }
+                expected_lower = {
+                    b.lower() for b in board_agents
+                }
+                if (
+                    expected_lower
+                    and expected_lower.issubset(_lower_delivered)
+                ):
+                    logger.info(
+                        "All %d agents emitted verify-deliver; "
+                        "cancelling remaining blocked tasks",
+                        len(expected_lower),
+                    )
+                    for _aid, _inst in list(
+                        self._agent_instances.items(),
+                    ):
+                        if not _inst:
+                            continue
+                        try:
+                            _board = (
+                                await self.executor.get_agent_taskboard(
+                                    _inst.url,
+                                )
+                            )
+                        except Exception:
+                            continue
+                        if not _board:
+                            continue
+                        for _t in _board.get("tasks", []):
+                            if _t.get("status") == "blocked":
+                                _tid = _t.get("task_id", "")
+                                if not _tid or _tid == "_meta":
+                                    continue
+                                try:
+                                    await self.executor.update_agent_task(
+                                        _inst.url, _tid,
+                                        status="cancelled",
+                                    )
+                                    logger.info(
+                                        "Cancelled stale blocked task "
+                                        "%s on %s",
+                                        _tid, _aid,
+                                    )
+                                except Exception as _exc:
+                                    logger.warning(
+                                        "Failed to cancel %s on %s: %s",
+                                        _tid, _aid, _exc,
+                                    )
+
+            # Unblock dependent tasks on OTHER agents.  Both map and
             # set are canonicalised to lowercase — see the build site
             # for rationale.
             _completed_lower = _ckey(board_task_id)
@@ -15275,35 +13420,19 @@ class ContainerOrchestrator:
                                     break
                                 await asyncio.sleep(1)
                             if ok:
-                                self._set_cached_task_status(
-                                    blocked_aid, blocked_nid, "pending",
-                                )
                                 cross_blocks.pop(_blocked_key, None)
                             else:
                                 logger.error(
                                     "Failed to unblock %s on %s "
-                                    "after 3 PATCH attempts; falling back "
-                                    "to an idempotent task redispatch",
+                                    "after 3 attempts — will retry "
+                                    "on next task completion",
                                     blocked_nid, blocked_aid,
                                 )
-                                redispatched = (
-                                    await self._redispatch_task_v115(
-                                        blocked_aid, blocked_nid,
-                                    )
+                                # Re-add the dep so next completion
+                                # triggers another unblock attempt
+                                cross_blocks[_blocked_key].add(
+                                    "__retry__"
                                 )
-                                cross_blocks.pop(_blocked_key, None)
-                                if not redispatched:
-                                    await _on_board_task_failed(
-                                        blocked_nid,
-                                        {
-                                            "success": False,
-                                            "error": (
-                                                "Could not transition task "
-                                                "from blocked to pending"
-                                            ),
-                                            "usage": {},
-                                        },
-                                    )
                         else:
                             cross_blocks.pop(_blocked_key, None)
 
@@ -15319,16 +13448,24 @@ class ContainerOrchestrator:
                         "removed/modified — inserting rollback",
                         board_task_id,
                     )
-                    await self._insert_rollback_task(
-                        rb_info["agent_id"],
-                        board_task_id,
-                        rb_info.get("requirement_content", ""),
-                        str(data.get("output", ""))[:300],
-                        self._watcher_ctx,
+                    asyncio.create_task(
+                        self._insert_rollback_task(
+                            rb_info["agent_id"],
+                            board_task_id,
+                            rb_info.get("requirement_content", ""),
+                            str(data.get("output", ""))[:300],
+                            self._watcher_ctx,
+                        )
                     )
 
             # Emit per-node output for downstream consumption
-            agent_role = _task_owner(board_task_id)
+            node = remaining_nodes.get(board_task_id, {})
+            aids = (
+                node.get("assigned_agent_ids")
+                or node.get("agent_ids")
+                or []
+            )
+            agent_role = aids[0] if aids else ""
             all_outputs.append({
                 "node_id": board_task_id,
                 "agent_role": agent_role,
@@ -15338,27 +13475,20 @@ class ContainerOrchestrator:
                 "usage": data.get("usage", {}),
                 "error": "",
             })
+            self._accumulate_usage(data.get("usage", {}))
 
         async def _on_board_task_failed(
             board_task_id: str, data: dict,
-        ) -> bool:
+        ) -> None:
             """Called when an agent fails a board task."""
-            _last_recv_at[0] = time.monotonic()
             # v115-2a: retry with exponential backoff before accepting failure
-            agent_role = _task_owner(board_task_id)
-            cancelled_status = str(data.get("board_status") or "") in (
-                "cancelled", "canceled",
+            node = remaining_nodes.get(board_task_id, {})
+            aids = (
+                node.get("assigned_agent_ids")
+                or node.get("agent_ids")
+                or []
             )
-            if (
-                cancelled_status
-                and _ckey(board_task_id) in _dependency_cancelled
-            ):
-                logger.info(
-                    "Task %s cancellation was already propagated from an "
-                    "upstream dependency",
-                    board_task_id,
-                )
-                return False
+            agent_role = aids[0] if aids else ""
             # v115-2c: distinguish orchestrator-owned DAG tasks from
             # sidecar-internal infra tasks (e.g. "supervisor-port_3000",
             # created by the agent's own supervisor to poll a service
@@ -15372,8 +13502,7 @@ class ContainerOrchestrator:
             # next HINT / _reconcile_board pass) own them, rather than
             # recording a spurious hard round failure.
             _owned = (
-                bool(agent_role)
-                or board_task_id in remaining_nodes
+                board_task_id in remaining_nodes
                 or (agent_role
                     and (agent_role, board_task_id)
                     in self._task_dispatch_cache)
@@ -15386,10 +13515,10 @@ class ContainerOrchestrator:
                     agent_role or "<no-agent>", board_task_id,
                     str(data.get("error", ""))[:200],
                 )
-                return False
+                return
             retry_key = (agent_role, board_task_id)
             attempt = self._task_retry_counts.get(retry_key, 0)
-            if not cancelled_status and attempt < _V115_MAX_RETRIES:
+            if attempt < _V115_MAX_RETRIES:
                 delay = _V115_RETRY_BACKOFF[attempt]
                 logger.warning(
                     "[v115-2a] task %s/%s failed (attempt %d/%d), "
@@ -15400,60 +13529,14 @@ class ContainerOrchestrator:
                     str(data.get("error", ""))[:200],
                 )
                 self._task_retry_counts[retry_key] = attempt + 1
-                if delay:
-                    await asyncio.sleep(delay)
-                redispatched = await self._redispatch_task_v115(
-                    agent_role, board_task_id,
-                )
-                if redispatched:
-                    return True
-                logger.error(
-                    "[v115-2a] task %s/%s retry dispatch failed; "
-                    "treating original failure as terminal",
-                    agent_role,
-                    board_task_id,
-                )
+                await asyncio.sleep(delay)
+                await self._redispatch_task_v115(agent_role, board_task_id)
+                return
             # Retries exhausted → fall through to existing failure handling
-            terminal_key = _ckey(board_task_id)
-            if terminal_key in _terminal_failure_recorded:
-                logger.info(
-                    "Task %s terminal failure was already recorded",
-                    board_task_id,
-                )
-                return False
-            _terminal_failure_recorded.add(terminal_key)
-            terminal_status = "cancelled" if cancelled_status else "failed"
-            terminal_inst = self._agent_instances.get(agent_role)
-            if terminal_inst:
-                terminalized = False
-                for terminal_attempt in range(3):
-                    terminal_result = await self.executor.update_agent_task(
-                        terminal_inst.url,
-                        board_task_id,
-                        status=terminal_status,
-                        error=str(data.get("error", ""))[:500],
-                    )
-                    if terminal_result is not None:
-                        terminalized = True
-                        break
-                    if terminal_attempt < 2:
-                        await asyncio.sleep(1)
-                if not terminalized:
-                    logger.error(
-                        "Could not terminalize task %s on %s after 3 "
-                        "attempts; watchdog remains the final safety net",
-                        board_task_id,
-                        agent_role,
-                    )
             # v115-2b: record for next-round plan injection
             self._record_task_failure(
                 agent_role, board_task_id,
                 str(data.get("error", ""))[:500],
-            )
-            self._set_cached_task_status(
-                agent_role,
-                board_task_id,
-                terminal_status,
             )
 
             self.sse.on_topology_update(board_task_id, "failed")
@@ -15471,79 +13554,7 @@ class ContainerOrchestrator:
                 "usage": data.get("usage", {}),
                 "error": str(data.get("error", ""))[:2000],
             })
-
-            terminal_verb = "was cancelled" if cancelled_status else "failed"
-            failure_reason = (
-                f"Dependency {board_task_id} {terminal_verb}: "
-                f"{str(data.get('error', ''))[:500]}"
-            )
-            completed_lower = {_ckey(task_id) for task_id in completed}
-            for blocked_nid, blocked_aid in _dependency_failure_closure(
-                board_task_id,
-                failure_dependents_map,
-            ):
-                blocked_key = _ckey(blocked_nid)
-                if (
-                    blocked_key in completed_lower
-                    or blocked_key in _dependency_cancelled
-                ):
-                    continue
-                blocked_inst = self._agent_instances.get(blocked_aid)
-                if not blocked_inst:
-                    logger.error(
-                        "Cannot cancel dependency-invalidated task %s: "
-                        "agent %s is missing",
-                        blocked_nid,
-                        blocked_aid,
-                    )
-                    continue
-                cancelled = False
-                for cancel_attempt in range(3):
-                    result = await self.executor.update_agent_task(
-                        blocked_inst.url,
-                        blocked_nid,
-                        status="cancelled",
-                    )
-                    if result is not None:
-                        cancelled = True
-                        break
-                    if cancel_attempt < 2:
-                        await asyncio.sleep(1)
-                if not cancelled:
-                    logger.error(
-                        "Failed to cancel dependency-invalidated task %s "
-                        "on %s after 3 attempts",
-                        blocked_nid,
-                        blocked_aid,
-                    )
-                    continue
-                _dependency_cancelled.add(blocked_key)
-                self._set_cached_task_status(
-                    blocked_aid, blocked_nid, "cancelled",
-                )
-                cross_blocks.pop(blocked_key, None)
-                self.sse.on_topology_update(blocked_nid, "failed")
-                if blocked_nid in self.task_board.global_tasks:
-                    self.task_board.global_tasks[blocked_nid].fail(
-                        failure_reason[:200]
-                    )
-                all_outputs.append({
-                    "node_id": blocked_nid,
-                    "agent_role": blocked_aid,
-                    "success": False,
-                    "output_text": "",
-                    "artifacts": [],
-                    "usage": {},
-                    "error": failure_reason,
-                })
-                logger.warning(
-                    "Cancelled %s on %s because upstream dependency %s "
-                    "failed",
-                    blocked_nid,
-                    blocked_aid,
-                    board_task_id,
-                )
-            return False
+            self._accumulate_usage(data.get("usage", {}))
 
         # --- Execute: board mode per agent, concurrently ---
         board_coros = []
@@ -15609,14 +13620,8 @@ class ContainerOrchestrator:
                     node_agent=node_agent,
                     agent_tasks_map=agent_tasks_map,
                     dependents_map=dependents_map,
-                    failure_dependents_map=failure_dependents_map,
                     cross_blocks=cross_blocks,
                     completed=completed,
-                    verify_tasks={
-                        aid: f"{aid}/task-verify-deliver"
-                        for aid in _verify_repos
-                        if f"{aid}/task-verify-deliver" in node_agent
-                    },
                 )
                 # Build initial requirement task mapping from graph metadata
                 for nid, tasks_list in agent_tasks_map.items():
@@ -15634,16 +13639,6 @@ class ContainerOrchestrator:
                 )
             else:
                 self._watcher_ctx = None
-
-            # Start user-gate watchers (P3 human-in-the-loop). The scanner
-            # detects request_confirmation blocks and marks the round
-            # waiting_user; the reply watcher forwards answers to the sidecar.
-            usergate_scan_task = asyncio.create_task(
-                self._user_gate_scan_loop()
-            )
-            usergate_reply_task = asyncio.create_task(
-                self._user_gate_watcher()
-            )
 
             # Start AA chat loop (PokeBall) concurrently
             aa_chat_task: asyncio.Task | None = None
@@ -15677,6 +13672,21 @@ class ContainerOrchestrator:
             _STALL_WINDOW = int(
                 os.environ.get("WATCHDOG_STALL_SECONDS", "600"),
             )
+            _last_recv_at = [time.monotonic()]
+
+            _orig_on_board_task_complete = _on_board_task_complete
+
+            async def _on_board_task_complete_wrapped(
+                board_task_id: str, data: dict,
+            ) -> None:
+                _last_recv_at[0] = time.monotonic()
+                await _orig_on_board_task_complete(
+                    board_task_id, data,
+                )
+
+            # Re-bind callback in the coroutines we already built by
+            # patching the _seen_task_ids hook is impractical; instead
+            # run the watchdog purely based on taskboard polling.
 
             async def _watchdog_loop() -> None:
                 while True:
@@ -15718,19 +13728,12 @@ class ContainerOrchestrator:
                                 if t.get("status") == "pending"
                                 and t.get("task_id") != "_meta"
                             ]
-                            _active = [
-                                t for t in _tasks
-                                if t.get("status") in (
-                                    "in_progress", "running", "working",
-                                )
-                                and t.get("task_id") != "_meta"
-                            ]
                             _blocked = [
                                 t.get("task_id", "") for t in _tasks
                                 if t.get("status") == "blocked"
                                 and t.get("task_id") != "_meta"
                             ]
-                            if _pending or _active:
+                            if _pending:
                                 all_stalled = False
                                 break
                             if _blocked:
@@ -15756,9 +13759,6 @@ class ContainerOrchestrator:
                                             status="cancelled",
                                         )
                                     )
-                                    self._set_cached_task_status(
-                                        _aid, _tid, "cancelled",
-                                    )
                                     logger.warning(
                                         "[Watchdog] cancelled %s "
                                         "on %s", _tid, _aid,
@@ -15779,129 +13779,127 @@ class ContainerOrchestrator:
                         )
 
             watchdog_task = asyncio.create_task(_watchdog_loop())
-            board_results: list[Any] = []
-            board_gather_completed = False
+
+            board_results = await asyncio.gather(
+                *board_coros, return_exceptions=True
+            )
+            watchdog_task.cancel()
             try:
-                board_results = await asyncio.gather(
-                    *board_coros, return_exceptions=True
-                )
-                board_gather_completed = True
-            finally:
+                await watchdog_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+            # --- Cancel background tasks ---
+            hint_task.cancel()
+            if aa_chat_task is not None:
+                aa_chat_task.cancel()
                 try:
-                    if board_gather_completed and watcher_task is not None:
-                        # Preserve the normal-path grace period so the
-                        # requirement watcher can flush its final debounce.
-                        _WATCHER_GRACE_SECONDS = 5
-                        try:
-                            await asyncio.wait_for(
-                                asyncio.shield(watcher_task),
-                                timeout=_WATCHER_GRACE_SECONDS,
-                            )
-                        except asyncio.TimeoutError:
-                            pass
-                finally:
-                    runtime_tasks = [
-                        task for task in (
-                            watcher_task,
-                            usergate_scan_task,
-                            usergate_reply_task,
-                            aa_chat_task,
-                            hint_task,
-                            supervisor_task,
-                            watchdog_task,
-                        )
-                        if task is not None
-                    ]
-                    for runtime_task in runtime_tasks:
-                        if not runtime_task.done():
-                            runtime_task.cancel()
-                    if runtime_tasks:
-                        await asyncio.gather(
-                            *runtime_tasks,
-                            return_exceptions=True,
-                        )
+                    await aa_chat_task
+                except asyncio.CancelledError:
+                    pass
 
-            # Post-execution: check for pending_rollbacks that were never
-            # consumed by _on_board_task_complete (race B).
-            if watcher_task is not None and self._watcher_ctx:
-                leftover = dict(self._watcher_ctx.pending_rollbacks)
-                if leftover:
-                    logger.info(
-                        "Post-execution: %d pending rollback(s) from "
-                        "tasks that completed during watcher processing",
-                        len(leftover),
+            # --- Graceful watcher shutdown + post-execution rollback ---
+            if watcher_task is not None:
+                # Grace period: let watcher process any buffered events
+                # before cancelling.  The debounce is 3s, so 5s gives
+                # enough margin for the final event + API calls.
+                _WATCHER_GRACE_SECONDS = 5
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(watcher_task),
+                        timeout=_WATCHER_GRACE_SECONDS,
                     )
-                    for tid, rb_info in leftover.items():
-                        await self._insert_rollback_task(
-                            rb_info["agent_id"],
-                            tid,
-                            rb_info.get("requirement_content", ""),
-                            "",  # output unavailable post-execution
-                            self._watcher_ctx,
-                        )
-
-                # Collect all rollback task IDs that were inserted
-                rollback_tids_by_agent: dict[str, list[str]] = {}
-                for tid, aid in self._watcher_ctx.node_agent.items():
-                    if tid.startswith("rollback-"):
-                        rollback_tids_by_agent.setdefault(
-                            aid, [],
-                        ).append(tid)
-
-                # Check which rollbacks are still pending (never
-                # executed because the agent's board loop exited).
-                for aid, rb_tids in rollback_tids_by_agent.items():
-                    inst = self._agent_instances.get(aid)
-                    if not inst:
-                        continue
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    pass
+                # Now cancel if still running
+                if not watcher_task.done():
+                    watcher_task.cancel()
                     try:
-                        board_data = (
-                            await self.executor.get_agent_taskboard(
-                                inst.url,
-                            )
-                        )
-                    except Exception:
-                        continue
-                    unexecuted = [
-                        t for t in board_data.get("tasks", [])
-                        if t["task_id"] in rb_tids
-                        and t.get("status") == "pending"
-                    ]
-                    if unexecuted:
+                        await watcher_task
+                    except asyncio.CancelledError:
+                        pass
+
+                # Post-execution: check for pending_rollbacks that were
+                # never consumed by _on_board_task_complete (race B).
+                if self._watcher_ctx:
+                    leftover = dict(self._watcher_ctx.pending_rollbacks)
+                    if leftover:
                         logger.info(
-                            "Re-triggering agent %s for %d unexecuted "
-                            "rollback task(s)",
-                            aid, len(unexecuted),
+                            "Post-execution: %d pending rollback(s) from "
+                            "tasks that completed during watcher processing",
+                            len(leftover),
                         )
-                        try:
-                            result = await asyncio.wait_for(
-                                self.executor.execute_board(
-                                    agent_url=inst.url,
-                                    agent_role=inst.role,
-                                    context=(
-                                        "Follow-up: execute remaining "
-                                        "rollback tasks on your board."
-                                    ),
-                                    on_task_complete=(
-                                        _on_board_task_complete
-                                    ),
-                                    on_task_failed=(
-                                        _on_board_task_failed
-                                    ),
-                                    agent_id=aid,
-                                ),
-                                timeout=300,
+                        for tid, rb_info in leftover.items():
+                            await self._insert_rollback_task(
+                                rb_info["agent_id"],
+                                tid,
+                                rb_info.get("requirement_content", ""),
+                                "",  # output unavailable post-execution
+                                self._watcher_ctx,
                             )
-                        except asyncio.TimeoutError:
-                            logger.warning(
-                                "Rollback re-trigger timed out for "
-                                "agent %s", aid,
+
+                    # Collect all rollback task IDs that were inserted
+                    rollback_tids_by_agent: dict[str, list[str]] = {}
+                    for tid, aid in self._watcher_ctx.node_agent.items():
+                        if tid.startswith("rollback-"):
+                            rollback_tids_by_agent.setdefault(
+                                aid, [],
+                            ).append(tid)
+
+                    # Check which rollbacks are still pending (never
+                    # executed because the agent's board loop exited).
+                    for aid, rb_tids in rollback_tids_by_agent.items():
+                        inst = self._agent_instances.get(aid)
+                        if not inst:
+                            continue
+                        try:
+                            board_data = (
+                                await self.executor.get_agent_taskboard(
+                                    inst.url,
+                                )
                             )
                         except Exception:
-                            logger.exception(
-                                "Rollback re-trigger failed for "
-                                "agent %s", aid,
+                            continue
+                        unexecuted = [
+                            t for t in board_data.get("tasks", [])
+                            if t["task_id"] in rb_tids
+                            and t.get("status") == "pending"
+                        ]
+                        if unexecuted:
+                            logger.info(
+                                "Re-triggering agent %s for %d unexecuted "
+                                "rollback task(s)",
+                                aid, len(unexecuted),
                             )
+                            try:
+                                result = await asyncio.wait_for(
+                                    self.executor.execute_board(
+                                        agent_url=inst.url,
+                                        agent_role=inst.role,
+                                        context=(
+                                            "Follow-up: execute remaining "
+                                            "rollback tasks on your board."
+                                        ),
+                                        on_task_complete=(
+                                            _on_board_task_complete
+                                        ),
+                                        on_task_failed=(
+                                            _on_board_task_failed
+                                        ),
+                                        agent_id=aid,
+                                    ),
+                                    timeout=300,
+                                )
+                            except asyncio.TimeoutError:
+                                logger.warning(
+                                    "Rollback re-trigger timed out for "
+                                    "agent %s", aid,
+                                )
+                            except Exception:
+                                logger.exception(
+                                    "Rollback re-trigger failed for "
+                                    "agent %s", aid,
+                                )
 
             for aid, res in zip(board_agents, board_results):
                 if isinstance(res, Exception):
@@ -15919,8 +13917,7 @@ class ContainerOrchestrator:
             # during board execution.  For those, send a dedicated A2A
             # message with inline verify instructions.
             await self._post_board_verify_fallback(
-                [aid for aid in board_agents if aid in _verify_repos],
-                config_map,
+                board_agents, config_map,
             )
 
         return all_outputs
@@ -15948,23 +13945,6 @@ class ContainerOrchestrator:
         if not self._use_delivery_repo:
             return
 
-        locked_snapshot = self.config.get("_locked_services_snapshot")
-        locked_service_map = (
-            locked_snapshot.get("services", {})
-            if isinstance(locked_snapshot, dict)
-            else {}
-        )
-        locked_runners = {
-            str(runner)
-            for service in locked_service_map.values()
-            if isinstance(service, dict)
-            for runner in (service.get("service_runners") or [])
-        }
-        if isinstance(locked_snapshot, dict):
-            board_agents = [
-                aid for aid in board_agents if aid in locked_runners
-            ]
-
         # Build map: agent_id -> list of repo dirs it owns
         agent_repos: dict[str, list[str]] = {}
         for aid in board_agents:
@@ -15985,36 +13965,12 @@ class ContainerOrchestrator:
             repos = agent_repos.get(aid, [])
             has_manifest = False
 
-            if isinstance(locked_snapshot, dict):
-                exact_fragment = os.path.join(
-                    self._shared_dir, f"startup_{aid}.json",
-                )
-                if os.path.isfile(exact_fragment):
-                    continue
-                agents_missing_manifest.append(aid)
-                continue
-
-            # Check in agent workspace. Do NOT rely solely on
-            # ``_repo_layout``: in single-repo mode it is None, so
-            # ``repos`` is empty and the clone root itself is the repo
-            # root — the verify-deliver task tells agents to write the
-            # manifest exactly there (round 796 RCA: manifest existed
-            # at the clone root but this check never looked, flagging
-            # 1/1 agents as missing).
+            # Check in agent workspace
             agent_dir = f"/workspace/agent-{aid}"
-            manifest_candidates = [
-                os.path.join(agent_dir, repo_name, "startup_manifest.json")
-                for repo_name in repos
-            ]
-            manifest_candidates.append(
-                os.path.join(agent_dir, "startup_manifest.json"),
-            )
-            manifest_candidates.extend(
-                _glob.glob(
-                    os.path.join(agent_dir, "*", "startup_manifest.json"),
-                ),
-            )
-            for manifest_path in manifest_candidates:
+            for repo_name in repos:
+                manifest_path = os.path.join(
+                    agent_dir, repo_name, "startup_manifest.json",
+                )
                 if os.path.isfile(manifest_path):
                     has_manifest = True
                     break
@@ -16042,8 +13998,6 @@ class ContainerOrchestrator:
                 agents_missing_manifest.append(aid)
 
         if not agents_missing_manifest:
-            if isinstance(locked_snapshot, dict):
-                self._validate_locked_runtime_artifacts()
             logger.info(
                 "[PostVerify] All %d agent(s) have manifests, "
                 "no fallback needed",
@@ -16070,9 +14024,51 @@ class ContainerOrchestrator:
                 continue
 
             repos = agent_repos.get(aid, ["(unknown)"])
+            repo_names = ", ".join(repos)
+
             verify_prompt = (
-                "⚠️ 你缺少启动清单，请完成一次安全的仓库范围验证。\n\n"
-                + _build_verify_delivery_description(repos, aid)
+                "⚠️ 你还没有完成服务验证。请立即执行以下步骤：\n\n"
+                f"你负责的仓库: {repo_names}\n\n"
+                "## Step 1: 写 startup_manifest.json\n\n"
+                f"在每个仓库根目录写 `startup_manifest.json`：\n"
+                '```json\n'
+                '{\n'
+                '  "services": [{\n'
+                '    "name": "服务名",\n'
+                '    "cwd": ".",\n'
+                '    "install": "npm install 或 pip install -r ...",\n'
+                '    "build": "构建命令（可选）",\n'
+                '    "start": "启动命令（必须绑定 0.0.0.0）",\n'
+                '    "port": 端口号,\n'
+                '    "health": "/health 或 /"\n'
+                '  }]\n'
+                '}\n'
+                '```\n\n'
+                "## Step 2: 安装、构建、启动\n\n"
+                "```bash\n"
+                "# 安装依赖\n"
+                "{install_cmd}\n"
+                "# 构建（如果需要）\n"
+                "{build_cmd}\n"
+                "# 杀掉旧进程，启动服务\n"
+                "fuser -k {port}/tcp 2>/dev/null || true\n"
+                "sleep 1\n"
+                "stdbuf -oL -eL nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
+                "sleep 3\n"
+                "curl -sf http://localhost:{port}{health}\n"
+                "```\n\n"
+                "## Step 2.5: 端点完整性检查\n\n"
+                "读 `/workspace/shared/contracts/api_spec.json`（如有），"
+                "对每个端点跑 curl。**2xx/4xx 都算 OK，404/connection "
+                "refused 必须修复**。前端则 `curl http://localhost:{port}/` "
+                "验证 HTML 含预期关键词。\n\n"
+                "## Step 3: 提交并推送\n\n"
+                "```bash\n"
+                "git add -A && git commit -m 'feat: add startup manifest'\n"
+                "git pull --no-rebase origin main\n"
+                "git push origin main\n"
+                "```\n\n"
+                "**这是最高优先级任务。验证通过后保持服务运行。**"
             )
 
             # Use the same timeout as the agent's task timeout so we
@@ -16095,16 +14091,7 @@ class ContainerOrchestrator:
                         ),
                         timeout=_verify_timeout,
                     )
-                    expected_manifest = os.path.join(
-                        self._shared_dir, f"startup_{_aid}.json",
-                    )
-                    artifact_ready = (
-                        not isinstance(locked_snapshot, dict)
-                        or os.path.isfile(expected_manifest)
-                    )
-                    success = bool(
-                        result.get("success", False) and artifact_ready
-                    )
+                    success = result.get("success", False)
                     logger.info(
                         "[PostVerify] Agent %s verify %s",
                         _aid, "OK" if success else "FAILED",
@@ -16135,21 +14122,6 @@ class ContainerOrchestrator:
                 "[PostVerify] Fallback complete for %d agent(s)",
                 len(verify_coros),
             )
-
-        if isinstance(locked_snapshot, dict):
-            missing_after_fallback = [
-                aid for aid in board_agents
-                if not os.path.isfile(os.path.join(
-                    self._shared_dir, f"startup_{aid}.json",
-                ))
-            ]
-            if missing_after_fallback:
-                raise RuntimeError(
-                    "Locked post-board verification did not produce "
-                    "authoritative runner manifests: "
-                    + ", ".join(missing_after_fallback)
-                )
-            self._validate_locked_runtime_artifacts()
 
     # ------------------------------------------------------------------
     # AA Chat Loop (PokeBall execution-time chat)
@@ -16572,638 +14544,6 @@ class ContainerOrchestrator:
             except Exception:
                 pass
 
-    async def _await_round_preflight(self) -> dict[str, Any] | None:
-        """Serialize creation/recovery of the sole round gate."""
-        lock = getattr(self, '_round_preflight_lock', None)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._round_preflight_lock = lock
-        async with lock:
-            return await self._await_round_preflight_owned()
-
-    async def _await_round_preflight_owned(self) -> dict[str, Any] | None:
-        """Create or rejoin the sole deterministic gate for this round.
-
-        Explicit confirmation language belongs to the round, not to every
-        agent board.  The reply watcher resolves this future before worker
-        boards are constructed, which makes pending/no a real write barrier.
-        """
-        question = _confirmation_question_for(self.requirement)
-        if not question:
-            return {}
-        digest = hashlib.sha256(question.encode('utf-8')).hexdigest()
-        existing = getattr(self, '_round_preflight_gate', None) or {}
-        existing_result = getattr(self, '_round_preflight_result', None)
-        existing_identity_matches = (
-            existing.get('execution_round_id')
-            == str(self.execution_round_id)
-            and existing.get('scope') == 'round_preflight'
-            and existing.get('question_digest') == digest
-        )
-        if (
-            existing_identity_matches
-            and existing.get('state') == 'pending'
-            and existing_result is not None
-            and not existing_result.done()
-        ):
-            # Same process duplicate/reconnect: join the first complete
-            # state transition, not its raw reply payload.
-            return await asyncio.shield(existing_result)
-        if (
-            existing_identity_matches
-            and existing.get('state') == 'approved'
-            and existing.get('answer') == 'yes'
-        ):
-            return existing
-        request_id = str(
-            existing.get('request_id')
-            if existing_identity_matches
-            else uuid.uuid4().hex
-        )
-        if not request_id:
-            request_id = uuid.uuid4().hex
-        proposed = {
-            'execution_round_id': str(self.execution_round_id),
-            'scope': 'round_preflight',
-            'state': 'pending',
-            'question': question,
-            'question_digest': digest,
-            'agent_id': 'orchestrator',
-            'task_id': 'round-preflight',
-            'request_id': request_id,
-        }
-        if self.api_client is None:
-            raise RuntimeError('round preflight requires backend API client')
-        # Redis is a delivery accelerator, not the state authority.  Before
-        # creating a fresh request, recover a matching completed/pending
-        # identity from Django's durable history/active slot.  This closes
-        # the window where Django committed ``yes`` but the process restarted
-        # (or Redis dropped the event) before this waiter consumed it.
-        response = None
-        snapshot = None
-        get_round = getattr(self.api_client, 'get_execution_round', None)
-        if callable(get_round):
-            try:
-                snapshot = await get_round(self.execution_round_id)
-            except Exception:
-                logger.warning(
-                    'round preflight recovery snapshot failed',
-                    exc_info=True,
-                )
-        if isinstance(snapshot, dict):
-            history = snapshot.get('user_gate_history') or []
-            if isinstance(history, list):
-                for entry in reversed(history):
-                    if not isinstance(entry, dict):
-                        continue
-                    if (
-                        entry.get('scope') != 'round_preflight'
-                        or entry.get('execution_round_id')
-                        != str(self.execution_round_id)
-                        or entry.get('question_digest') != digest
-                    ):
-                        continue
-                    answer = str(entry.get('answer', '')).strip().lower()
-                    recovered = {
-                        **entry,
-                        'execution_round_id': str(self.execution_round_id),
-                        'state': 'approved' if answer == 'yes' else 'rejected',
-                        'answer': answer,
-                    }
-                    self._round_preflight_gate = recovered
-                    if answer == 'yes':
-                        return recovered
-                    return None
-            active = dict(snapshot.get('user_gate') or {})
-            if (
-                active.get('scope') == 'round_preflight'
-                and active.get('question_digest') == digest
-                and active.get('execution_round_id')
-                == str(self.execution_round_id)
-            ):
-                response = {'gate': active}
-        if response is None:
-            response = await self.api_client.mark_round_waiting_user(
-                self.execution_round_id,
-                agent_id=proposed['agent_id'],
-                task_id=proposed['task_id'],
-                request_id=request_id,
-                question=question,
-                scope=proposed['scope'],
-                question_digest=digest,
-            )
-        if response is None:
-            # The internal callback may have raced a previous orchestrator
-            # process. Read the sole persisted active slot and fail closed
-            # if it cannot be obtained; never surface a speculative card.
-            try:
-                snapshot = await self.api_client.get_execution_round(
-                    self.execution_round_id,
-                )
-            except Exception as exc:
-                raise RuntimeError(
-                    'round preflight state could not be persisted'
-                ) from exc
-            response = {'gate': (snapshot or {}).get('user_gate')}
-        persisted = dict((response or {}).get('gate') or {})
-        # A reconnect can receive the previously persisted active slot.  It
-        # is safe only when its complete identity matches this requirement.
-        if (
-            persisted.get('scope') != 'round_preflight'
-            or persisted.get('question_digest') != digest
-            or persisted.get('execution_round_id') != str(
-                self.execution_round_id
-            )
-        ):
-            raise RuntimeError('round preflight active gate identity conflict')
-        request_id = str(persisted.get('request_id', ''))
-        if not request_id:
-            raise RuntimeError('round preflight has no persisted request id')
-        self._round_preflight_gate = persisted
-        persisted_answer = str(persisted.get('answer', '')).strip().lower()
-        persisted_state = str(persisted.get('state', '')).strip().lower()
-        if persisted_answer or persisted_state in ('approved', 'rejected'):
-            if persisted_answer == 'yes' and persisted_state != 'rejected':
-                self._round_preflight_gate = {
-                    **persisted,
-                    'state': 'approved',
-                    'answer': 'yes',
-                }
-                return self._round_preflight_gate
-            self._round_preflight_gate = {
-                **persisted,
-                'state': 'rejected',
-                'answer': persisted_answer or 'no',
-            }
-            return None
-        self._round_preflight_reply = asyncio.get_running_loop().create_future()
-        self._round_preflight_result = asyncio.get_running_loop().create_future()
-        self.sse.on_user_gate_request(
-            question, proposed['agent_id'], proposed['task_id'], request_id,
-        )
-        self._append_user_gate_log({
-            'event': 'requested',
-            'execution_round_id': str(self.execution_round_id),
-            'scope': 'round_preflight',
-            'request_id': request_id,
-            'question_digest': digest,
-            'question': question[:500],
-            'agent_id': proposed['agent_id'],
-            'task_id': proposed['task_id'],
-        })
-        try:
-            async def _wait_for_durable_reply() -> dict[str, Any]:
-                """Wait for Redis, periodically reconciling committed history."""
-                if not callable(get_round):
-                    return await self._round_preflight_reply
-                raw_interval = (getattr(self, 'config', {}) or {}).get(
-                    'user_gate_history_poll_seconds', 3.0,
-                )
-                try:
-                    interval = max(float(raw_interval), 0.01)
-                except (TypeError, ValueError):
-                    interval = 3.0
-                while True:
-                    try:
-                        return await asyncio.wait_for(
-                            asyncio.shield(self._round_preflight_reply),
-                            timeout=interval,
-                        )
-                    except asyncio.TimeoutError:
-                        pass
-                    try:
-                        durable = await get_round(self.execution_round_id)
-                    except Exception:
-                        logger.warning(
-                            'round preflight history poll failed',
-                            exc_info=True,
-                        )
-                        continue
-                    for entry in reversed(
-                        (durable or {}).get('user_gate_history') or [],
-                    ):
-                        if not isinstance(entry, dict):
-                            continue
-                        if (
-                            entry.get('execution_round_id')
-                            != str(self.execution_round_id)
-                            or entry.get('scope') != 'round_preflight'
-                            or entry.get('request_id') != request_id
-                            or entry.get('question_digest') != digest
-                        ):
-                            continue
-                        return {'answer': entry.get('answer', '')}
-
-            reply = await _wait_for_durable_reply()
-            answer = str(reply.get('answer', '')).strip().lower()
-            if answer != 'yes':
-                self._round_preflight_gate = {
-                    **persisted, 'state': 'rejected',
-                    'answer': answer or 'no',
-                }
-                self._append_user_gate_log({
-                    'event': 'replied',
-                    'execution_round_id': str(self.execution_round_id),
-                    'scope': 'round_preflight',
-                    'request_id': request_id,
-                    'question_digest': digest,
-                    'answer': answer or 'no',
-                })
-                self._round_preflight_result.set_result(None)
-                return None
-            self._round_preflight_gate = {
-                **persisted, 'state': 'approved', 'answer': 'yes',
-            }
-            self._append_user_gate_log({
-                'event': 'replied',
-                'execution_round_id': str(self.execution_round_id),
-                'scope': 'round_preflight',
-                'request_id': request_id,
-                'question_digest': digest,
-                'answer': 'yes',
-            })
-            self._round_preflight_result.set_result(self._round_preflight_gate)
-            return self._round_preflight_gate
-        except BaseException as exc:
-            if not self._round_preflight_result.done():
-                if isinstance(exc, asyncio.CancelledError):
-                    # Cancellation is expected during round teardown.  Mark
-                    # the shared join future cancelled rather than storing a
-                    # never-retrieved CancelledError exception.
-                    self._round_preflight_result.cancel()
-                else:
-                    self._round_preflight_result.set_exception(exc)
-            raise
-
-    def _resolve_round_preflight_reply(self, data: dict) -> bool:
-        """Resolve the central gate only for its exact persisted identity."""
-        gate = self._round_preflight_gate or {}
-        future = self._round_preflight_reply
-        if not gate or future is None or future.done():
-            return False
-        if (
-            str(data.get('execution_round_id', ''))
-            != str(self.execution_round_id)
-            or str(data.get('request_id', '')) != str(gate.get('request_id'))
-            or str(data.get('question_digest', ''))
-            != str(gate.get('question_digest'))
-        ):
-            return False
-        future.set_result({'answer': data.get('answer', '')})
-        return True
-
-    def _attach_round_preflight_approval(
-        self,
-        agent_tasks_map: dict[str, list[dict]],
-        gate: dict[str, Any],
-    ) -> None:
-        """Stamp the central approval token onto every dispatched task."""
-        executor = getattr(self, "executor", None)
-        if hasattr(executor, "confirmation_approval"):
-            executor.confirmation_approval = dict(gate)
-        for task_list in agent_tasks_map.values():
-            for task in task_list:
-                metadata = dict(task.get('metadata') or {})
-                metadata.update({
-                    'user_gate_preflight_required': 'true',
-                    'execution_round_id': str(gate['execution_round_id']),
-                    'user_gate_preflight_request_id': str(gate['request_id']),
-                    'user_gate_preflight_question_digest': str(
-                        gate['question_digest']
-                    ),
-                    'user_gate_preflight_approved': 'true',
-                })
-                task['metadata'] = metadata
-                description = str(task.get('description') or '')
-                if "本轮平台预检已由用户统一批准" not in description:
-                    task['description'] = (
-                        description + _ROUND_PREFLIGHT_APPROVED_NOTICE
-                    )
-
-    async def _dispatch_after_round_preflight(
-        self,
-        agent_tasks_map: dict[str, list[dict]],
-        dispatch_board: Any,
-    ) -> bool:
-        """Run the round barrier, then dispatch every board exactly once.
-
-        ``dispatch_board`` is injected so the task-graph path and focused
-        tests share the same ordering invariant: no board dispatch until the
-        exact central ``yes`` arrives; a ``no`` dispatches none.
-        """
-        if not _confirmation_question_for(self.requirement):
-            for agent_id, tasks in agent_tasks_map.items():
-                await dispatch_board(agent_id, tasks)
-            return True
-        gate = await self._await_round_preflight()
-        if gate is None:
-            return False
-        self._attach_round_preflight_approval(agent_tasks_map, gate)
-        for agent_id, tasks in agent_tasks_map.items():
-            await dispatch_board(agent_id, tasks)
-        return True
-
-    async def _user_gate_scan_loop(self) -> None:
-        """Scan agent task boards for blocked user-gate confirmations (P3).
-
-        Runs concurrently with board execution.  Every few seconds it polls
-        each live agent's board — the whole board via ``GET /taskboard``,
-        never the single-task path (405 landmine) — for tasks an agent
-        blocked via ``request_confirmation`` (``blocked`` status carrying
-        ``metadata.user_gate_question``).  For each newly seen request it
-        emits an ``agent_user_gate_request`` SSE event and marks the round
-        ``waiting_user`` through the backend API.  Each ``request_id`` is
-        surfaced exactly once.
-        """
-        _INTERVAL = 3.0
-        seen_request_ids: set[str] = set()
-        try:
-            while True:
-                await asyncio.sleep(_INTERVAL)
-                live_agents = list(self._agent_instances.items())
-                for aid, inst in live_agents:
-                    if not inst:
-                        continue
-                    try:
-                        board = await self.executor.get_agent_taskboard(
-                            inst.url,
-                        )
-                    except Exception:
-                        continue
-                    if not board:
-                        continue
-                    for t in board.get("tasks", []):
-                        if t.get("status") != "blocked":
-                            continue
-                        meta = t.get("metadata") or {}
-                        question = meta.get("user_gate_question")
-                        request_id = meta.get("user_gate_request_id")
-                        question_digest = meta.get("user_gate_question_digest")
-                        if not question or not request_id:
-                            continue
-                        if request_id in seen_request_ids:
-                            continue
-                        # A reply already merged in means it's resolved.
-                        if "user_gate_reply" in meta:
-                            continue
-                        task_id = t.get("task_id", "")
-                        logger.info(
-                            "[user-gate] agent %s blocked on confirmation "
-                            "(task=%s req=%s)", aid, task_id, request_id,
-                        )
-                        if not self.api_client:
-                            continue
-                        response = await self.api_client.mark_round_waiting_user(
-                            self.execution_round_id,
-                            agent_id=aid,
-                            task_id=task_id,
-                            request_id=request_id,
-                            question=question,
-                            scope="task_runtime",
-                            question_digest=question_digest or "",
-                        )
-                        active_gate = dict((response or {}).get("gate") or {})
-                        if (
-                            active_gate.get("execution_round_id")
-                            != str(self.execution_round_id)
-                            or active_gate.get("request_id") != request_id
-                            or active_gate.get("scope") != "task_runtime"
-                            or active_gate.get("question_digest")
-                            != question_digest
-                        ):
-                            # A 409, transport failure, or another active
-                            # gate must stay retryable.  Never expose an SSE
-                            # card/audit entry for a request Django did not
-                            # make the sole active identity.
-                            continue
-                        try:
-                            self.sse.on_user_gate_request(
-                                question, aid, task_id, request_id,
-                            )
-                        except Exception:
-                            logger.warning(
-                                "[user-gate] SSE emit failed", exc_info=True,
-                            )
-                            continue
-                        self._append_user_gate_log({
-                            "event": "requested",
-                            "execution_round_id": str(
-                                self.execution_round_id
-                            ),
-                            "scope": "task_runtime",
-                            "request_id": request_id,
-                            "question_digest": question_digest,
-                            "agent_id": aid,
-                            "task_id": task_id,
-                            "question": question[:500],
-                        })
-                        seen_request_ids.add(request_id)
-        except asyncio.CancelledError:
-            raise
-
-    def _append_user_gate_log(self, entry: dict) -> None:
-        """Append a user-gate audit entry to shared/user_gate_log.json.
-
-        The acceptance validator reads this file to enforce
-        confirmation-flow requirements: a requirement whose text demands
-        user confirmation FAILS when the round has no gate record (P4
-        follow-up to the skipped-confirmation e2e finding). Best-effort.
-        """
-        try:
-            path = os.path.join(self._shared_dir, "user_gate_log.json")
-            log: list = []
-            if os.path.exists(path):
-                with open(path, encoding="utf-8") as fh:
-                    data = json.load(fh)
-                if isinstance(data, list):
-                    log = data
-            entry = dict(entry)
-            entry["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            log.append(entry)
-            with open(path, "w", encoding="utf-8") as fh:
-                json.dump(log, fh, ensure_ascii=False, indent=1)
-        except Exception:
-            logger.exception("[user-gate] audit log append failed")
-
-    async def _user_gate_watcher(self) -> None:
-        """Forward user-gate replies from Redis to the waiting agent (P3).
-
-        Mirrors :meth:`_requirement_watcher`: subscribes to the round's
-        execution channel and filters for ``user_gate_reply`` events (published
-        by the backend ``user_gate_reply`` action).  Each reply is delivered to
-        the blocked task, which wakes the sidecar board loop so the
-        ``request_confirmation`` MCP tool observes the answer and returns.
-        """
-        redis_url = os.environ.get("REDIS_URL", "")
-        if not redis_url:
-            logger.info("No REDIS_URL — user-gate watcher disabled")
-            return
-
-        channel = _make_channel("execution", self.execution_round_id)
-        logger.info("User-gate watcher subscribing to %s", channel)
-
-        try:
-            import redis as _redis
-
-            client = _redis.from_url(redis_url)
-            pubsub = client.pubsub()
-            pubsub.subscribe(channel)
-        except Exception as exc:
-            logger.warning("User-gate watcher Redis connect failed: %s", exc)
-            return
-
-        try:
-            while True:
-                msg = await asyncio.to_thread(
-                    pubsub.get_message, ignore_subscribe_messages=True,
-                    timeout=2.0,
-                )
-                if not msg or msg.get("type") != "message":
-                    continue
-                try:
-                    event = json.loads(msg["data"])
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                if event.get("type") == "user_gate_abort":
-                    # Overdraft rescue: tar the delivery repos and persist
-                    # the key BEFORE the backend sweeper fails the round,
-                    # so continuation can restore this round's in-flight
-                    # work after a top-up. Best-effort, never fatal.
-                    try:
-                        await self._rescue_continuation_upload()
-                    except Exception:
-                        logger.exception(
-                            "user_gate_abort rescue upload failed"
-                        )
-                    continue
-                if event.get("type") != "user_gate_reply":
-                    continue
-                try:
-                    await self._handle_user_gate_reply(event.get("data") or {})
-                except Exception:
-                    logger.exception("Failed to handle user-gate reply")
-        except asyncio.CancelledError:
-            raise
-        finally:
-            try:
-                pubsub.unsubscribe()
-                pubsub.close()
-                client.close()
-            except Exception:
-                pass
-
-    async def _rescue_continuation_upload(self) -> None:
-        """Overdraft rescue: upload the repos tarball and persist its key.
-
-        Reuses :meth:`_upload_continuation_bundle` (the Phase F path) off
-        the event loop, then lands the key in the round's ecs_context via
-        the ``save-continuation`` internal endpoint so the overdraft
-        sweeper fails the round only after the work is safe.
-        """
-        result: dict = {}
-        await asyncio.to_thread(self._upload_continuation_bundle, result)
-        key = result.get("continuation_s3_key", "")
-        if not key:
-            logger.warning(
-                "[user-gate-abort] rescue produced no tarball "
-                "(no delivery repos yet?) — round will fail unrescued"
-            )
-            return
-        await self.api_client.save_continuation_key(
-            self.execution_round_id, key,
-        )
-        logger.info("[user-gate-abort] rescue upload persisted: %s", key)
-
-    async def _handle_user_gate_reply(self, data: dict) -> None:
-        """Deliver a user-gate reply to the blocked agent task.
-
-        Args:
-            data (`dict`):
-                The ``user_gate_reply`` event payload — ``request_id``,
-                ``answer``, and optionally ``agent_id`` / ``task_id``.
-        """
-        request_id = str(data.get("request_id", ""))
-        answer = data.get("answer", "")
-        agent_id = str(data.get("agent_id", ""))
-        task_id = str(data.get("task_id", ""))
-
-        # The deterministic round preflight has no sidecar task yet.  It
-        # must be resolved here before the legacy board lookup, otherwise a
-        # valid reply would be discarded as "no matching blocked task".
-        if self._resolve_round_preflight_reply(data):
-            self.sse.on_user_gate_resolved(request_id, str(answer))
-            return
-
-        answer_str = (
-            ("yes" if answer else "no")
-            if isinstance(answer, bool)
-            else str(answer)
-        )
-
-        # Prefer the ids carried on the event; otherwise scan boards for the
-        # task holding this request_id.
-        inst = self._agent_instances.get(agent_id) if agent_id else None
-        if inst is None or not task_id:
-            inst, task_id = await self._find_user_gate_task(request_id)
-        if inst is None or not task_id:
-            logger.warning(
-                "[user-gate] reply %s: no matching blocked task found",
-                request_id,
-            )
-            return
-
-        await self.executor.update_agent_task(
-            inst.url,
-            task_id,
-            status="pending",
-            metadata={
-                "user_gate_reply": answer_str,
-                "user_gate_request_id": request_id,
-            },
-        )
-        try:
-            self.sse.on_user_gate_resolved(request_id, answer_str)
-        except Exception:
-            logger.warning(
-                "[user-gate] resolved SSE emit failed", exc_info=True,
-            )
-        logger.info(
-            "[user-gate] delivered reply %s=%s to task %s",
-            request_id, answer_str, task_id,
-        )
-        self._append_user_gate_log({
-            "event": "replied",
-            "execution_round_id": str(self.execution_round_id),
-            "scope": data.get("scope", "task_runtime"),
-            "request_id": request_id,
-            "question_digest": data.get("question_digest", ""),
-            "answer": answer_str[:200],
-            "task_id": task_id,
-        })
-
-    async def _find_user_gate_task(
-        self, request_id: str,
-    ) -> tuple[Any, str]:
-        """Find the (instance, task_id) whose metadata holds ``request_id``.
-
-        Returns ``(None, "")`` when no live agent board carries a task with
-        the matching ``user_gate_request_id``.
-        """
-        for _aid, inst in list(self._agent_instances.items()):
-            if not inst:
-                continue
-            try:
-                board = await self.executor.get_agent_taskboard(inst.url)
-            except Exception:
-                continue
-            if not board:
-                continue
-            for t in board.get("tasks", []):
-                meta = t.get("metadata") or {}
-                if meta.get("user_gate_request_id") == request_id:
-                    return inst, t.get("task_id", "")
-        return None, ""
-
     async def _handle_requirement_change(
         self,
         event_data: dict,
@@ -17267,142 +14607,6 @@ class ContainerOrchestrator:
         ctx.known_requirement_ids = {str(r["id"]) for r in current_reqs}
         ctx.known_requirements = {str(r["id"]): r for r in current_reqs}
 
-    async def _insert_runtime_task_with_verify_barrier(
-        self,
-        agent_id: str,
-        task_dict: dict,
-        ctx: "_RequirementWatcherContext",
-    ) -> bool:
-        """Serialize runtime insertions through the active verify chain."""
-        async with ctx.runtime_verify_lock:
-            return await self._insert_runtime_task_with_verify_barrier_locked(
-                agent_id,
-                task_dict,
-                ctx,
-            )
-
-    async def _insert_runtime_task_with_verify_barrier_locked(
-        self,
-        agent_id: str,
-        task_dict: dict,
-        ctx: "_RequirementWatcherContext",
-    ) -> bool:
-        """Insert watcher work while keeping every delivery verifier behind it."""
-        task_id = str(task_dict.get("task_id") or "")
-        task_inst = self._agent_instances.get(agent_id)
-        if not task_id or not task_inst:
-            return False
-
-        task_key = task_id.lower()
-        ctx.node_agent[task_id] = agent_id
-        self._task_dispatch_cache[(agent_id, task_id)] = task_dict
-        prepared: list[tuple[str, str]] = []
-
-        async def _release_prepared() -> None:
-            for verify_id, verify_agent in prepared:
-                verify_key = verify_id.lower()
-                blockers = ctx.cross_blocks.get(verify_key)
-                if blockers is not None:
-                    blockers.discard(task_key)
-                    if not blockers:
-                        ctx.cross_blocks.pop(verify_key, None)
-                        verify_inst = self._agent_instances.get(verify_agent)
-                        if verify_inst:
-                            await self.executor.update_agent_task(
-                                verify_inst.url,
-                                verify_id,
-                                status="pending",
-                            )
-                for dependency_index in (
-                    ctx.dependents_map,
-                    ctx.failure_dependents_map,
-                ):
-                    entries = dependency_index.get(task_key, [])
-                    dependency_index[task_key] = [
-                        entry for entry in entries
-                        if entry != (verify_id, verify_agent)
-                    ]
-                    if not dependency_index[task_key]:
-                        dependency_index.pop(task_key, None)
-
-        for verify_agent, current_verify_id in list(ctx.verify_tasks.items()):
-            verify_inst = self._agent_instances.get(verify_agent)
-            if not verify_inst:
-                await _release_prepared()
-                ctx.node_agent.pop(task_id, None)
-                self._task_dispatch_cache.pop((agent_id, task_id), None)
-                return False
-
-            cached_verify = self._task_dispatch_cache.get(
-                (verify_agent, current_verify_id),
-            )
-            if not isinstance(cached_verify, dict):
-                await _release_prepared()
-                ctx.node_agent.pop(task_id, None)
-                self._task_dispatch_cache.pop((agent_id, task_id), None)
-                return False
-            safe_task_id = task_id.replace("/", "-")
-            verify_id = (
-                f"{verify_agent}/runtime-{safe_task_id}"
-                "/task-verify-deliver"
-            )
-            replacement_verify = {
-                **cached_verify,
-                "task_id": verify_id,
-                "status": "blocked",
-            }
-            inserted_verify = await self.executor.insert_tasks_to_agent(
-                verify_inst.url,
-                [replacement_verify],
-                after_task_id=None,
-            )
-            if inserted_verify is None:
-                await _release_prepared()
-                ctx.node_agent.pop(task_id, None)
-                self._task_dispatch_cache.pop((agent_id, task_id), None)
-                return False
-            ctx.verify_tasks[verify_agent] = verify_id
-            ctx.node_agent[verify_id] = verify_agent
-            self._task_dispatch_cache[(verify_agent, verify_id)] = (
-                replacement_verify
-            )
-
-            verify_key = verify_id.lower()
-            edge = (verify_id, verify_agent)
-            inherited_blockers = set(
-                ctx.cross_blocks.get(current_verify_id.lower(), set())
-            )
-            inherited_blockers.add(task_key)
-            completed_keys = {
-                str(completed_id or "").lower()
-                for completed_id in ctx.completed
-            }
-            active_blockers = inherited_blockers - completed_keys
-            ctx.cross_blocks[verify_key] = active_blockers
-            for blocker_key in inherited_blockers:
-                for dependency_index in (
-                    ctx.dependents_map,
-                    ctx.failure_dependents_map,
-                ):
-                    entries = dependency_index.setdefault(blocker_key, [])
-                    if edge not in entries:
-                        entries.append(edge)
-            prepared.append(edge)
-
-        inserted_task = await self.executor.insert_tasks_to_agent(
-            task_inst.url,
-            [task_dict],
-            after_task_id=None,
-        )
-        if inserted_task is None:
-            await _release_prepared()
-            ctx.node_agent.pop(task_id, None)
-            self._task_dispatch_cache.pop((agent_id, task_id), None)
-            return False
-
-        ctx.agent_tasks_map.setdefault(agent_id, []).append(task_dict)
-        return True
-
     async def _handle_new_requirements(
         self,
         new_reqs: list[dict],
@@ -17442,18 +14646,12 @@ class ContainerOrchestrator:
             }
 
             try:
-                inserted = await self._insert_runtime_task_with_verify_barrier(
-                    target_agent_id,
-                    task_dict,
-                    ctx,
+                await self.executor.insert_tasks_to_agent(
+                    inst.url, [task_dict], after_task_id=None,
                 )
-                if not inserted:
-                    raise RuntimeError(
-                        f"Could not insert runtime task {task_id} behind "
-                        "the delivery verification barrier"
-                    )
                 # Track mapping
                 ctx.requirement_task_map.setdefault(req_id, []).append(task_id)
+                ctx.node_agent[task_id] = target_agent_id
                 logger.info(
                     "Inserted task %s on agent %s for new requirement",
                     task_id, target_agent_id,
@@ -17651,19 +14849,13 @@ class ContainerOrchestrator:
         }
 
         try:
-            inserted = await self._insert_runtime_task_with_verify_barrier(
-                target_agent_id,
-                task_dict,
-                ctx,
+            await self.executor.insert_tasks_to_agent(
+                inst.url, [task_dict], after_task_id=None,
             )
-            if not inserted:
-                raise RuntimeError(
-                    f"Could not insert runtime task {new_task_id} behind "
-                    "the delivery verification barrier"
-                )
             ctx.requirement_task_map.setdefault(req_id, []).append(
                 new_task_id,
             )
+            ctx.node_agent[new_task_id] = target_agent_id
         except Exception:
             logger.exception(
                 "Failed to insert updated task for requirement %s", req_id,
@@ -17705,16 +14897,10 @@ class ContainerOrchestrator:
         }
 
         try:
-            inserted = await self._insert_runtime_task_with_verify_barrier(
-                agent_id,
-                task_dict,
-                ctx,
+            await self.executor.insert_tasks_to_agent(
+                inst.url, [task_dict], after_task_id=None,
             )
-            if not inserted:
-                raise RuntimeError(
-                    f"Could not insert runtime rollback {rollback_id} "
-                    "behind the delivery verification barrier"
-                )
+            ctx.node_agent[rollback_id] = agent_id
             logger.info(
                 "Inserted rollback task %s on agent %s",
                 rollback_id, agent_id,
@@ -18028,7 +15214,6 @@ class ContainerOrchestrator:
         # below (same path fix rounds use) and contracts/services are
         # seeded onto disk so the "preserve existing" branches reuse them.
         self.config["_consensus_locked_from_memory"] = False
-        _locked_services: dict | None = None
         if not is_fix_round and not self.config.get("reset_consensus"):
             try:
                 from orchestration._consensus_memory import (
@@ -18049,15 +15234,6 @@ class ContainerOrchestrator:
                 )
             _mem_spec = (_mem or {}).get("project_spec") or {}
             if isinstance(_mem_spec, dict) and _mem_spec.get("repos"):
-                _mem_spec, _mem_services = (
-                    _rebind_consensus_runtime_owners(
-                        _mem_spec,
-                        (_mem or {}).get("services"),
-                        config_map,
-                    )
-                )
-                if isinstance(_mem_services, dict):
-                    _locked_services = _mem_services
                 self.config["_original_consensus"] = _mem_spec
                 self.config["_consensus_locked_from_memory"] = True
                 try:
@@ -18077,6 +15253,7 @@ class ContainerOrchestrator:
                                 _mem_contracts, _f,
                                 ensure_ascii=False, indent=2,
                             )
+                    _mem_services = (_mem or {}).get("services")
                     if _mem_services is not None:
                         with open(
                             os.path.join(
@@ -18096,27 +15273,6 @@ class ContainerOrchestrator:
                     "— locking architecture, roundtable downgraded to "
                     "confirm+increment",
                     len(_mem_spec.get("repos", [])),
-                )
-
-        # Fix rounds lock the same on-disk service topology, so load it
-        # before Manager prompting and R4.5 validation. Previously this was
-        # loaded only while writing outputs, after both decisions had already
-        # been made.
-        if is_fix_round and _locked_services is None:
-            _fix_services_path = os.path.join(
-                self._shared_dir,
-                "services.json",
-            )
-            try:
-                with open(_fix_services_path, encoding="utf-8") as _f:
-                    _fix_services = json.load(_f)
-                if isinstance(_fix_services, dict):
-                    _locked_services = _fix_services
-            except (OSError, json.JSONDecodeError):
-                logger.debug(
-                    "Fix round: no valid services.json available before "
-                    "consensus prompting",
-                    exc_info=True,
                 )
 
         async def _call_llm(
@@ -18223,13 +15379,12 @@ class ContainerOrchestrator:
             # v106.1 F2: still write services.json so the lone agent has
             # a port contract.  Without it the agent falls back to
             # framework defaults which drift (vite 5173 -> 5186).
-            if not self.config.get("_consensus_locked_from_memory"):
-                try:
-                    self._write_single_agent_services_json(unique_agents)
-                except Exception as exc:
-                    logger.warning(
-                        "single-agent services.json write failed: %s", exc,
-                    )
+            try:
+                self._write_single_agent_services_json(unique_agents)
+            except Exception as exc:
+                logger.warning(
+                    "single-agent services.json write failed: %s", exc,
+                )
             # Synthesise the bits of state R4 expects so we can fall
             # through into the existing Round 4 code path without
             # duplicating it. ``round1_results`` is consulted by R4's
@@ -18742,109 +15897,20 @@ class ContainerOrchestrator:
         _templates = {a["template"] for a in unique_agents if a.get("template")}
         _deployable_cats = sorted(_templates & _DEPLOYABLE_TEMPLATES)
         _team_constraint = ""
-        _locked_topology = ""
-        _locked_service_name = ""
-        _locked_repo_name = ""
-        _locked_artifact_root = ""
-        _locked_runner_ids: set[str] = set()
-        _locked_architecture = bool(
-            self.config.get("_consensus_locked_from_memory")
-            or (
-                is_fix_round
-                and self.config.get("_incremental_round", False)
-            )
-        )
-        _locked_repo_count = len(
-            (
-                self.config.get("_original_consensus") or {}
-            ).get("repos", [])
-        )
-        if _locked_architecture and _locked_repo_count == 1:
-            _locked_topology = _locked_service_topology_kind(
-                _locked_services,
-                _deployable_cats,
-                config_map,
-            )
-        if _locked_topology == "single_service":
-            _locked_service_name = str(next(iter(
-                (_locked_services or {}).get("services", {}),
-            )))
-            _locked_repo_name = str(
-                (
-                    (
-                        self.config.get("_original_consensus") or {}
-                    ).get("repos", [{}])[0]
-                    or {}
-                ).get("name")
-                or _locked_service_name
-            )
-            _locked_artifact_root = (
-                _locked_repo_name
-                if _locked_repo_name == _locked_service_name
-                else f"{_locked_repo_name}/{_locked_service_name}"
-            )
-            _locked_service = (
-                (_locked_services or {}).get("services", {}).get(
-                    _locked_service_name,
-                    {},
-                )
-            )
-            _locked_runner_ids = {
-                str(runner)
-                for runner in (
-                    (_locked_service or {}).get("service_runners") or []
-                )
-                if runner
-            }
         if len(_deployable_cats) >= 2:
             _cats_list = "、".join(_deployable_cats)
-            if (
-                _locked_architecture
-                and _locked_repo_count == 1
-            ):
-                if not _locked_topology:
-                    raise RuntimeError(
-                        "Locked single-repo service topology is invalid; "
-                        "refusing to replan around authoritative "
-                        "services.json"
-                    )
-            if _locked_topology == "single_service":
-                _team_constraint = (
-                    "**已锁定的单仓库单服务约束（MUST）**：\n"
-                    f"- 团队包含 {len(_deployable_cats)} 种工程专长"
-                    f"（{_cats_list}），但历史架构只有一个实际部署服务\n"
-                    "- 保留现有单仓库、单服务、port 和 service_runner；"
-                    "不同专长只协作修改同一部署产物\n"
-                    "- 禁止因为存在 backend/frontend specialist 而新增"
-                    "仓库、服务、端口、服务进程或服务间 API contract\n"
-                    "- 非 service_runner 只能规划该仓内的数据、文档或"
-                    "现有部署所需文件，不得创建第二套运行时代码\n"
-                    f"- 每个 subtask 的 target_service 必须是 "
-                    f"{_locked_service_name}，deployment_effect 只能是 "
-                    "none 或 modify_existing；add_service 将被硬拒绝\n\n"
-                )
-            elif _locked_topology == "independent_services":
-                _team_constraint = (
-                    "**已锁定的单仓库多服务约束（MUST）**：\n"
-                    f"- 团队包含 {len(_deployable_cats)} 种部署模板"
-                    f"（{_cats_list}），但历史架构已锁定为单主仓库\n"
-                    "- 保留该单仓库，不要拆仓；每个服务继续使用 "
-                    "services.json 中独立的 port 和 service_runners\n"
-                    "- 在 api_contracts 中保留服务间调用约定\n\n"
-                )
-            else:
-                _team_constraint = (
-                    "**团队结构约束（MUST）**：\n"
-                    f"- 团队中存在 {len(_deployable_cats)} 种独立部署模板"
-                    f"（{_cats_list}），每类是一个**独立部署单元**\n"
-                    f"- 必须分配到 **≥{len(_deployable_cats)} 个不同仓库**，"
-                    "每类一个，独立 framework/port/agents，"
-                    "并在 api_contracts 中定义仓库间调用约定\n"
-                    "- 禁止合并为单仓库或 fullstack 框架"
-                    "（不同类别 Agent 各自有独立的启动命令和端口）\n"
-                    "- 你的输出若 repos 数量 < "
-                    f"{len(_deployable_cats)}，将被自动拒绝并要求重新规划\n\n"
-                )
+            _team_constraint = (
+                "**团队结构约束（MUST）**：\n"
+                f"- 团队中存在 {len(_deployable_cats)} 种独立部署模板"
+                f"（{_cats_list}），每类是一个**独立部署单元**\n"
+                f"- 必须分配到 **≥{len(_deployable_cats)} 个不同仓库**，"
+                "每类一个，独立 framework/port/agents，"
+                "并在 api_contracts 中定义仓库间调用约定\n"
+                "- 禁止合并为单仓库或 fullstack 框架"
+                "（不同类别 Agent 各自有独立的启动命令和端口）\n"
+                "- 你的输出若 repos 数量 < "
+                f"{len(_deployable_cats)}，将被自动拒绝并要求重新规划\n\n"
+            )
 
         manager_prompt = (
             # v103 #2: stack lock first — Manager MUST keep Round 1's
@@ -19453,6 +16519,8 @@ class ContainerOrchestrator:
                 else "project_spec.json"
             )
             spec_path = os.path.join(self._shared_dir, spec_name)
+            with open(spec_path, "w", encoding="utf-8") as f:
+                json.dump(consensus, f, ensure_ascii=False, indent=2)
 
             # In fix rounds, lock repos/contracts/services from the
             # best checkpoint.  Don't let LLM re-negotiate architecture.
@@ -19471,11 +16539,6 @@ class ContainerOrchestrator:
                         "(%d repos)",
                         len(_orig["repos"]),
                     )
-            # Persist only after the architecture lock is applied. Repo
-            # initialization consumes this file, so an earlier write would
-            # reintroduce the transient auto-partitioned topology.
-            with open(spec_path, "w", encoding="utf-8") as f:
-                json.dump(consensus, f, ensure_ascii=False, indent=2)
             contract_path = os.path.join(
                 self._shared_dir, "contracts", "api_spec.json",
             )
@@ -19512,16 +16575,6 @@ class ContainerOrchestrator:
                 logger.info(
                     "Preserving existing services.json (locked arch)",
                 )
-                try:
-                    with open(svc_path, encoding="utf-8") as _f:
-                        _existing_services = json.load(_f)
-                    if isinstance(_existing_services, dict):
-                        _locked_services = _existing_services
-                except (OSError, json.JSONDecodeError) as _exc:
-                    logger.warning(
-                        "Locked services.json could not be loaded: %s",
-                        _exc,
-                    )
             else:
                 repos = consensus.get("repos", [])
                 # v106.1 F2 — when consensus did not produce a repos list
@@ -19554,9 +16607,6 @@ class ContainerOrchestrator:
                                 "framework": tmpl,
                                 "port": port,
                                 "agents": [aid] if aid else [],
-                                "scaffold_agent": aid,
-                                "initializer_agent": aid,
-                                "service_runners": [aid] if aid else [],
                             })
                     if synth:
                         repos = synth
@@ -19574,20 +16624,10 @@ class ContainerOrchestrator:
                         name = repo.get("name", "")
                         if not name:
                             continue
-                        collaborators = list(repo.get("agents") or [])
-                        initializer = str(
-                            repo.get("initializer_agent")
-                            or repo.get("scaffold_agent")
-                            or (collaborators[0] if collaborators else "")
-                        )
                         svc_map[name] = {
                             "port": repo.get("port", 0),
                             "framework": repo.get("framework", ""),
-                            "agents": collaborators,
-                            "initializer_agent": initializer,
-                            "service_runners": (
-                                [initializer] if initializer else []
-                            ),
+                            "agents": repo.get("agents", []),
                         }
                     # v115-1a: force B3 port pattern (3000-3099) to avoid
                     # privileged-port bind failures (agent runs as node
@@ -19861,53 +16901,11 @@ class ContainerOrchestrator:
                     # If submit_plan called, validate and return.
                     if submit_plan_data is not None:
                         sts = submit_plan_data.get("subtasks")
-                        plan_validation_error = ""
                         valid = (
                             isinstance(sts, list)
                             and all(isinstance(s, dict) for s in sts)
                             and len(sts) > 0
-                            and all(
-                                isinstance(s.get("target_service"), str)
-                                and bool(s.get("target_service", "").strip())
-                                and s.get("deployment_effect") in {
-                                    "none", "modify_existing", "add_service",
-                                }
-                                for s in sts
-                            )
                         )
-                        _locked_submit_context = bool(
-                            self.config.get("_consensus_locked_from_memory")
-                            or (
-                                is_fix_round
-                                and self.config.get(
-                                    "_incremental_round",
-                                    False,
-                                )
-                            )
-                        )
-                        if (
-                            valid
-                            and _locked_submit_context
-                            and label in config_map
-                        ):
-                            locked_submit_issues = _fast_reject_check(
-                                {label: submit_plan_data},
-                                consensus,
-                                config_map,
-                                services=_locked_services,
-                                allow_locked_monorepo=True,
-                            )
-                            if locked_submit_issues:
-                                valid = False
-                                plan_validation_error = (
-                                    "Locked single-service plan validation "
-                                    "failed:\n- "
-                                    + "\n- ".join(
-                                        locked_submit_issues[:8],
-                                    )
-                                    + "\n请仅修正这些边界问题后重新调用 "
-                                    "submit_plan。"
-                                )
                         if valid:
                             return submit_plan_data
                         # Schema-invalid: retry within iteration budget.
@@ -19931,7 +16929,7 @@ class ContainerOrchestrator:
                             tool_results.append({
                                 "type": "tool_result",
                                 "tool_use_id": submit_plan_block.id,
-                                "content": plan_validation_error or (
+                                "content": (
                                     "subtasks 必须是 list-of-dict 且非空。"
                                     "请重新调用 submit_plan,确保 subtasks "
                                     "是非空的对象数组。"
@@ -20165,10 +17163,36 @@ class ContainerOrchestrator:
                         f"{_tg}\n"
                     )
 
-            _locked_agent_guidance = ""
-            _final_validation_rules = (
+            prompt += (
+                "## 创建执行计划\n\n"
+                "基于团队共识，使用 submit_plan 工具提交你的详细执行计划。\n"
+                + _template_guidance +
+                "规则：\n"
+                "- 根据共识中你的角色和仓库，规划你应负责的需求\n"
+                "- 预分配仅供参考，你应根据共识自主判断\n"
+                "- 如果某个需求属于你的仓库但未预分配给你，也应规划\n"
+                "- 跨仓库需求由各相关 Agent 各自规划己方部分\n"
+                "- 具体列出文件路径\n"
+                "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
+                "- 声明对其他 Agent 的依赖（dependencies_on_others）\n"
+                "- 如果你的子任务需要特殊 skill 才能完成"
+                "（例如 django-orm-basics、playwright-e2e、"
+                "tailwind-tokens），在该子任务里填写 suggested_skills "
+                "字段（kebab-case 名称数组，可选）。注意：这只是建议；"
+                "skills 安装需要用户审批后才可用，"
+                "不要假定提交后立即生效。\n"
+                + _scaffold_hint +
+                "- **粒度约束**：\n"
+                "  - 第一个子任务仅限：创建项目骨架"
+                "（构建工具配置、目录结构、空入口文件）\n"
+                "  - 禁止在第一个子任务中实现业务逻辑、"
+                "创建模型、编写路由\n"
+                "  - 每个子任务涉及的文件不超过 8 个。"
+                "超过请拆成多个子任务\n"
+                "  - 每个子任务应有明确的、可独立验证的交付物\n"
                 "- 最后一个子任务必须是自验证：\n"
-                f"  (a) **第一步**：写 /workspace/shared/startup_{aid}.json\n"
+                "  (a) **第一步**：写 /workspace/shared/"
+                "startup_{你的agent_id}.json\n"
                 "  (b) 安装依赖 + 运行 build — "
                 "**build 必须通过**，失败则修复代码重试\n"
                 "  (c) 用 nohup 启动服务并 curl 健康端点：\n"
@@ -20185,98 +17209,6 @@ class ContainerOrchestrator:
                 "`cat /tmp/svc.log`，不要盲目重启\n"
                 "  build 未通过或端点 404 未修复不得标记完成。"
                 "禁止写测试文件\n"
-            )
-            _planning_granularity_rules = (
-                "- **粒度约束**：\n"
-                "  - 第一个子任务仅限：创建项目骨架"
-                "（构建工具配置、目录结构、空入口文件）\n"
-                "  - 禁止在第一个子任务中实现业务逻辑、"
-                "创建模型、编写路由\n"
-                "  - 每个子任务涉及的文件不超过 8 个。"
-                "超过请拆成多个子任务\n"
-                "  - 每个子任务应有明确的、可独立验证的交付物\n"
-            )
-            if _locked_topology == "single_service":
-                _locked_agent_guidance = (
-                    "\n## 锁定单服务的计划边界（违反将硬停止）\n\n"
-                    f"- 唯一仓库是 {_locked_repo_name}，唯一服务是 "
-                    f"{_locked_service_name}；仓库文件路径必须以 "
-                    f"{_locked_artifact_root}/ 开头，shared 文件必须使用 "
-                    "shared/... 相对路径，禁止 /workspace/... 绝对路径\n"
-                    f"- 每个 subtask 的 target_service 必须是 "
-                    f"{_locked_service_name}\n"
-                    "- deployment_effect 只能是 none 或 "
-                    "modify_existing，禁止 add_service\n"
-                )
-                if aid in _locked_runner_ids:
-                    _locked_agent_guidance += (
-                        "- 你是唯一 service_runner；只有你可以修改现有"
-                        "运行时代码、构建配置并启动服务\n"
-                        f"- 唯一允许的启动清单是 "
-                        f"shared/startup_{aid}.json\n"
-                    )
-                    _final_validation_rules = (
-                        _final_validation_rules.replace(
-                            f"写 /workspace/shared/startup_{aid}.json",
-                            "在 files 数组中只写相对路径 "
-                            f"shared/startup_{aid}.json；执行时再写 "
-                            f"/workspace/shared/startup_{aid}.json",
-                        )
-                    )
-                else:
-                    # A specialty template normally describes the service it
-                    # owns.  In a remembered one-service topology this agent
-                    # is only a collaborator, so the normal backend/frontend
-                    # builder guidance would directly contradict the locked
-                    # runtime boundary and repeatedly produce phantom servers.
-                    _template_guidance = ""
-                    _locked_agent_guidance += (
-                        "- 你不是 service_runner；你只能协作静态数据或"
-                        "文档，例如 "
-                        f"{_locked_artifact_root}/public/api/beans.json、"
-                        f"{_locked_artifact_root}/docs/*.md、图片资源；"
-                        "shared 静态文件必须使用 deployment_effect=none\n"
-                        "- 禁止规划 server、API server、后端路由、独立"
-                        "运行时代码、package/依赖清单或第二个服务进程\n"
-                        "- 禁止写 startup manifest，禁止安装/构建/启动"
-                        "服务；不要把自验证写成服务启动\n"
-                    )
-                    _planning_granularity_rules = (
-                        "- **协作者粒度约束**：\n"
-                        "  - 第一个子任务直接处理分配到的静态数据或文档，"
-                        "不得创建项目骨架\n"
-                        "  - 每个子任务涉及的文件不超过 8 个，超过请拆分\n"
-                        "  - 每个子任务应有明确、可独立验证的静态交付物\n"
-                    )
-                    _final_validation_rules = (
-                        "- 最后一个子任务只验证你负责的静态数据或文档："
-                        "检查文件存在、JSON 可解析且字段满足契约；"
-                        "不得写 startup manifest，不得安装、构建或启动"
-                        "任何服务\n"
-                    )
-
-            prompt += (
-                "## 创建执行计划\n\n"
-                "基于团队共识，使用 submit_plan 工具提交你的详细执行计划。\n"
-                + _template_guidance
-                + _locked_agent_guidance +
-                "规则：\n"
-                "- 根据共识中你的角色和仓库，规划你应负责的需求\n"
-                "- 预分配仅供参考，你应根据共识自主判断\n"
-                "- 如果某个需求属于你的仓库但未预分配给你，也应规划\n"
-                "- 跨仓库需求由各相关 Agent 各自规划己方部分\n"
-                "- 具体列出文件路径\n"
-                "- 每个子任务包含 parent_requirements（需求 ID 列表）\n"
-                "- 声明对其他 Agent 的依赖（dependencies_on_others）\n"
-                "- 如果你的子任务需要特殊 skill 才能完成"
-                "（例如 django-orm-basics、playwright-e2e、"
-                "tailwind-tokens），在该子任务里填写 suggested_skills "
-                "字段（kebab-case 名称数组，可选）。注意：这只是建议；"
-                "skills 安装需要用户审批后才可用，"
-                "不要假定提交后立即生效。\n"
-                + _scaffold_hint
-                + _planning_granularity_rules
-                + _final_validation_rules
             )
             system_prompt = (
                 f"你是 {role}。基于团队圆桌共识，"
@@ -20450,48 +17382,6 @@ class ContainerOrchestrator:
                         "[Consensus] %s retry still DROPPED", aid,
                     )
 
-        # A persisted/fix-round topology is authoritative even when an LLM
-        # plan is malformed.  Never fall back to unstructured work nodes for
-        # a subset of the locked team, and establish the runtime snapshot
-        # independently of whether any plan survived parsing.
-        _locked_architecture_context = bool(
-            self.config.get("_consensus_locked_from_memory")
-            or (
-                is_fix_round
-                and self.config.get("_incremental_round", False)
-            )
-        )
-        if _locked_architecture_context and (
-            not isinstance(_locked_services, dict)
-            or not isinstance(_locked_services.get("services"), dict)
-            or not _locked_services.get("services")
-        ):
-            raise RuntimeError(
-                "Locked architecture is missing authoritative services"
-            )
-        _locked_plan_contract = (
-            _locked_architecture_context
-            and isinstance(_locked_services, dict)
-        )
-        if _locked_plan_contract:
-            self.config["_locked_services_snapshot"] = copy.deepcopy(
-                _locked_services,
-            )
-            _required_plan_agents = {
-                str(info.get("agent_id") or "")
-                for info in unique_agents
-                if info.get("agent_id")
-            }
-            _missing_plan_agents = sorted(
-                _required_plan_agents - set(agent_plans_data)
-            )
-            if _missing_plan_agents:
-                raise RuntimeError(
-                    "Locked architecture is missing required structured "
-                    "plans for agents: "
-                    + ", ".join(_missing_plan_agents)
-                )
-
         # ── Round 4.5a: Fast reject ────────────────────────────
         # Quick sanity check: boundary violations, interface breaks,
         # tech stack swaps.  Runs on all rounds.
@@ -20500,42 +17390,10 @@ class ContainerOrchestrator:
         # cross-agent reject loop entirely. (The LLM check would only
         # waste tokens; the code-level boundary check also no-ops
         # because deployable_cats < 2 for a single template.)
-        if agent_plans_data and is_single_agent:
-            _single_allow_locked_monorepo = bool(
-                self.config.get("_consensus_locked_from_memory")
-                or (
-                    is_fix_round
-                    and self.config.get("_incremental_round", False)
-                )
-            )
-            _single_code_issues = _fast_reject_check(
-                agent_plans_data,
-                consensus,
-                config_map,
-                services=_locked_services,
-                allow_locked_monorepo=_single_allow_locked_monorepo,
-            )
-            if _single_code_issues:
-                raise RuntimeError(
-                    "R4.5 single-agent authoritative plan validation "
-                    "failed: "
-                    + "; ".join(_single_code_issues[:3])
-                )
         if agent_plans_data and not is_single_agent:
-            _allow_locked_monorepo = bool(
-                self.config.get("_consensus_locked_from_memory")
-                or (
-                    is_fix_round
-                    and self.config.get("_incremental_round", False)
-                )
-            )
             # Step 1: Code-level boundary check (authoritative)
             _code_issues = _fast_reject_check(
-                agent_plans_data,
-                consensus,
-                config_map,
-                services=_locked_services,
-                allow_locked_monorepo=_allow_locked_monorepo,
+                agent_plans_data, consensus, config_map,
             )
 
             # Step 2: LLM check for interface breaks + tech stack swaps
@@ -20614,25 +17472,12 @@ class ContainerOrchestrator:
                             "[Consensus R4.5a] %s", _lg,
                         )
                     agent_plans_data = rewritten_plans
-                    _code_issues = _fast_reject_check(
-                        agent_plans_data,
-                        consensus,
-                        config_map,
-                        services=_locked_services,
-                        allow_locked_monorepo=_allow_locked_monorepo,
-                    )
-                    if _code_issues:
-                        raise RuntimeError(
-                            "R4.5 authoritative plan validation failed "
-                            "after 3 attempts: "
-                            + "; ".join(_code_issues[:3])
-                        )
                     if not override_logs:
                         logger.warning(
                             "[Consensus R4.5a] conflict not "
                             "resolvable by known STACK_MAPPING "
-                            "entries; authoritative code checks passed "
-                            "but LLM-only feedback remains.",
+                            "entries; proceeding with ORIGINAL "
+                            "plans (may need new mapping entry).",
                         )
                     break
 
@@ -20711,11 +17556,7 @@ class ContainerOrchestrator:
                             len(_pd2.get("subtasks", [])),
                         )
                 _code_issues = _fast_reject_check(
-                    agent_plans_data,
-                    consensus,
-                    config_map,
-                    services=_locked_services,
-                    allow_locked_monorepo=_allow_locked_monorepo,
+                    agent_plans_data, consensus, config_map,
                 )
 
         # ── Round 4.5b: Contracts auto-validation (code) ───────
@@ -20910,20 +17751,6 @@ class ContainerOrchestrator:
                                             "type": "array",
                                             "items": {"type": "string"},
                                         },
-                                        "target_service": {
-                                            "type": "string",
-                                            "description": (
-                                                "修改的 services.json 服务名"
-                                            ),
-                                        },
-                                        "deployment_effect": {
-                                            "type": "string",
-                                            "enum": [
-                                                "none",
-                                                "modify_existing",
-                                                "add_service",
-                                            ],
-                                        },
                                         "depends_on": {
                                             "type": "array",
                                             "items": {"type": "string"},
@@ -20931,8 +17758,6 @@ class ContainerOrchestrator:
                                     },
                                     "required": [
                                         "id", "description", "files",
-                                        "target_service",
-                                        "deployment_effect",
                                     ],
                                 },
                             },
@@ -20965,40 +17790,12 @@ class ContainerOrchestrator:
                                 f"{_tg}\n"
                             )
 
-                    _locked_review_guidance = ""
-                    if _locked_topology == "single_service":
-                        _locked_review_guidance = (
-                            "\n## 锁定单服务的修订边界（违反将硬停止）\n\n"
-                            f"- 仓库文件路径必须以 {_locked_artifact_root}/"
-                            "开头，shared 文件只用 shared/... 相对路径\n"
-                            f"- target_service 必须是 "
-                            f"{_locked_service_name}；deployment_effect "
-                            "只能是 none 或 modify_existing\n"
-                        )
-                        if _aid in _locked_runner_ids:
-                            _locked_review_guidance += (
-                                "- 你是唯一 service_runner；启动清单只能是 "
-                                f"shared/startup_{_aid}.json\n"
-                            )
-                        else:
-                            _tmpl_guidance = ""
-                            _locked_review_guidance += (
-                                "- 你不是 service_runner；只能保留静态数据"
-                                "或文档，例如 "
-                                f"{_locked_artifact_root}/public/api/beans.json\n"
-                                "- 禁止规划 server、API server、后端路由、"
-                                "运行时代码、依赖清单或第二个服务进程\n"
-                                "- 禁止写 startup manifest，禁止安装、构建"
-                                "或启动服务\n"
-                            )
-
                     _prompt = (
                         f"## 团队架构共识\n\n"
                         f"```json\n{consensus_json}\n```\n\n"
                         f"## 团队完整分工\n\n{team_plan_text}"
                         f"## ⚠️ 文件冲突\n\n{conflict_text}\n"
                         + _tmpl_guidance
-                        + _locked_review_guidance
                         + "\n## 你的任务\n\n"
                         "审阅以上团队完整分工。如果你发现：\n"
                         "- 你计划修改的文件已经由负责该仓库的 "
@@ -21036,92 +17833,24 @@ class ContainerOrchestrator:
                                     data = block.input
                                     if isinstance(data, str):
                                         data = json.loads(data)
-                                    data = (
-                                        _unwrap_tool_input(data)
-                                        if isinstance(data, dict)
-                                        else data
-                                    )
-                                    if (
-                                        _locked_topology
-                                        == "single_service"
-                                        and isinstance(data, dict)
-                                    ):
-                                        _review_issues = _fast_reject_check(
-                                            {_aid: data},
-                                            consensus,
-                                            config_map,
-                                            services=_locked_services,
-                                            allow_locked_monorepo=True,
-                                        )
-                                        if _review_issues:
-                                            _validation_message = (
-                                                "Locked single-service "
-                                                "revised plan validation "
-                                                "failed:\n- "
-                                                + "\n- ".join(
-                                                    _review_issues[:8],
-                                                )
-                                                + "\n请仅修正这些边界问题"
-                                                "后重新调用 "
-                                                "submit_revised_plan。"
-                                            )
-                                            _messages.append({
-                                                "role": "assistant",
-                                                "content": list(
-                                                    resp.content,
-                                                ),
-                                            })
-                                            _messages.append({
-                                                "role": "user",
-                                                "content": [
-                                                    {
-                                                        "type": "tool_result",
-                                                        "tool_use_id": (
-                                                            response_block.id
-                                                        ),
-                                                        "content": (
-                                                            _validation_message
-                                                            if response_block.id
-                                                            == block.id
-                                                            else (
-                                                                "同一轮只接受一个 "
-                                                                "submit_revised_plan；"
-                                                                "请合并后重新提交。"
-                                                            )
-                                                        ),
-                                                        "is_error": True,
-                                                    }
-                                                    for response_block
-                                                    in resp.content
-                                                    if response_block.type
-                                                    == "tool_use"
-                                                ],
-                                            })
-                                            break
                                     return _aid, _role, data
-                            else:
-                                # No tool_use — retry with reminder.
-                                _txt = " ".join(
-                                    b.text for b in resp.content
-                                    if b.type == "text"
-                                )
-                                if _attempt < 2:
-                                    _messages.append({
-                                        "role": "assistant",
-                                        "content": _txt[:2000],
-                                    })
-                                    _messages.append({
-                                        "role": "user",
-                                        "content": (
-                                            "你没有调用 submit_revised_plan "
-                                            "工具。请必须调用它来提交。"
-                                        ),
-                                    })
-                                    continue
-                                return _aid, _role, None
-                            # A tool was used but failed the locked-service
-                            # validation above. Retry with its tool_result.
+                            # No tool_use — retry with reminder
+                            _txt = " ".join(
+                                b.text for b in resp.content
+                                if b.type == "text"
+                            )
                             if _attempt < 2:
+                                _messages.append({
+                                    "role": "assistant",
+                                    "content": _txt[:2000],
+                                })
+                                _messages.append({
+                                    "role": "user",
+                                    "content": (
+                                        "你没有调用 submit_revised_plan "
+                                        "工具。请必须调用它来提交。"
+                                    ),
+                                })
                                 continue
                             return _aid, _role, None
                         except Exception as exc:
@@ -21926,41 +18655,6 @@ class ContainerOrchestrator:
                             )
                             plan["_fine_deps"] = cleaned
 
-        # Final authoritative gate after every plan mutation stage. R5.5,
-        # orphan rescue, prototype/integration injection, and cycle
-        # negotiation can all replace or append subtasks after the first R4.5
-        # check; none may bypass locked topology or repository boundaries.
-        if _locked_plan_contract:
-            _final_missing_plan_agents = sorted(
-                _required_plan_agents - set(agent_plans_data)
-            )
-            if _final_missing_plan_agents:
-                raise RuntimeError(
-                    "Locked architecture lost required structured plans "
-                    "for agents: "
-                    + ", ".join(_final_missing_plan_agents)
-                )
-        if agent_plans_data:
-            _final_allow_locked_monorepo = bool(
-                self.config.get("_consensus_locked_from_memory")
-                or (
-                    is_fix_round
-                    and self.config.get("_incremental_round", False)
-                )
-            )
-            _final_code_issues = _fast_reject_check(
-                agent_plans_data,
-                consensus,
-                config_map,
-                services=_locked_services,
-                allow_locked_monorepo=_final_allow_locked_monorepo,
-            )
-            if _final_code_issues:
-                raise RuntimeError(
-                    "Final authoritative plan validation failed: "
-                    + "; ".join(_final_code_issues[:3])
-                )
-
         logger.info(
             "Consensus+Planning complete: spec=%s, plans=%d",
             bool(consensus),
@@ -22347,10 +19041,6 @@ class ContainerOrchestrator:
                 payload = {
                     "description": desc[:500],
                     "status": "pending",
-                    "target_service": st.get("target_service", ""),
-                    "deployment_effect": st.get(
-                        "deployment_effect", "",
-                    ),
                 }
                 # Carry the subtask's stable id so the later sidecar
                 # start / complete artifacts upsert the same AgentTaskItem
@@ -23305,11 +19995,10 @@ class ContainerOrchestrator:
         # Priority: Round 5 fine-grained deps > Round 4 coarse deps
         #           > heuristic requirement-level deps
 
-        # Collect fine-grained deps from Round 5 (_fine_deps). Local task IDs
-        # are agent-scoped and may overlap, so never store them in a lossy
-        # global ``task_id -> node_id`` map.
-        explicit_subtask_map: dict[str, str] = {}
-        bare_subtask_candidates: dict[str, list[str]] = defaultdict(list)
+        # Collect fine-grained deps from Round 5 (_fine_deps)
+        # Build a global subtask_id_map: local_id -> global_id
+        # across ALL agents (Round 5 deps reference local IDs).
+        global_subtask_map: dict[str, str] = {}
         for agent_id, board in agent_plans.items():
             subtasks = [
                 (tid, t)
@@ -23318,16 +20007,14 @@ class ContainerOrchestrator:
             ] if board else []
             for task_id, _ in subtasks:
                 global_id = f"{agent_id}/{task_id}"
-                explicit_subtask_map[global_id] = global_id
-                bare_subtask_candidates[task_id].append(global_id)
+                global_subtask_map[task_id] = global_id
+                # Also map with agent prefix for explicit references
+                global_subtask_map[global_id] = global_id
 
         # Check if ANY agent declared fine-grained deps (Round 5)
         # Fine deps are stored in the _meta task's metadata as JSON.
         has_fine_deps = False
         all_fine_deps: dict[str, list[dict]] = {}
-        fine_resolved_sources: set[str] = set()
-        fine_fallback_sources: set[str] = set()
-        fine_unmapped_fallback_agents: set[str] = set()
         for agent_id, board in agent_plans.items():
             meta = board.tasks.get("_meta")
             if meta and meta.metadata.get("fine_deps"):
@@ -23341,68 +20028,18 @@ class ContainerOrchestrator:
 
         if has_fine_deps:
             # ── Round 5 fine-grained: subtask → subtask ──────────
-            # Agent declared exactly which subtask depends on which. Keep
-            # valid fine edges authoritative; unresolved source subtasks use
-            # the coarse/heuristic fallback below instead of losing all deps.
+            # Agent declared exactly which subtask depends on which.
+            # No heuristic or coarse-grained fallback needed.
             #
             # C1: LLM often returns short agent id (agent-335-1-e0e4f)
             # while the system uses long form (Agent-335-1-e0e4f9).
             # Build a canonical-id lookup to auto-correct drift rather
             # than silently dropping the dep (root cause of v93 losing
             # 11/19 deps → 63 min watchdog stall).
-            _agent_exact_map = {a: a for a in agent_plans.keys()}
-            _agent_casefold_candidates: dict[str, list[str]] = defaultdict(
-                list,
-            )
-            _agent_canon_candidates: dict[str, list[str]] = defaultdict(list)
-            for _known_agent in agent_plans.keys():
-                _agent_casefold_candidates[_known_agent.lower()].append(
-                    _known_agent,
-                )
-                _agent_canon_candidates[
-                    _canonicalize_agent_id(_known_agent)
-                ].append(_known_agent)
-
-            def _resolve_fine_subtask(
-                raw_id: str,
-                *,
-                default_agent: str = "",
-            ) -> str:
-                """Resolve a fine-dep ID without discarding agent scope."""
-                value = str(raw_id or "").strip()
-                if not value:
-                    return ""
-                if "/" in value:
-                    raw_agent, _, task_id = value.partition("/")
-                    real_agent = _agent_exact_map.get(raw_agent, "")
-                    if not real_agent:
-                        casefold_matches = _agent_casefold_candidates.get(
-                            raw_agent.lower(),
-                            [],
-                        )
-                        if len(casefold_matches) == 1:
-                            real_agent = casefold_matches[0]
-                    if not real_agent:
-                        canonical_matches = _agent_canon_candidates.get(
-                            _canonicalize_agent_id(raw_agent),
-                            [],
-                        )
-                        if len(canonical_matches) == 1:
-                            real_agent = canonical_matches[0]
-                    if not real_agent:
-                        return ""
-                    return explicit_subtask_map.get(
-                        f"{real_agent}/{task_id}",
-                        "",
-                    )
-                if default_agent:
-                    return explicit_subtask_map.get(
-                        f"{default_agent}/{value}",
-                        "",
-                    )
-                candidates = bare_subtask_candidates.get(value, [])
-                return candidates[0] if len(candidates) == 1 else ""
-
+            _agent_canon_map = {
+                _canonicalize_agent_id(a): a
+                for a in agent_plans.keys()
+            }
             for agent_id in agent_work_nodes:
                 fine_deps = all_fine_deps.get(agent_id, [])
                 for dep in fine_deps:
@@ -23410,49 +20047,50 @@ class ContainerOrchestrator:
                         continue
                     my_task = dep.get("my_task", "")
                     depends_on = dep.get("depends_on", "")
-                    if not my_task:
+                    if not my_task or not depends_on:
                         continue
                     # Resolve to global IDs.  Strict: if we can't map
                     # the LLM-provided id to a real subtask, skip the
                     # dep rather than inject a phantom — a phantom dep
                     # never completes and blocks the waiter forever.
-                    my_global = _resolve_fine_subtask(
+                    my_global = global_subtask_map.get(
                         my_task,
-                        default_agent=agent_id,
+                        global_subtask_map.get(
+                            f"{agent_id}/{my_task}", ""
+                        ),
                     )
-                    if not depends_on:
-                        if my_global:
-                            fine_fallback_sources.add(my_global)
-                        else:
-                            fine_unmapped_fallback_agents.add(agent_id)
-                        continue
-                    dep_global = _resolve_fine_subtask(depends_on)
-                    if dep_global and dep_global != depends_on:
-                        logger.warning(
-                            "Fine dep canonicalized: '%s' → '%s'",
-                            depends_on,
-                            dep_global,
+                    dep_global = global_subtask_map.get(depends_on, "")
+                    if not dep_global and "/" in depends_on:
+                        aid_part, _, task_part = depends_on.partition(
+                            "/"
                         )
+                        dep_global = global_subtask_map.get(
+                            task_part, "",
+                        )
+                        if not dep_global:
+                            # C1: try canonicalized agent id
+                            real_aid = _agent_canon_map.get(
+                                _canonicalize_agent_id(aid_part), "",
+                            )
+                            if real_aid:
+                                canon_key = f"{real_aid}/{task_part}"
+                                dep_global = global_subtask_map.get(
+                                    canon_key, "",
+                                )
+                                if dep_global:
+                                    logger.warning(
+                                        "Fine dep canonicalized: "
+                                        "'%s' → '%s'",
+                                        depends_on, canon_key,
+                                    )
                     if not my_global or not dep_global:
-                        if my_global:
-                            fine_fallback_sources.add(my_global)
-                        else:
-                            fine_unmapped_fallback_agents.add(agent_id)
                         logger.warning(
                             "Fine dep dropped (unresolved id): "
                             "%s → %s (legal targets: %s)",
                             my_task, depends_on,
-                            sorted(agent_plans.keys())[:5],
+                            sorted(_agent_canon_map.values())[:5],
                         )
                         continue
-                    if my_global == dep_global:
-                        fine_fallback_sources.add(my_global)
-                        logger.warning(
-                            "Fine dep dropped (self dependency): %s",
-                            my_global,
-                        )
-                        continue
-                    fine_resolved_sources.add(my_global)
                     existing = expanded_deps.setdefault(my_global, [])
                     if dep_global not in existing:
                         existing.append(dep_global)
@@ -23460,50 +20098,7 @@ class ContainerOrchestrator:
                             "Fine dep: %s → %s",
                             my_global, dep_global,
                         )
-        fine_fallback_roots: set[str] = set()
-        for agent_id, first_ids in agent_first_subtasks.items():
-            first_set = set(first_ids)
-            if agent_id in fine_unmapped_fallback_agents:
-                fine_fallback_roots.update(first_set)
-            for source in fine_fallback_sources:
-                if source not in explicit_subtask_map:
-                    continue
-                if not source.startswith(f"{agent_id}/"):
-                    continue
-                pending = [source]
-                visited: set[str] = set()
-                source_roots: set[str] = set()
-                while pending:
-                    current = pending.pop()
-                    if current in visited:
-                        continue
-                    visited.add(current)
-                    if current in first_set:
-                        source_roots.add(current)
-                        continue
-                    local_dependencies = [
-                        dependency
-                        for dependency in expanded_deps.get(current, [])
-                        if dependency.startswith(f"{agent_id}/")
-                    ]
-                    pending.extend(local_dependencies)
-                if source_roots:
-                    fine_fallback_roots.update(source_roots)
-                else:
-                    # A malformed/cyclic local plan has no traceable root.
-                    # Conservatively retain this agent's coarse entry edge.
-                    fine_fallback_roots.update(first_set)
-        fallback_first_subtasks = {
-            agent_id: [
-                task_id for task_id in first_ids
-                if (
-                    task_id not in fine_resolved_sources
-                    or task_id in fine_fallback_roots
-                )
-            ]
-            for agent_id, first_ids in agent_first_subtasks.items()
-        }
-        if any(fallback_first_subtasks.values()):
+        else:
             # ── Fallback: coarse-grained from heuristic + Round 4 ─
             node_to_agent: dict[str, str] = {}
             for agent_id, nids in agent_work_nodes.items():
@@ -23515,7 +20110,7 @@ class ContainerOrchestrator:
                 if (n.get("metadata") or {}).get("is_scaffold")
             }
 
-            for agent_id, first_ids in fallback_first_subtasks.items():
+            for agent_id, first_ids in agent_first_subtasks.items():
                 incoming_agents: set[str] = set()
                 for nid in agent_work_nodes.get(agent_id, []):
                     for dep_nid in original_deps.get(nid, []):
@@ -23524,17 +20119,17 @@ class ContainerOrchestrator:
                             incoming_agents.add(dep_agent)
                         elif dep_nid in kept_node_ids or dep_nid in scaffold_ids:
                             for fid in first_ids:
-                                existing = expanded_deps.setdefault(fid, [])
-                                if dep_nid not in existing:
-                                    existing.append(dep_nid)
+                                expanded_deps.setdefault(
+                                    fid, [],
+                                ).append(dep_nid)
 
                 for dep_agent in incoming_agents:
                     dep_last = agent_last_subtask.get(dep_agent)
                     if dep_last:
                         for fid in first_ids:
-                            existing = expanded_deps.setdefault(fid, [])
-                            if dep_last not in existing:
-                                existing.append(dep_last)
+                            expanded_deps.setdefault(
+                                fid, [],
+                            ).append(dep_last)
 
             # Round 4 coarse cross-agent deps
             for agent_id, board in agent_plans.items():
@@ -23549,7 +20144,7 @@ class ContainerOrchestrator:
                 except (json.JSONDecodeError, ValueError):
                     continue
 
-                first_ids = fallback_first_subtasks.get(agent_id, [])
+                first_ids = agent_first_subtasks.get(agent_id, [])
                 for dep in cross_deps:
                     if not isinstance(dep, dict):
                         continue
@@ -23565,82 +20160,6 @@ class ContainerOrchestrator:
                             )
                             if dep_last not in existing:
                                 existing.append(dep_last)
-
-        # A repo's designated scaffold agent is the only initializer.
-        # This barrier is framework-owned and therefore applies even when
-        # Round 5 fine dependencies are present (which bypass the coarse
-        # dependency branch above).
-        _spec = self.config.get("_original_consensus") or {}
-        _actual_agents = {
-            _canonicalize_agent_id(aid): aid
-            for aid in agent_plans
-        }
-        _initializer_deps = 0
-        for _repo in _spec.get("repos", []):
-            if not isinstance(_repo, dict):
-                continue
-            _repo_agents = _repo.get("agents", []) or []
-            if len(_repo_agents) < 2:
-                continue
-            _initializer_raw = (
-                _repo.get("scaffold_agent") or _repo_agents[0]
-            )
-            _initializer = _actual_agents.get(
-                _canonicalize_agent_id(_initializer_raw),
-                _initializer_raw,
-            )
-            _initializer_firsts = agent_first_subtasks.get(
-                _initializer,
-                [],
-            )
-            _initializer_task = (
-                _initializer_firsts[0] if _initializer_firsts else ""
-            )
-            if not _initializer_task:
-                continue
-            for _secondary_raw in _repo_agents:
-                _secondary = _actual_agents.get(
-                    _canonicalize_agent_id(_secondary_raw),
-                    _secondary_raw,
-                )
-                if _secondary == _initializer:
-                    continue
-                for _first in agent_first_subtasks.get(_secondary, []):
-                    if _first == _initializer_task:
-                        continue
-
-                    # Edges point from task -> dependency. Adding
-                    # secondary -> initializer creates a cycle when the
-                    # initializer already reaches that secondary.
-                    _pending = [_initializer_task]
-                    _seen: set[str] = set()
-                    _would_cycle = False
-                    while _pending:
-                        _node = _pending.pop()
-                        if _node == _first:
-                            _would_cycle = True
-                            break
-                        if _node in _seen:
-                            continue
-                        _seen.add(_node)
-                        _pending.extend(expanded_deps.get(_node, []))
-                    if _would_cycle:
-                        logger.warning(
-                            "Skipped initializer barrier %s -> %s "
-                            "because it would create a cycle",
-                            _first,
-                            _initializer_task,
-                        )
-                        continue
-                    _deps = expanded_deps.setdefault(_first, [])
-                    if _initializer_task not in _deps:
-                        _deps.append(_initializer_task)
-                        _initializer_deps += 1
-        if _initializer_deps:
-            logger.info(
-                "Injected %d repo initializer barrier(s)",
-                _initializer_deps,
-            )
 
         # Merge scaffold node (unchanged) back into expanded graph
         scaffold_nodes = [
@@ -23683,43 +20202,6 @@ class ContainerOrchestrator:
             orig = original_deps.get(sid, [])
             if orig:
                 expanded_deps.setdefault(sid, list(orig))
-
-        # Final DAG safety net. Initializer/scaffold edges are injected
-        # after R5 negotiation, so validate the actual expanded graph and
-        # remove both directions of any remaining cycle before execution.
-        _final_color: dict[str, int] = defaultdict(int)
-        _final_back_edges: list[tuple[str, str]] = []
-
-        def _visit_final_dep(_node: str) -> None:
-            _final_color[_node] = 1
-            for _dependency in expanded_deps.get(_node, []):
-                if _final_color[_dependency] == 1:
-                    _final_back_edges.append((_node, _dependency))
-                elif _final_color[_dependency] == 0:
-                    _visit_final_dep(_dependency)
-            _final_color[_node] = 2
-
-        _final_nodes = set(expanded_deps)
-        for _dependencies in expanded_deps.values():
-            _final_nodes.update(_dependencies)
-        for _node in _final_nodes:
-            if _final_color[_node] == 0:
-                _visit_final_dep(_node)
-        if _final_back_edges:
-            _final_cuts = _bidirectional_back_edges(_final_back_edges)
-            for _source, _dependencies in list(expanded_deps.items()):
-                _safe_dependencies = [
-                    _dependency for _dependency in _dependencies
-                    if (_source, _dependency) not in _final_cuts
-                ]
-                if _safe_dependencies:
-                    expanded_deps[_source] = _safe_dependencies
-                else:
-                    expanded_deps.pop(_source, None)
-            logger.warning(
-                "Final dependency validation removed %d cyclic edge(s)",
-                len(_final_cuts),
-            )
 
         expanded_graph = {
             "nodes": all_nodes,
@@ -24522,243 +21004,6 @@ class ContainerOrchestrator:
     # Phase D.5: Collect Agent Service URLs
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _service_topology_signature(services: dict) -> dict:
-        """Return the immutable name/port/runner projection."""
-        service_map = services.get("services") if isinstance(
-            services, dict
-        ) else None
-        if not isinstance(service_map, dict):
-            return {}
-        signature: dict[str, dict] = {}
-        for name, service in service_map.items():
-            if not isinstance(service, dict):
-                continue
-            runners = service.get("service_runners")
-            signature[str(name)] = {
-                "port": service.get("port"),
-                "initializer_agent": str(
-                    service.get("initializer_agent") or ""
-                ),
-                "service_runners": tuple(sorted(
-                    str(runner)
-                    for runner in runners
-                )) if isinstance(runners, list) else (),
-            }
-        return signature
-
-    def _validate_locked_runtime_topology(
-        self,
-        manifest_services: list[dict] | None = None,
-    ) -> None:
-        """Fail closed if execution changed a locked service topology."""
-        snapshot = self.config.get("_locked_services_snapshot")
-        if not isinstance(snapshot, dict):
-            return
-        expected = self._service_topology_signature(snapshot)
-        if not expected:
-            raise RuntimeError("Locked services snapshot is empty or invalid")
-
-        services_path = os.path.join(self._shared_dir, "services.json")
-        try:
-            with open(services_path, encoding="utf-8") as services_file:
-                current = json.load(services_file)
-        except (OSError, json.JSONDecodeError) as exc:
-            raise RuntimeError(
-                "Locked services.json is missing or invalid after execution"
-            ) from exc
-        if self._service_topology_signature(current) != expected:
-            raise RuntimeError(
-                "Locked services.json topology changed during execution"
-            )
-
-        if manifest_services is None:
-            return
-        actual = {
-            (str(service.get("name") or ""), service.get("port"))
-            for service in manifest_services
-            if isinstance(service, dict)
-            and service.get("name")
-        }
-        expected_manifest = {
-            (name, topology.get("port"))
-            for name, topology in expected.items()
-        }
-        if actual != expected_manifest:
-            raise RuntimeError(
-                "Startup manifests do not match locked service names/ports: "
-                f"expected={sorted(expected_manifest)!r}, "
-                f"actual={sorted(actual)!r}"
-            )
-
-    def _validate_locked_runtime_artifacts(self) -> list[dict]:
-        """Strictly validate every manifest and the locked services file.
-
-        Parsing must fail closed per file.  Filtering malformed or legacy
-        manifests before comparing the aggregate would let an extra hidden
-        startup command coexist with one otherwise-correct manifest.
-        """
-        snapshot = self.config.get("_locked_services_snapshot")
-        if not isinstance(snapshot, dict):
-            return []
-
-        self._validate_locked_runtime_topology()
-        raw_manifests = self._collect_raw_manifests()
-        if not raw_manifests:
-            raise RuntimeError(
-                "Locked topology requires structured startup manifests"
-            )
-
-        service_map = snapshot.get("services")
-        runner_services: dict[str, set[str]] = {}
-        if not isinstance(service_map, dict):
-            raise RuntimeError("Locked services snapshot is invalid")
-        for service_name, service in service_map.items():
-            runners = service.get("service_runners") if isinstance(
-                service, dict
-            ) else None
-            if not isinstance(runners, list) or not runners:
-                raise RuntimeError(
-                    "Locked service is missing an authoritative runner: "
-                    f"{service_name}"
-                )
-            for runner in runners:
-                runner_services.setdefault(str(runner), set()).add(
-                    str(service_name),
-                )
-
-        services: list[dict] = []
-        seen_runner_content: dict[str, str] = {}
-        for manifest in raw_manifests:
-            path = str(manifest.get("path") or "<unknown>")
-            content = manifest.get("content")
-            basename = os.path.basename(path)
-            runner = next((
-                runner_id
-                for runner_id in runner_services
-                if basename == f"startup_{runner_id}.json"
-            ), "")
-            if not runner:
-                raise RuntimeError(
-                    "Locked startup manifest has no authoritative runner "
-                    f"provenance: {path}"
-                )
-            previous_content = seen_runner_content.get(runner)
-            if previous_content is not None:
-                if previous_content != content:
-                    raise RuntimeError(
-                        "Locked service runner produced conflicting "
-                        f"startup manifests: {runner}"
-                    )
-                continue
-            if not isinstance(content, str):
-                raise RuntimeError(
-                    f"Locked startup manifest content is invalid: {path}"
-                )
-            seen_runner_content[runner] = content
-            try:
-                data = json.loads(content)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError(
-                    f"Locked startup manifest is invalid JSON: {path}"
-                ) from exc
-            manifest_services = data.get("services") if isinstance(
-                data, dict
-            ) else None
-            if (
-                not isinstance(manifest_services, list)
-                or not manifest_services
-            ):
-                raise RuntimeError(
-                    "Locked startup manifest must contain a non-empty "
-                    f"structured services list: {path}"
-                )
-            manifest_service_names: set[str] = set()
-            for service in manifest_services:
-                port = service.get("port") if isinstance(
-                    service, dict
-                ) else None
-                if (
-                    not isinstance(service, dict)
-                    or not str(service.get("name") or "").strip()
-                    or not isinstance(port, int)
-                    or isinstance(port, bool)
-                    or port <= 0
-                ):
-                    raise RuntimeError(
-                        "Locked startup manifest contains an invalid "
-                        f"service entry: {path}"
-                    )
-                service_name = str(service.get("name"))
-                manifest_service_names.add(service_name)
-                cwd = service.get("cwd", ".")
-                cwd_parts = str(cwd).replace("\\", "/").split("/")
-                if (
-                    not isinstance(cwd, str)
-                    or not cwd.strip()
-                    or os.path.isabs(cwd)
-                    or ".." in cwd_parts
-                ):
-                    raise RuntimeError(
-                        "Locked startup manifest cwd escapes its runner "
-                        f"workspace: {path}"
-                    )
-                runner_workspace = f"/workspace/agent-{runner}"
-                if (
-                    os.path.isdir(runner_workspace)
-                    and not _realpath_within(
-                        runner_workspace,
-                        os.path.join(runner_workspace, cwd),
-                    )
-                ):
-                    raise RuntimeError(
-                        "Locked startup manifest cwd resolves outside its "
-                        f"runner workspace: {path}"
-                    )
-                for command_key in ("install", "build", "start"):
-                    command = service.get(command_key)
-                    if command is None or command == "":
-                        continue
-                    if not isinstance(command, str) or any(
-                        token in command
-                        for token in (
-                            "&&", "||", ";", "\n", "\r",
-                            "`", "$(", "&", "|",
-                        )
-                    ):
-                        raise RuntimeError(
-                            "Locked startup manifest contains a compound "
-                            f"{command_key} command: {path}"
-                        )
-                    runner_workspace = f"/workspace/agent-{runner}/"
-                    if (
-                        "/workspace/agent-" in command
-                        and runner_workspace not in command
-                    ):
-                        raise RuntimeError(
-                            "Locked startup manifest command references "
-                            f"another agent workspace: {path}"
-                        )
-                services.append(service)
-
-            if manifest_service_names != runner_services[runner]:
-                raise RuntimeError(
-                    "Locked startup manifest declares services outside "
-                    f"runner ownership: {path}"
-                )
-
-        missing_runners = sorted(
-            set(runner_services) - set(seen_runner_content)
-        )
-        if missing_runners:
-            raise RuntimeError(
-                "Locked topology is missing runner startup manifests: "
-                + ", ".join(missing_runners)
-            )
-
-        self._validate_locked_runtime_topology(services)
-        return services
-
     def _collect_raw_manifests(self) -> list[dict]:
         """Find and read all startup manifest files without parsing structure.
 
@@ -24810,16 +21055,10 @@ class ContainerOrchestrator:
                         pass
 
         # 4. Agent workspace manifests (any json with startup in name)
-        locked_runtime = isinstance(
-            self.config.get("_locked_services_snapshot"), dict,
-        )
-        agent_manifest_names = ["startup_manifest.json"]
-        if not locked_runtime:
-            agent_manifest_names.append("startup.json")
         for clone_id, clone_path in self.workspace._clones.items():
             for candidate in [
-                os.path.join(clone_path, name)
-                for name in agent_manifest_names
+                os.path.join(clone_path, "startup_manifest.json"),
+                os.path.join(clone_path, "startup.json"),
             ]:
                 if os.path.isfile(candidate) and candidate not in seen_paths:
                     seen_paths.add(candidate)
@@ -24833,7 +21072,7 @@ class ContainerOrchestrator:
                 for sub in os.listdir(clone_path):
                     sub_path = os.path.join(clone_path, sub)
                     if os.path.isdir(sub_path):
-                        for name in agent_manifest_names:
+                        for name in ("startup_manifest.json", "startup.json"):
                             candidate = os.path.join(sub_path, name)
                             if os.path.isfile(candidate) and candidate not in seen_paths:
                                 seen_paths.add(candidate)
@@ -24864,8 +21103,6 @@ class ContainerOrchestrator:
         """
         import glob as _glob
 
-        self._validate_locked_runtime_artifacts()
-
         logger.info(
             "[CollectURLs] sidecar_mode=%s shared_dir=%s exists=%s symlink=%s",
             self._sidecar_mode,
@@ -24874,6 +21111,8 @@ class ContainerOrchestrator:
             os.path.islink(self._shared_dir),
         )
         delivery_dir = self.workspace.repo_dir
+        all_services: list[dict] = []
+        seen_ports: set[int] = set()
 
         # Collect manifests from shared dir + delivery sub-repos
         manifest_files: list[str] = []
@@ -24911,7 +21150,31 @@ class ContainerOrchestrator:
                 if os.path.isfile(dm):
                     manifest_files.append(dm)
 
-        all_services = _parse_manifest_services(manifest_files)
+        for fpath in manifest_files:
+            try:
+                with open(fpath, encoding="utf-8") as f:
+                    data = json.load(f)
+                # Resolve source directory: agent workspace where
+                # deps are installed (not /workspace/delivery which
+                # is a bare clone without node_modules/venv).
+                source_dir = ""
+                fname = os.path.basename(fpath)
+                if fname.startswith("startup_") and fname.endswith(".json"):
+                    agent_id = fname[len("startup_"):-len(".json")]
+                    candidate = f"/workspace/agent-{agent_id}"
+                    if os.path.isdir(candidate):
+                        source_dir = candidate
+                for svc in data.get("services", []):
+                    port = svc.get("port", 0)
+                    if port and port not in seen_ports:
+                        if source_dir:
+                            svc["_source_dir"] = source_dir
+                        all_services.append(svc)
+                        seen_ports.add(port)
+            except (json.JSONDecodeError, OSError) as exc:
+                logger.warning(
+                    "[CollectURLs] Failed to parse %s: %s", fpath, exc,
+                )
 
         # Sidecar fallback: also check /shared/ (agent mount point)
         if not all_services and self._sidecar_mode:
@@ -24921,9 +21184,17 @@ class ContainerOrchestrator:
                 "[CollectURLs] Sidecar fallback: /shared/ glob → %d: %s",
                 len(alt_results), alt_results,
             )
-            all_services = _parse_manifest_services(alt_results)
-
-        self._validate_locked_runtime_topology(all_services)
+            for fpath in alt_results:
+                try:
+                    with open(fpath, encoding="utf-8") as f:
+                        data = json.load(f)
+                    for svc in data.get("services", []):
+                        port = svc.get("port", 0)
+                        if port and port not in seen_ports:
+                            all_services.append(svc)
+                            seen_ports.add(port)
+                except (json.JSONDecodeError, OSError):
+                    pass
 
         # Port scan fallback: if still no services, probe common ports
         if not all_services:
@@ -24968,9 +21239,6 @@ class ContainerOrchestrator:
         # died after push/clone).
         primary_url = None
         healthy: list[dict] = []
-        locked_runtime = isinstance(
-            self.config.get("_locked_services_snapshot"), dict,
-        )
         for svc in all_services:
             name = svc.get("name", "service")
             port = svc.get("port", 0)
@@ -24995,7 +21263,7 @@ class ContainerOrchestrator:
             # If not alive, try to start from manifest.
             # Use the agent workspace (where deps are installed),
             # NOT /workspace/delivery (bare clone without deps).
-            if not alive and start_cmd and not locked_runtime:
+            if not alive and start_cmd:
                 base_dir = svc.get(
                     "_source_dir", "/workspace/delivery",
                 )
@@ -25083,13 +21351,6 @@ class ContainerOrchestrator:
                         name, exc,
                     )
 
-            if not alive and locked_runtime:
-                logger.warning(
-                    "[CollectURLs] Locked service %s is not alive; "
-                    "refusing to execute manifest commands",
-                    name,
-                )
-
             if alive:
                 logger.info(
                     "[CollectURLs] %s alive at port %d", name, port,
@@ -25141,8 +21402,6 @@ class ContainerOrchestrator:
             empty on success.
         """
         import glob as _glob
-
-        self._validate_locked_runtime_artifacts()
 
         # Collect manifests from: delivery dir, shared dir, agent fragments
         all_services: list[dict] = []
@@ -25219,10 +21478,6 @@ class ContainerOrchestrator:
                             seen_ports.add(port)
                 # Backward-compat: flat format
                 if not data.get("services") and data.get("service_url"):
-                    # A flat legacy manifest does not identify the locked
-                    # service name/port, so it cannot prove that execution
-                    # preserved an authoritative topology.
-                    self._validate_locked_runtime_topology([])
                     logger.info(
                         "Flat manifest %s: returning service_url %s",
                         os.path.basename(fpath), data["service_url"],
@@ -25235,11 +21490,8 @@ class ContainerOrchestrator:
                 )
 
         if not all_services:
-            self._validate_locked_runtime_topology(all_services)
             logger.info("No services found in any startup manifest")
             return None, "No startup manifest files with services found"
-
-        self._validate_locked_runtime_topology(all_services)
 
         logger.info(
             "Merged %d service(s) from %d manifest(s): %s",
@@ -25247,59 +21499,19 @@ class ContainerOrchestrator:
             [s.get("name") for s in all_services],
         )
 
-        # Only unlocked legacy rounds write a generic merged manifest.
-        # Locked rounds retain the runner-owned fragments as the sole
-        # command source.
-        if not isinstance(
-            self.config.get("_locked_services_snapshot"), dict,
-        ):
-            merged = {"services": all_services}
-            try:
-                with open(manifest_path, "w", encoding="utf-8") as f:
-                    json.dump(merged, f, indent=2)
-            except OSError:
-                pass
+        # Write merged manifest for reference
+        merged = {"services": all_services}
+        try:
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                json.dump(merged, f, indent=2)
+        except OSError:
+            pass
 
         services = all_services
 
         delivery_dir = self.workspace.repo_dir
         primary_url = None
         healthy_services: list[dict] = []  # all healthy {name, url}
-        if isinstance(
-            self.config.get("_locked_services_snapshot"), dict,
-        ):
-            for svc in services:
-                name = str(svc.get("name") or "service")
-                port = svc.get("port", 0)
-                health = str(svc.get("health") or "/")
-                url = f"http://localhost:{port}{health}"
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        "curl", "-sf", "--max-time", "3", url,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    await asyncio.wait_for(proc.communicate(), timeout=10)
-                    alive = proc.returncode == 0
-                except Exception:
-                    alive = False
-                if alive:
-                    service_url = f"http://localhost:{port}"
-                    healthy_services.append({
-                        "name": name,
-                        "url": service_url,
-                        "port": port,
-                    })
-                    primary_url = primary_url or service_url
-            self._healthy_services = healthy_services
-            if primary_url:
-                return primary_url, ""
-            return (
-                None,
-                "Locked services are not alive; manifest commands are "
-                "not executable by the orchestrator",
-            )
-
         env = {
             **os.environ,
             "NPM_CONFIG_REGISTRY": "https://registry.npmmirror.com",
@@ -25881,10 +22093,7 @@ class ContainerOrchestrator:
         # targeted action_items instead.
         self._pending_precheck_env_issues = []
         repos = consensus.get("repos", [])
-        contracts = _normalize_precheck_api_contracts(
-            consensus.get("api_contracts", []),
-            repos,
-        )
+        contracts = consensus.get("api_contracts", [])
 
         if not repos:
             return issues
@@ -26036,14 +22245,9 @@ class ContainerOrchestrator:
         self._pending_precheck_api_errors = []
         api_errors = []
         for contract in contracts:
-            path = contract.get("path")
-            method = contract.get("method")
-            provider = contract.get("provider")
-            if not all(
-                isinstance(value, str) and value
-                for value in (path, method, provider)
-            ):
-                continue
+            path = contract.get("path", "")
+            method = contract.get("method", "GET").upper()
+            provider = contract.get("provider", "")
             # Find provider port
             provider_port = 0
             for repo in repos:
@@ -26119,7 +22323,7 @@ class ContainerOrchestrator:
                 self.workspace, "repo_dir", None,
             ) or getattr(self, "_shared_dir", "/workspace/delivery")
             drift = _check_contract_drift(
-                repos_dir, contracts,
+                repos_dir, consensus.get("api_contracts", []),
             )
             if drift:
                 logger.warning(
@@ -26234,8 +22438,8 @@ class ContainerOrchestrator:
         (which seeds the next round's ``acceptance_feedback``) and adds
         the offending file to ``acceptance['fatal_files']`` so it takes
         part in selective-revert protection.  No-op when there are no
-        mismatches, guaranteeing zero side effects for consistent projects
-        and backend-less projects without a detected self-proxy.
+        mismatches, guaranteeing zero side effects for consistent /
+        backend-less projects.
 
         Args:
             acceptance (`dict`):
@@ -26810,11 +23014,7 @@ class ContainerOrchestrator:
                 agent_instances=self._agent_instances,
                 executor=self.executor,
                 consensus=consensus,
-                current_inner_round=getattr(
-                    self,
-                    "_current_round",
-                    cfg.get("_current_round", 1),
-                ),
+                current_inner_round=self._current_round,
             )
             result = await validator.run(llm_config)
 
@@ -26957,19 +23157,6 @@ class ContainerOrchestrator:
         """
         import glob as _glob
 
-        locked_snapshot = self.config.get("_locked_services_snapshot")
-        locked_service_map = (
-            locked_snapshot.get("services", {})
-            if isinstance(locked_snapshot, dict)
-            else {}
-        )
-        locked_runners = sorted({
-            str(runner)
-            for service in locked_service_map.values()
-            if isinstance(service, dict)
-            for runner in (service.get("service_runners") or [])
-        })
-
         # ── Step 1: Read startup manifests to find build info ──
         # Manifests contain cwd and build commands — use them to
         # locate the correct workspace and infer build output.
@@ -27003,32 +23190,12 @@ class ContainerOrchestrator:
                         base = os.path.basename(manifest_path)
                         agent_id = base.replace("startup_", "").replace(".json", "")
                         workspace = f"/workspace/agent-{agent_id}"
-                        if (
-                            isinstance(locked_snapshot, dict)
-                            and agent_id not in locked_runners
-                        ):
-                            continue
-                        if (
-                            not isinstance(locked_snapshot, dict)
-                            and not os.path.isdir(workspace)
-                        ):
+                        if not os.path.isdir(workspace):
                             workspace = f"/workspace/{agent_id}"
                         abs_cwd = os.path.join(workspace, cwd)
                     elif cwd:
-                        if isinstance(locked_snapshot, dict):
-                            continue
                         abs_cwd = cwd
                     else:
-                        continue
-                    if (
-                        isinstance(locked_snapshot, dict)
-                        and not _realpath_within(workspace, abs_cwd)
-                    ):
-                        logger.warning(
-                            "Skipping build cwd outside locked runner "
-                            "workspace: %s",
-                            abs_cwd,
-                        )
                         continue
                     # Check for build output in that directory
                     for out_dir in [
@@ -27036,11 +23203,6 @@ class ContainerOrchestrator:
                         "public", "_site", "storybook-static",
                     ]:
                         candidate = os.path.join(abs_cwd, out_dir)
-                        if (
-                            isinstance(locked_snapshot, dict)
-                            and not _realpath_within(workspace, candidate)
-                        ):
-                            continue
                         if os.path.isdir(candidate):
                             logger.info(
                                 "Found agent build output at %s "
@@ -27055,32 +23217,13 @@ class ContainerOrchestrator:
         # ── Step 2: Fallback — scan all agent workspaces ──────
         # If manifests didn't help, glob for common output dirs.
         for out_dir in ["dist", "build", "out"]:
-            patterns = (
-                [
-                    f"/workspace/agent-{runner}/**/{out_dir}"
-                    for runner in locked_runners
-                ]
-                if isinstance(locked_snapshot, dict)
-                else [f"/workspace/agent-*/**/{out_dir}"]
-            )
-            matches = sorted({
-                match
-                for pattern in patterns
-                for match in _glob.glob(pattern, recursive=True)
-            })
+            matches = sorted(_glob.glob(
+                f"/workspace/agent-*/**/{out_dir}",
+                recursive=True,
+            ))
             # Filter to directories that look like build output
             # (contain index.html or assets/)
             for m in reversed(matches):
-                if (
-                    isinstance(locked_snapshot, dict)
-                    and not any(
-                        _realpath_within(
-                            f"/workspace/agent-{runner}", m,
-                        )
-                        for runner in locked_runners
-                    )
-                ):
-                    continue
                 if not os.path.isdir(m):
                     continue
                 has_index = os.path.isfile(os.path.join(m, "index.html"))
@@ -27131,16 +23274,6 @@ class ContainerOrchestrator:
         for file_info in files:
             rel_path = file_info["path"]
             full_path = os.path.join(resolve_dir, rel_path)
-
-            # git ls-files can list committed symlinks (e.g. the sidecar's
-            # infra link ``shared → /shared``) that dangle in the delivery
-            # clone; opening them raises ENOENT (round 796 RCA).
-            if not os.path.isfile(full_path):
-                logger.debug(
-                    "Skipping non-regular/dangling path in upload: %s",
-                    rel_path,
-                )
-                continue
 
             try:
                 with open(full_path, "rb") as f:
@@ -27529,169 +23662,10 @@ def _plan_granularity_check(
     return warnings_by_agent
 
 
-def _has_independent_service_runners(
-    services: dict | None,
-    deployable_categories: list[str],
-    config_map: dict[str, dict],
-) -> bool:
-    """Return whether a monorepo safely isolates deployable services.
-
-    Every deployable category must map to a service with one current runner
-    of the same template and a distinct positive port. Runners and ports must
-    also be unique across categories.
-    """
-    if not isinstance(services, dict):
-        return False
-    service_map = services.get("services")
-    if not isinstance(service_map, dict):
-        return False
-
-    expected = set(deployable_categories)
-    category_bindings: dict[str, tuple[str, int]] = {}
-    for service_name, service in service_map.items():
-        if not isinstance(service, dict):
-            continue
-        inferred_category = _infer_repo_category({
-            "name": service_name,
-            "framework": service.get("framework", ""),
-            "type": service.get("type", ""),
-        })
-        runners = service.get("service_runners")
-        runner = (
-            str(runners[0] or "")
-            if isinstance(runners, list) and len(runners) == 1
-            else ""
-        )
-        runner_template = str(
-            (config_map.get(runner) or {}).get("template") or ""
-        )
-        port = service.get("port")
-        if (
-            inferred_category in _DEPLOYABLE_TEMPLATES
-            and runner_template in _DEPLOYABLE_TEMPLATES
-            and inferred_category != runner_template
-        ):
-            return False
-        category = (
-            runner_template
-            if runner_template in _DEPLOYABLE_TEMPLATES
-            else inferred_category
-        )
-        if category not in expected and inferred_category not in expected:
-            if (
-                runner
-                or (
-                    isinstance(port, int)
-                    and not isinstance(port, bool)
-                    and port > 0
-                )
-            ):
-                return False
-            continue
-
-        # Every service that looks deployable must be complete. Do not
-        # silently skip a malformed sibling and accept the remaining one.
-        if (
-            not runner
-            or runner_template != category
-            or category not in expected
-        ):
-            return False
-        if not isinstance(port, int) or isinstance(port, bool) or port <= 0:
-            return False
-        if category in category_bindings:
-            return False
-        category_bindings[category] = (runner, port)
-
-    if set(category_bindings) != expected:
-        return False
-    runners = {runner for runner, _port in category_bindings.values()}
-    ports = {port for _runner, port in category_bindings.values()}
-    return len(runners) == len(expected) and len(ports) == len(expected)
-
-
-def _locked_service_topology_kind(
-    services: dict | None,
-    deployable_categories: list[str],
-    config_map: dict[str, dict],
-) -> str:
-    """Classify the persisted topology that may justify one locked repo.
-
-    Agent templates describe specialties, not necessarily runtime processes.
-    A locked repository can therefore be safe in either of two shapes:
-
-    * every deployable specialty owns an isolated service; or
-    * exactly one deployable service has one matching current runner and a
-      valid port, while other specialists collaborate on that same artifact.
-
-    The second case covers static API/data work inside a frontend deployment
-    without treating the backend specialist as a phantom backend service.
-    """
-    if not isinstance(services, dict):
-        return ""
-    service_map = services.get("services")
-    if not isinstance(service_map, dict):
-        return ""
-
-    if len(service_map) != 1:
-        if _has_independent_service_runners(
-            services,
-            deployable_categories,
-            config_map,
-        ):
-            return "independent_services"
-        return ""
-
-    expected = set(deployable_categories)
-    service_name, service = next(iter(service_map.items()))
-    if not isinstance(service, dict):
-        return ""
-    inferred_category = _infer_repo_category({
-        "name": service_name,
-        "framework": service.get("framework", ""),
-        "type": service.get("type", ""),
-    })
-    runners = service.get("service_runners")
-    runner = (
-        str(runners[0] or "")
-        if isinstance(runners, list) and len(runners) == 1
-        else ""
-    )
-    runner_template = str(
-        (config_map.get(runner) or {}).get("template") or ""
-    )
-    port = service.get("port")
-    if (
-        not runner
-        or runner_template not in expected
-        or inferred_category != runner_template
-        or not isinstance(port, int)
-        or isinstance(port, bool)
-        or port <= 0
-    ):
-        return ""
-    return "single_service"
-
-
-def _has_safe_locked_service_topology(
-    services: dict | None,
-    deployable_categories: list[str],
-    config_map: dict[str, dict],
-) -> bool:
-    """Return whether persisted services safely justify one locked repo."""
-    return bool(_locked_service_topology_kind(
-        services,
-        deployable_categories,
-        config_map,
-    ))
-
-
 def _fast_reject_check(
     agent_plans: dict[str, dict],
     consensus: dict,
     config_map: dict[str, dict],
-    services: dict | None = None,
-    allow_locked_monorepo: bool = False,
 ) -> list[str]:
     """Check agent plans for fatal boundary violations.
 
@@ -27700,30 +23674,14 @@ def _fast_reject_check(
     issues: list[str] = []
     repos = consensus.get("repos", [])
 
-    # Structural check: each deployable template category normally has its
-    # own repo. A locked historical repo is also valid when services.json
-    # proves either a single real deployment or category-specific isolation.
-    # Validate against the full current team, not only plans that survived
-    # LLM parsing/retries. Otherwise a dropped service-runner plan erases its
-    # category and lets a remaining collaborator bypass locked topology.
+    # Structural check: each deployable template category must have
+    # its own repo.  Generalised — not hardcoded to frontend+backend.
     _templates = {
-        (config or {}).get("template", "")
-        for config in config_map.values()
+        (config_map.get(aid) or {}).get("template", "")
+        for aid in agent_plans.keys()
     }
     _deployable_cats = sorted(_templates & _DEPLOYABLE_TEMPLATES)
-    _locked_topology = ""
-    if allow_locked_monorepo and len(repos) == 1:
-        _locked_topology = _locked_service_topology_kind(
-            services,
-            _deployable_cats,
-            config_map,
-        )
-    _safe_monorepo = bool(_locked_topology)
-    if (
-        len(_deployable_cats) >= 2
-        and len(repos) < len(_deployable_cats)
-        and not _safe_monorepo
-    ):
+    if len(_deployable_cats) >= 2 and len(repos) < len(_deployable_cats):
         issues.append(
             f"团队包含 {len(_deployable_cats)} 种独立部署类别"
             f"（{', '.join(_deployable_cats)}），"
@@ -27740,162 +23698,6 @@ def _fast_reject_check(
             agent_repos.setdefault(aid, set()).add(repo.get("name", ""))
 
     all_repo_names = {r.get("name", "") for r in repos if r.get("name")}
-
-    # A single persisted service permits cross-specialty collaboration, not
-    # creation of a hidden second runtime. Static data and documentation are
-    # safe collaboration artifacts; code explicitly shaped like another
-    # deployable category is rejected for replanning.
-    if _locked_topology == "single_service":
-        service_map = services.get("services", {})
-        service_name, service = next(iter(service_map.items()))
-        service_name = str(service_name)
-        service_category = _infer_repo_category({
-            "name": service_name,
-            "framework": service.get("framework", ""),
-            "type": service.get("type", ""),
-        })
-        locked_runners = {
-            str(runner)
-            for runner in (service.get("service_runners") or [])
-        }
-        static_suffixes = {
-            ".csv", ".json", ".md", ".png", ".svg", ".txt",
-            ".webp",
-        }
-        runtime_manifests = {
-            "dockerfile", "package.json", "package-lock.json",
-            "procfile", "pyproject.toml", "tsconfig.json",
-        }
-        sole_repo_name = str((repos[0] or {}).get("name") or "")
-        for aid, plan in agent_plans.items():
-            agent_template = str(
-                (config_map.get(aid) or {}).get("template") or ""
-            )
-            for subtask in plan.get("subtasks", []):
-                if not isinstance(subtask, dict):
-                    continue
-                target_service = str(
-                    subtask.get("target_service") or ""
-                )
-                deployment_effect = str(
-                    subtask.get("deployment_effect") or ""
-                )
-                if (
-                    target_service != service_name
-                    or deployment_effect not in {
-                        "none", "modify_existing",
-                    }
-                ):
-                    role = config_map.get(aid, {}).get("role", aid)
-                    issues.append(
-                        f"{role} ({aid}) 的 locked single-service 子任务"
-                        f"缺少合法部署声明：target_service 必须是 "
-                        f"{service_name}，deployment_effect 只能是 none "
-                        "或 modify_existing；禁止 add_service"
-                    )
-                    continue
-                for filepath in subtask.get("files", []):
-                    if not isinstance(filepath, str):
-                        continue
-                    is_absolute = filepath.startswith("/")
-                    normalized = filepath.strip("/")
-                    parts = normalized.split("/")
-                    invalid_path = any(
-                        part in ("", ".", "..") for part in parts
-                    ) or is_absolute
-                    raw_basename = os.path.basename(normalized).lower()
-                    raw_suffix = os.path.splitext(normalized.lower())[1]
-                    raw_runtime_manifest = (
-                        raw_basename in runtime_manifests
-                        or raw_basename.startswith("requirements")
-                        or raw_basename.startswith("docker-compose.")
-                        or raw_basename.endswith(".lock")
-                    )
-                    is_startup_manifest = (
-                        raw_basename in {
-                            "startup.json", "startup_manifest.json",
-                        }
-                        or (
-                            raw_basename.startswith("startup_")
-                            and raw_basename.endswith(".json")
-                        )
-                    )
-                    if is_startup_manifest:
-                        expected_startup_path = (
-                            f"shared/startup_{aid}.json"
-                        )
-                        if (
-                            aid not in locked_runners
-                            or invalid_path
-                            or normalized != expected_startup_path
-                        ):
-                            role = config_map.get(aid, {}).get("role", aid)
-                            issues.append(
-                                f"{role} ({aid}) 无权规划启动清单 "
-                                f"{filepath}；只有 service_runner 可写 "
-                                f"{expected_startup_path}"
-                            )
-                        continue
-                    if normalized == "shared/services.json":
-                        role = config_map.get(aid, {}).get("role", aid)
-                        issues.append(
-                            f"{role} ({aid}) 试图修改锁定的权威端口契约 "
-                            "shared/services.json；该文件在执行阶段不可变"
-                        )
-                        continue
-                    if (
-                        not invalid_path
-                        and parts[0] == "shared"
-                        and deployment_effect == "none"
-                        and raw_suffix in static_suffixes
-                        and not raw_runtime_manifest
-                    ):
-                        continue
-                    repo_position = (
-                        0
-                        if parts and parts[0] == sole_repo_name
-                        else -1
-                    )
-                    service_position = (
-                        parts.index(service_name)
-                        if service_name in parts
-                        else -1
-                    )
-                    if sole_repo_name == service_name:
-                        roots_in_order = repo_position >= 0
-                        artifact_position = repo_position
-                    else:
-                        roots_in_order = (
-                            repo_position >= 0
-                            and service_position > repo_position
-                        )
-                        artifact_position = service_position
-                    if invalid_path or not roots_in_order:
-                        role = config_map.get(aid, {}).get("role", aid)
-                        issues.append(
-                            f"{role} ({aid}) 在已锁定单服务中规划了"
-                            f"新增独立部署代码 {filepath}；文件必须位于"
-                            f"现有 {sole_repo_name or service_name} 仓库的 "
-                            f"{service_name} 服务内"
-                        )
-                        continue
-                    normalized = "/".join(parts[artifact_position + 1:])
-                    suffix = raw_suffix
-                    is_runtime_manifest = raw_runtime_manifest
-                    is_static_artifact = (
-                        suffix in static_suffixes
-                        and not is_runtime_manifest
-                    )
-                    if agent_template == service_category:
-                        continue
-                    if is_static_artifact:
-                        continue
-                    role = config_map.get(aid, {}).get("role", aid)
-                    issues.append(
-                        f"{role} ({aid}) 在已锁定单服务中规划了"
-                        f"新增独立部署代码 {filepath}；只能协作现有 "
-                        f"{service_name} 服务的静态数据或文档"
-                    )
 
     def _file_belongs_to(filepath: str, repo_names: set[str]) -> bool:
         """Check if filepath belongs to any of the given repos."""
@@ -28881,37 +24683,11 @@ async def _supervisor_loop(orchestrator: "ContainerOrchestrator") -> None:
                     ))
         return drifts
 
-    # Same grace window as ``_escalate_post_verify``: during framework
-    # cold-start (npm install / build / boot) ports are legitimately not
-    # listening yet — hinting then is a false positive (round 796 RCA:
-    # hint fired while the agent was still on task-1-init).
-    grace_sec = int(os.environ.get("SUPERVISOR_GRACE_SEC", "600"))
-
     try:
         while True:
             await asyncio.sleep(poll_interval)
             try:
                 drifts = _detect_drifts()
-                start_ts = getattr(orchestrator, "_eci_start_ts", None)
-                in_grace = (
-                    start_ts is not None
-                    and (time.time() - start_ts) < grace_sec
-                )
-                if in_grace:
-                    drifts = [
-                        d for d in drifts if not d[1].startswith("port_")
-                    ]
-                # Recovery resets state: a key that stopped drifting had
-                # its symptom fixed. Without this, ``drift_counts`` only
-                # ever grows, so a flapping-but-healthy service (dev
-                # server restarts between tasks) accumulates hits across
-                # the whole round and eventually escalates (round 796:
-                # ESCALATED fired 11min after the hint task succeeded).
-                current = {(aid, key) for aid, key, _ in drifts}
-                for stale in [k for k in drift_counts if k not in current]:
-                    drift_counts.pop(stale, None)
-                    sent_hints.pop(stale, None)
-                    escalated.discard(stale)
                 for aid, key, hint in drifts:
                     await _push(aid, key, hint)
             except Exception:

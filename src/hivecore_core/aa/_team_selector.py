@@ -776,32 +776,14 @@ class TeamSelector:
         Returns:
             Extracted text content.
         """
-        if isinstance(response, str):
-            return response.strip()
-
         text_parts = []
 
         if hasattr(response, "content"):
-            content = response.content
-            if isinstance(content, str):
-                text_parts.append(content)
-            else:
-                for block in content:
-                    if (
-                        isinstance(block, dict)
-                        and block.get("type") == "text"
-                    ):
-                        text_parts.append(block.get("text", ""))
-                    elif isinstance(block, str):
-                        text_parts.append(block)
-
-        # Some lightweight model adapters expose only ``.text``.  Use it
-        # strictly as a fallback so responses that expose both contracts do
-        # not have their JSON duplicated.
-        if not text_parts:
-            text = getattr(response, "text", "")
-            if isinstance(text, str):
-                text_parts.append(text)
+            for block in response.content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text_parts.append(block.get("text", ""))
+                elif isinstance(block, str):
+                    text_parts.append(block)
 
         return "".join(text_parts).strip()
 

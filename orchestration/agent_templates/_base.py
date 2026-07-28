@@ -21,53 +21,6 @@
 # getter defaults to the empty string (no gate).
 COMPLETION_GATE: str = ""
 
-STARTUP_MANIFEST_CWD_GATE = r"""
-set -u
-SHARED_DIR="${HIVECORE_SHARED_DIR:-/workspace/shared}"
-STARTUP_MANIFEST=""
-if [ -n "${AGENT_ID:-}" ]; then
-  STARTUP_MANIFEST="$SHARED_DIR/startup_${AGENT_ID}.json"
-fi
-if [ -n "$STARTUP_MANIFEST" ] && [ -f "$STARTUP_MANIFEST" ]; then
-  if ! command -v python3 >/dev/null 2>&1; then
-    echo "COMPLETION-GATE FAILED: python3 required to validate startup cwd"
-    exit 1
-  fi
-  if ! python3 - "$STARTUP_MANIFEST" <<'PY'
-import json
-import posixpath
-import sys
-
-manifest_path = sys.argv[1]
-with open(manifest_path, encoding="utf-8") as manifest_file:
-    manifest = json.load(manifest_file)
-services = manifest.get("services") if isinstance(manifest, dict) else None
-if not isinstance(services, list):
-    print("GATE FAIL: startup manifest services must be a list", file=sys.stderr)
-    raise SystemExit(1)
-for index, service in enumerate(services):
-    cwd = service.get("cwd", ".") if isinstance(service, dict) else None
-    normalized = cwd.replace("\\", "/") if isinstance(cwd, str) else ""
-    if (
-        not isinstance(cwd, str)
-        or not cwd.strip()
-        or posixpath.isabs(normalized)
-        or ".." in normalized.split("/")
-    ):
-        print(
-            f"GATE FAIL: startup service[{index}] cwd must be a non-empty "
-            "relative path without '..'",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-PY
-  then
-    echo "COMPLETION-GATE FAILED: invalid startup manifest cwd"
-    exit 1
-  fi
-fi
-"""
-
 SECTION_NETWORK = """\
 ## 网络环境
 
@@ -296,29 +249,8 @@ SECTION_MULTIMODAL = """\
 - **已有真实素材图** → 用 `mcp__multimodal__image_edit` 在原图基础上编辑，
   **禁止**用 text_to_image 凭空重造已存在的实物——生成结果与真实素材不符
 - 需要**真实图像内容**且无原图（如背景图、氛围图）→ `mcp__multimodal__text_to_image`
-- SVG heredoc **仅限装饰性元素**：favicon、按钮图标、分割线、简单几何图形
+- 需要**占位 / 图标 / 简单几何**（如 favicon、按钮图标、分割线）→ 用 SVG heredoc 直接写
 - 已有设计稿 PNG → 直接 `cp` 到 `public/`，不重新生成
-
-**硬性规则（内容图不得占位）**：需求或验收标准要求配图/hero 图/产品图/氛围图等
-**内容图**时，必须用上述生成工具产出真实位图并落到项目资源目录（如 `public/images/`），
-再从代码引用。**禁止**用 CSS 渐变、emoji、SVG 图形或"后续人工替换"的占位符充当内容图——
-这类交付会被验收判定为需求未完成。生成失败时重试换 prompt，而不是回退占位。
-
-**硬性规则（用户素材是唯一事实源）**：`/workspace/shared/references/` 存在用户上传的
-素材图时，产品/内容数据**必须以这些素材为准**（先读 `_index.md` 清单）：产品名称、种类、
-数量都要与素材一一对应，**禁止虚构不存在的替代产品**。场景套图必须以对应素材图为底、
-用 `mcp__multimodal__image_edit` 合成。**禁止**从 Unsplash/picsum 等外部图库下载图片
-充当产品图或场景图——容器网络不可达且与真实产品不符。
-该规则**同样适用于修复/返工任务**：补种子数据、修图片链路时，先核对 references 清单，
-不得用虚构数据顶替。
-**内容数据必须程序化导入**：条目名称、清单等内容数据必须从 `references/` 源文件解析
-生成（读清单文件、遍历文件名），写成导入/seed 脚本执行，**禁止凭记忆手写内容数据**——
-手写是虚构数据的根源。素材含压缩包时先解包再导入。
-
-**硬性规则（生成结果必须落盘）**：生成工具返回的图片/视频/音频 URL 是**短时效临时
-URL**，会在数小时内过期。拿到 URL 后必须**立即用 curl 下载保存到项目资源目录**
-（如 `public/images/`、`uploads/`），代码和数据只引用**本地路径**。**禁止**把临时
-URL 直接写进数据库、mock 数据或前端代码——交付验收时 URL 已失效，等同交付了 404。
 """
 
 SECTION_PEER_COMM = """\

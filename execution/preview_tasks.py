@@ -19,16 +19,16 @@ logger = logging.getLogger(__name__)
 def _run_async(coro):
     """Run an async function in sync context."""
     try:
-        asyncio.get_running_loop()
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            # If event loop is running, create a new one
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                future = executor.submit(asyncio.run, coro)
+                return future.result()
+        return loop.run_until_complete(coro)
     except RuntimeError:
         return asyncio.run(coro)
-
-    # asyncio.run cannot be nested in a loop running in this thread. Run the
-    # coroutine in a worker thread with its own explicit loop instead.
-    import concurrent.futures
-    with concurrent.futures.ThreadPoolExecutor() as executor:
-        future = executor.submit(asyncio.run, coro)
-        return future.result()
 
 
 @shared_task(bind=True, max_retries=2, default_retry_delay=10)
@@ -266,49 +266,21 @@ def stop_preview_task(self, session_id: str) -> dict:
     Returns:
         dict: Result with status
     """
-    from django.db import transaction
     from execution.models import PreviewSession
     from execution.preview_service import stop_ecs_container
 
     logger.info(f"[StopPreview] Stopping preview session {session_id}")
 
     try:
-        # Use the same row-lock protocol as extension and expiry cleanup.
-        # Holding the lock through the remote stop prevents a concurrent
-        # extension from reporting success for a container being deleted.
-        with transaction.atomic():
-            session = (
-                PreviewSession.objects.select_for_update()
-                .select_related("execution_round")
-                .get(id=session_id)
-            )
+        session = PreviewSession.objects.select_related("execution_round").get(id=session_id)
 
-            if session.status not in ("running", "building", "stopping"):
-                return {
-                    "status": "not_running",
-                    "preview_hash": session.preview_hash,
-                }
+        # Stop ECS container (no ALB cleanup needed - direct IP access)
+        task_arn = session.ecs_task_arn
+        if task_arn:
+            _run_async(stop_ecs_container(task_arn, "Preview session stopped"))
 
-            if session.status != "stopping":
-                # Compatibility for tasks queued by backend versions that did
-                # not persist the API claim before enqueueing.
-                session.status = "stopping"
-                session.save(update_fields=["status"])
-
-            # Stop ECS container (no ALB cleanup needed - direct IP access)
-            task_arn = session.ecs_task_arn
-            if task_arn:
-                success = _run_async(stop_ecs_container(
-                    task_arn,
-                    "Preview session stopped",
-                ))
-                if not success:
-                    raise RuntimeError(
-                        "Preview container stop returned false"
-                    )
-
-            # Update session status before releasing the row lock.
-            session.mark_stopped()
+        # Update session status
+        session.mark_stopped()
 
         logger.info(f"[StopPreview] Preview stopped: {session.preview_hash}")
         return {"status": "stopped", "preview_hash": session.preview_hash}
@@ -319,33 +291,7 @@ def stop_preview_task(self, session_id: str) -> dict:
 
     except Exception as e:
         logger.error(f"[StopPreview] Error: {e}")
-        if self.request.retries >= self.max_retries:
-            # Release stopping ownership after the final Celery attempt so
-            # generic stale-ECI cleanup can reclaim a surviving container.
-            # If this repair write also fails, periodic preview cleanup still
-            # retries stopping sessions as a backstop.
-            try:
-                with transaction.atomic():
-                    failed_session = (
-                        PreviewSession.objects.select_for_update()
-                        .get(id=session_id)
-                    )
-                    if failed_session.status == "stopping":
-                        failed_session.status = "error"
-                        failed_session.status_message = (
-                            f"Preview stop failed: {e}"
-                        )
-                        failed_session.save(update_fields=[
-                            "status",
-                            "status_message",
-                        ])
-            except Exception:
-                logger.exception(
-                    "[StopPreview] Failed to persist terminal error for %s",
-                    session_id,
-                )
-            raise
-        raise self.retry(exc=e)
+        return {"error": str(e)}
 
 
 @shared_task
@@ -374,82 +320,37 @@ def stop_ecs_container_task(task_arn: str, reason: str = "Task completed") -> di
 
 @shared_task
 def cleanup_expired_previews() -> dict:
-    """Clean up expired and explicitly stopping preview sessions.
+    """Clean up expired preview sessions.
 
-    This task runs periodically via Celery Beat. In addition to expiry, it is
-    the recovery path when a committed stop claim could not be enqueued.
+    This task should be scheduled to run periodically (e.g., hourly)
+    via Celery Beat.
 
     Returns:
         dict: Summary of cleanup results
     """
-    from django.db import transaction
     from django.utils import timezone
     from execution.models import PreviewSession
-    from execution.preview_service import stop_ecs_container
 
     logger.info("[CleanupPreviews] Starting cleanup of expired previews")
 
     try:
-        cutoff = timezone.now()
-        expired_ids = list(PreviewSession.objects.filter(
+        expired_sessions = PreviewSession.objects.filter(
             status="running",
-            expires_at__lte=cutoff,
-        ).values_list("id", flat=True))
-        stopping_ids = list(PreviewSession.objects.filter(
-            status="stopping",
-        ).values_list("id", flat=True))
-        candidate_ids = list(dict.fromkeys(expired_ids + stopping_ids))
-
-        count = len(candidate_ids)
-        logger.info(
-            "[CleanupPreviews] Found %d expired/stopping previews",
-            count,
+            expires_at__lt=timezone.now(),
         )
+
+        count = expired_sessions.count()
+        logger.info(f"[CleanupPreviews] Found {count} expired previews")
 
         stopped = 0
         failed = 0
 
-        for session_id in candidate_ids:
+        for session in expired_sessions:
             try:
-                # The row lock is the cleanup claim. Concurrent Beat runs and
-                # an extension/manual stop serialize here, so only one caller
-                # can stop an expired or explicitly stopping session.
-                with transaction.atomic():
-                    session = (
-                        PreviewSession.objects.select_for_update()
-                        .select_related("execution_round")
-                        .get(id=session_id)
-                    )
-                    is_expired = (
-                        session.status == "running"
-                        and session.expires_at <= cutoff
-                    )
-                    if session.status != "stopping" and not is_expired:
-                        continue
-
-                    task_arn = session.ecs_task_arn
-                    if task_arn:
-                        success = _run_async(stop_ecs_container(
-                            task_arn,
-                            (
-                                "Preview session stopped"
-                                if session.status == "stopping"
-                                else "Preview session expired"
-                            ),
-                        ))
-                        if not success:
-                            raise RuntimeError(
-                                "Preview container stop returned false"
-                            )
-
-                    session.mark_stopped()
-                    stopped += 1
+                stop_preview_task.delay(str(session.id))
+                stopped += 1
             except Exception as e:
-                logger.error(
-                    "[CleanupPreviews] Failed to stop session %s: %s",
-                    session_id,
-                    e,
-                )
+                logger.error(f"[CleanupPreviews] Failed to stop {session.preview_hash}: {e}")
                 failed += 1
 
         logger.info(f"[CleanupPreviews] Cleanup complete: {stopped} stopped, {failed} failed")
@@ -476,34 +377,23 @@ def extend_preview_task(session_id: str, hours: int = 24) -> dict:
     Returns:
         dict: Result with new expiry time
     """
-    from django.db import transaction
     from execution.models import PreviewSession
 
     logger.info(f"[ExtendPreview] Extending preview {session_id} by {hours} hours")
 
     try:
-        with transaction.atomic():
-            session = PreviewSession.objects.select_for_update().get(
-                id=session_id,
-            )
+        session = PreviewSession.objects.get(id=session_id)
 
-            if session.status != "running":
-                return {
-                    "error": (
-                        "Preview is not running "
-                        f"(status: {session.status})"
-                    ),
-                }
+        if session.status != "running":
+            return {"error": f"Preview is not running (status: {session.status})"}
 
-            session.extend_expiry(hours)
+        session.extend_expiry(hours)
 
         logger.info(f"[ExtendPreview] Extended to {session.expires_at}")
-        expires_at = session.expires_at.isoformat()
         return {
             "status": "extended",
             "preview_hash": session.preview_hash,
-            "expires_at": expires_at,
-            "new_expires_at": expires_at,
+            "expires_at": session.expires_at.isoformat(),
         }
 
     except PreviewSession.DoesNotExist:

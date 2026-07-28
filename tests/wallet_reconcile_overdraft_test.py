@@ -92,33 +92,3 @@ class WalletReconcileInvariantTest(TestCase):
         grant_supporter_credits(self.t)
         self.t.refresh_from_db()
         assert self.t.overdraft_limit == Decimal("10.00")
-
-    @override_settings(WALLET_TIER_CONFIG={
-        "supporter": {
-            "initial_balance": Decimal("0"),
-            "overdraft_limit": Decimal("10.00"),
-        },
-    })
-    def test_add_balance_links_refund_to_execution_round(self):
-        from types import SimpleNamespace
-        from uuid import uuid4
-        from tenants.wallet import add_balance
-        from tenants.models import WalletTransaction
-        from unittest.mock import patch
-
-        execution_round = SimpleNamespace(pk=uuid4())
-        with patch.object(
-            WalletTransaction.objects,
-            "create",
-            return_value=object(),
-        ) as create:
-            add_balance(
-                self.t,
-                Decimal("10.7847357000"),
-                credits_amount=117,
-                source="incident_reversal",
-                transaction_type=WalletTransaction.TransactionType.REFUND,
-                execution_round=execution_round,
-            )
-
-        assert create.call_args.kwargs["execution_round"] is execution_round

@@ -100,56 +100,6 @@ def test_save_bundles_and_uploads(tmp_path, monkeypatch):
     assert payload["round"] == 2
 
 
-def test_save_strips_ephemeral_agent_ownership(tmp_path, monkeypatch):
-    shared = tmp_path / "shared"
-    (shared / "contracts").mkdir(parents=True)
-    (shared / "services.json").write_text(
-        json.dumps({
-            "services": {
-                "frontend": {
-                    "port": 3000,
-                    "agents": ["old-frontend", "old-ui"],
-                    "initializer_agent": "old-frontend",
-                    "service_runners": ["old-frontend"],
-                },
-            },
-        }),
-        encoding="utf-8",
-    )
-    captured: dict = {}
-
-    import orchestration.container_orchestrator as co
-    monkeypatch.setattr(
-        co,
-        "_upload_bytes",
-        lambda _key, data, _content_type="": (
-            captured.update(data=data) or True
-        ),
-    )
-
-    cm.save_consensus_decisions(
-        "tenant",
-        "project",
-        {
-            "repos": [{
-                "name": "frontend",
-                "agents": ["old-frontend", "old-ui"],
-                "scaffold_agent": "old-frontend",
-            }],
-        },
-        str(shared),
-    )
-
-    payload = json.loads(captured["data"].decode("utf-8"))
-    repo = payload["project_spec"]["repos"][0]
-    service = payload["services"]["services"]["frontend"]
-    assert "agents" not in repo
-    assert "scaffold_agent" not in repo
-    assert "agents" not in service
-    assert "initializer_agent" not in service
-    assert "service_runners" not in service
-
-
 def test_save_noop_on_empty_consensus(tmp_path, monkeypatch):
     shared = _seed_shared_dir(tmp_path)
     called = {"n": 0}

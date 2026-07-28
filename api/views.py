@@ -418,10 +418,8 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         """Confirm team based on Project.team_plan estimated during chat-stream.
 
         Reads roles from ``Project.team_plan`` (populated by the in-stream
-        team_estimator). Empty plans and plans that do not cover every active
-        requirement in the current conversation are re-estimated inline.
-        Falls back to a single "通用工程师" role owning all requirements when
-        the estimator fails.
+        team_estimator). Falls back to a single "通用工程师" role owning all
+        requirements when team_plan is empty (estimator failed).
 
         Body:
             {"conversation_id": "<uuid>"}  # optional; used to maintain
@@ -444,7 +442,6 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         # Lazy import: execution.views.* lazy-imports api.models, so a
         # top-level import here would cycle; function-scope is safe.
         from execution.views import _infer_template_from_name
-        from api.team_estimator import _requirement_is_covered_by_plan
 
         project = self.get_object()
         conversation_id = request.data.get("conversation_id")
@@ -468,73 +465,29 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
         # as empty so we go through the fallback path on legacy projects.
         roles = [r for r in roles if isinstance(r, dict) and r.get("name")]
 
-        # A non-empty team_plan may still belong to an earlier requirement
-        # snapshot.  This happens when the launch request reaches
-        # confirm-team before the asynchronous chat estimator persists the
-        # plan for the latest requirement batch.  Always compare the plan to
-        # the current main-conversation rows before accepting it.
-        target_conversation_id = project.main_conversation_id
-        if (
-            target_conversation_id is None
-            and conversation_id
-            and project.conversations.filter(id=conversation_id).exists()
-        ):
-            target_conversation_id = conversation_id
-
-        req_qs = Requirement.objects.filter(
-            status=Requirement.RequirementStatus.ACTIVE,
-        )
-        if target_conversation_id is not None:
-            req_qs = req_qs.filter(
-                conversation_id=target_conversation_id,
-            )
-        else:
-            req_qs = req_qs.filter(
-                conversation__in=project.conversations.all(),
-            )
-
-        req_objs = list(req_qs.values('id', 'content', 'role'))
-        estimator_input = [
-            {
-                'id': str(r['id']),
-                'content': r['content'],
-                'role': r['role'] or '',
-            }
-            for r in req_objs if r['content']
-        ]
-        stale_requirement_ids = sorted(
-            requirement['id']
-            for requirement in estimator_input
-            if not _requirement_is_covered_by_plan(requirement, roles)
-        )
-        stale_team_plan = bool(stale_requirement_ids)
-        if stale_team_plan:
-            logger.warning(
-                "[confirm_team] stale team_plan for project %s: "
-                "missing or role-incompatible requirement ids %s; "
-                "re-estimating",
-                project.id,
-                stale_requirement_ids,
-            )
-            roles = []
-
         if not roles:
-            # team_plan is empty/stale — either chat_stream never finished
-            # (e.g. user submitted requirements via `extract_requirements`
-            # API instead of chat-stream), the asynchronous estimator has not
-            # persisted the latest batch yet, or estimation failed. Run the
-            # LLM estimator inline so multi-agent projects do not silently
-            # degrade to a stale single-role plan.
+            # team_plan empty — either chat_stream never finished (e.g. user
+            # submitted requirements via `extract_requirements` API instead
+            # of chat-stream), or the in-stream estimator failed. Run the
+            # LLM team estimator inline so multi-agent projects don't
+            # silently degrade to a single "通用工程师" role.
             #
             # CRITICAL: the reverse-FK accessor for Conversation -> Project
             # is `conversations` (plural), NOT `conversation_set`. Requirement
             # has no `requirement_id` field; use `id` (DB PK).
+            req_objs = list(
+                Requirement.objects
+                .filter(conversation__in=project.conversations.all())
+                .values('id', 'content')
+            )
+            estimator_input = [
+                {'id': str(r['id']), 'content': r['content']}
+                for r in req_objs if r['content']
+            ]
+
             if estimator_input:
                 try:
-                    from api.team_estimator import (
-                        _fixup_coverage,
-                        estimate_team,
-                    )
+                    from api.team_estimator import estimate_team
                     estimate = estimate_team(estimator_input)
                     inline_roles = estimate.get('roles', []) or []
                 except Exception as exc:
@@ -548,16 +501,7 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     if isinstance(r, dict) and r.get("name")
                 ]
                 if inline_roles:
-                    roles, fixed_ids = _fixup_coverage(
-                        inline_roles,
-                        estimator_input,
-                    )
-                    if fixed_ids:
-                        logger.warning(
-                            "[confirm_team] inline estimate missed "
-                            "requirements %s; coverage repaired",
-                            fixed_ids,
-                        )
+                    roles = inline_roles
                     # Persist so a later /confirm_team retry doesn't re-call
                     # the LLM and so downstream readers (e.g. WorkSpace
                     # team-plan display) see the same shape.
@@ -573,40 +517,6 @@ class ProjectViewSet(TenantQuerySetMixin, viewsets.ModelViewSet):
                     "brief": "负责完成所有需求",
                     "assigned_requirement_ids": all_req_ids,
                 }]
-                if stale_team_plan:
-                    project.team_plan = roles
-                    project.save(update_fields=['team_plan', 'updated_at'])
-
-        # Enforce the tier quota (``max_agents_per_project`` was declared
-        # in tier_config but never checked anywhere). Excess roles are
-        # trimmed and their requirements re-attached to the kept roles so
-        # coverage survives the clamp.
-        _max_agents = None
-        _tenant = getattr(request, 'tenant', None)
-        if _tenant is not None:
-            try:
-                from tenants.tier_config import get_effective_limits
-
-                _max_agents = get_effective_limits(
-                    _tenant,
-                ).max_agents_per_project
-            except Exception:
-                _max_agents = None
-        if _max_agents and len(roles) > _max_agents:
-            kept, dropped = roles[:_max_agents], roles[_max_agents:]
-            for i, extra in enumerate(dropped):
-                sink = kept[i % len(kept)]
-                sink.setdefault("assigned_requirement_ids", []).extend(
-                    extra.get("assigned_requirement_ids") or [],
-                )
-            logger.warning(
-                "[confirm_team] tier quota clamp: %d roles > "
-                "max_agents_per_project=%d, trimmed to %d "
-                "(dropped: %s)",
-                len(roles), _max_agents, len(kept),
-                [d.get("name") for d in dropped],
-            )
-            roles = kept
 
         team_members = []
 
@@ -917,10 +827,6 @@ class ConversationViewSet(ProjectTenantQuerySetMixin, viewsets.ModelViewSet):
                     text_content=text_content,
                     summary=summary,
                 )
-                from api.tasks.chat_tasks import (
-                    bind_attachment_file_to_project,
-                )
-                bind_attachment_file_to_project(file, conversation)
 
                 # Create service attachment for LLM context
                 attachments.append(ServiceFileAttachment(
@@ -2819,37 +2725,21 @@ def _get_latest_round(project):
         `ExecutionRound | None`:
             ``project.latest_execution_round_id`` resolved to a row when it
             still exists, otherwise the highest ``round_number`` row for the
-            project. When that row is cancelled, the latest completed round
-            from an earlier round number is returned instead so the
-            lifecycle can expose its delivery for acceptance or continuation.
+            project, otherwise ``None``.
     """
     from execution.models import ExecutionRound
 
-    round_obj = None
     if project.latest_execution_round_id:
         found = ExecutionRound.objects.filter(
-            id=project.latest_execution_round_id,
-            project=project,
+            id=project.latest_execution_round_id
         ).first()
         if found is not None:
-            round_obj = found
-    if round_obj is None:
-        round_obj = (
-            ExecutionRound.objects.filter(project=project)
-            .order_by("-round_number", "-created_at")
-            .first()
-        )
-    if round_obj is not None and round_obj.status == "cancelled":
-        return (
-            ExecutionRound.objects.filter(
-                project=project,
-                status="completed",
-                round_number__lt=round_obj.round_number,
-            )
-            .order_by("-round_number", "-created_at")
-            .first()
-        ) or round_obj
-    return round_obj
+            return found
+    return (
+        ExecutionRound.objects.filter(project=project)
+        .order_by("-round_number")
+        .first()
+    )
 
 
 def _derive_lifecycle_stage(project, round_obj):
@@ -2865,24 +2755,14 @@ def _derive_lifecycle_stage(project, round_obj):
         `str`:
             One of ``ideate | clarify | execute | accept | deliver``.
     """
-    # An active round always wins — a delivered project that fires a
-    # continuation round must flip back to "execute" (P0 continuation),
-    # and waiting_user renders in ExecuteStage (confirmation card).
-    if round_obj is not None and round_obj.status in (
-        "pending", "running", "waiting_user",
-    ):
-        return "execute"
     if project.phase == "delivery":
         return "deliver"
     if round_obj is not None and round_obj.status == "completed":
         if getattr(round_obj, "user_acceptance", "pending") == "accepted":
             return "deliver"
         return "accept"
-    # Terminal rounds with no delivery must expose the clarification/retry
-    # path.  Falling through to ``project.phase == working`` would render the
-    # failed round as "AI 团队工作中" forever and leave no way to continue.
-    if round_obj is not None and round_obj.status in ("failed", "cancelled"):
-        return "clarify"
+    if round_obj is not None and round_obj.status in ("pending", "running"):
+        return "execute"
     if project.phase in ("team_building", "working"):
         return "execute"
     if project.phase == "conversation":
@@ -3004,7 +2884,6 @@ class ProjectViewSetExtended(ProjectViewSet):
                 "status": project.status,
                 "phase": project.phase,
                 "progress": project.progress,
-                "artifact_type": project.artifact_type,
                 "conversation_id": project.main_conversation_id,
                 "round": _serialize_round_summary(round_obj),
                 "preview_url": _get_preview_url(round_obj),

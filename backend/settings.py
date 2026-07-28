@@ -515,11 +515,13 @@ CELERY_TASK_ROUTES = {
     'orchestration.unified_skill_pipeline': {'queue': 'preview-build'},
 }
 
-# NOTE: the real CELERY_BEAT_SCHEDULE lives further down (search for
-# "Celery Beat schedule for periodic tasks"). An earlier assignment here
-# was silently overwritten by it, so check-stale-executions — which
-# carries the orphan sweep, stale-round recovery and the P3 overdraft
-# rescue — was never actually scheduled. Keep exactly ONE assignment.
+# Periodic tasks (Celery Beat)
+CELERY_BEAT_SCHEDULE = {
+    'check-stale-executions': {
+        'task': 'orchestration.tasks.check_stale_executions',
+        'schedule': 300.0,  # every 5 minutes
+    },
+}
 
 # Priority queue for Max-tier users
 CELERY_PRIORITY_QUEUE = 'priority'
@@ -555,12 +557,6 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'execution.tasks.cleanup_stale_ecs_tasks',
         'schedule': crontab(minute=0),  # Run every hour at minute 0
         'kwargs': {'max_age_hours': 24, 'dry_run': False},
-    },
-    # Preview containers use their extendable PreviewSession.expires_at
-    # deadline, not the ECI group's immutable creation time.
-    'cleanup-expired-previews': {
-        'task': 'execution.preview_tasks.cleanup_expired_previews',
-        'schedule': crontab(minute='*/5'),
     },
     # Clean up old execution logs daily at 3 AM
     'cleanup-old-executions': {
@@ -606,19 +602,6 @@ CELERY_BEAT_SCHEDULE = {
     'daily-skill-evaluation': {
         'task': 'orchestration.tasks.daily_skill_evaluation_task',
         'schedule': crontab(hour=3, minute=0),  # 03:00 daily
-    },
-    # Fire due subscription-style recurring rounds every 5 minutes (P2)
-    'dispatch-scheduled-rounds': {
-        'task': 'execution.scheduled_rounds.dispatch_scheduled_rounds',
-        'schedule': crontab(minute='*/5'),
-    },
-    # Orphan sweep + stale-round recovery + P3 waiting_user overdraft
-    # rescue. Was defined in an earlier CELERY_BEAT_SCHEDULE assignment
-    # that this dict silently overwrote — never scheduled in production
-    # until 2026-07-27.
-    'check-stale-executions': {
-        'task': 'orchestration.tasks.check_stale_executions',
-        'schedule': crontab(minute='*/5'),
     },
 }
 
@@ -721,18 +704,6 @@ TENCENT_SMS_TEMPLATE_ID = (
     _tencent_sms_secret.get('template_id')
     or os.environ.get('TENCENT_SMS_TEMPLATE_ID', '')
 )
-# 项目进度通知模板(已审核生效): [ONES]用户{1},您好!您的项目「项目名称」
-# 当前状态:{2},请登录平台查看详情。 变量: {1}=用户昵称 {2}=状态短语
-TENCENT_SMS_NOTIFY_TEMPLATE_ID = (
-    _tencent_sms_secret.get('notify_template_id')
-    or os.environ.get('TENCENT_SMS_NOTIFY_TEMPLATE_ID', '2611089')
-)
-
-# 容器时长计费:运行态与等待态统一由 bill_running_ecs_containers
-# (每 5 分钟)按真实规格(calculate_ecs_cost / ECS_COST_PER_HOUR_CNY
-# 覆盖)增量扣费,记账点 ExecutionRound.ecs_last_billed_at。等待没有
-# 时间上限——只有钱包扣成负数(透支)时 sweeper 才终止等待中的轮次
-# (产品决策 2026-07-27);运行中的轮次透支不腰斩,由点火门禁挡下一轮。
 TENCENT_SMS_SECRET_ID = (
     _tencent_sms_secret.get('secret_id')
     or os.environ.get('TENCENT_SMS_SECRET_ID', '')

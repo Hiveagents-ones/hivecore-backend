@@ -186,25 +186,3 @@ async def test_generate_video_first_frame_switches_to_i2v():
     payload = client.post.call_args.kwargs["json"]
     assert "i2v" in payload["model"]
     assert payload["input"]["img_url"] == "https://x/f.png"
-
-
-def test_download_notice_injected_on_success():
-    from execution import mcp_server
-
-    out = mcp_server._with_download_notice(
-        '{"output": {"choices": [{"message": {"content": '
-        '[{"image": "https://dashscope-tmp/x.png"}]}}]}}'
-    )
-    import json as _json
-    data = _json.loads(out)
-    assert "_usage_notice" in data
-    assert "下载" in data["_usage_notice"]
-    assert data["output"]["choices"][0]["message"]["content"][0]["image"]
-
-
-def test_download_notice_skips_errors_and_garbage():
-    from execution import mcp_server
-
-    err = '{"error": "boom"}'
-    assert mcp_server._with_download_notice(err) == err
-    assert mcp_server._with_download_notice("not-json") == "not-json"

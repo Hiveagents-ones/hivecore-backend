@@ -13,21 +13,6 @@ from .models import (
 )
 
 
-def round_usage_records(execution_round):
-    """Return usage records that are explicitly scoped to one round.
-
-    Legacy rows without a ``round_<uuid>_`` span cannot be attributed safely
-    when projects contain overlapping or historical rounds, so callers must
-    treat an empty queryset as zero usage instead of falling back to a whole
-    project total.
-    """
-    return UsageRecord.objects.filter(
-        tenant_id=execution_round.tenant_id,
-        project_id=execution_round.project_id,
-        span_id__startswith=f'round_{execution_round.id}_',
-    )
-
-
 class ExecutionProgressSerializer(serializers.ModelSerializer):
     """Serializer for execution progress."""
 
@@ -85,8 +70,6 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
     total_cost_usd = serializers.SerializerMethodField()
     total_llm_calls = serializers.SerializerMethodField()
     acceptance_report_url = serializers.SerializerMethodField()
-    user_gate = serializers.SerializerMethodField()
-    user_gate_history = serializers.SerializerMethodField()
 
     class Meta:
         model = ExecutionRound
@@ -96,8 +79,6 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
             'project_name',
             'round_number',
             'status',
-            'user_gate',
-            'user_gate_history',
             'started_at',
             'completed_at',
             'duration_seconds',
@@ -129,29 +110,6 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
             'created_at',
             'updated_at',
         ]
-
-    def get_user_gate(self, obj) -> dict | None:
-        """Return the pending confirmation request for waiting_user rounds.
-
-        Reads ``ecs_context['user_gate']`` (written by
-        ``ExecutionRound.mark_waiting_user``) so the frontend can
-        re-hydrate the confirmation card after a page reload; cleared on
-        resume, and suppressed here for non-waiting rounds.
-        """
-        if obj.status != 'waiting_user':
-            return None
-        return (obj.ecs_context or {}).get('user_gate') or None
-
-    def get_user_gate_history(self, obj) -> list[dict]:
-        """Expose immutable confirmation evidence to the orchestrator.
-
-        A restarted container may miss the Redis reply event after Django has
-        committed the answer and cleared the active slot.  The detail API is
-        its durable recovery boundary, so return the append-only history even
-        after the round leaves ``waiting_user``.
-        """
-        history = (obj.ecs_context or {}).get('user_gate_history') or []
-        return history if isinstance(history, list) else []
 
     def get_acceptance_report_url(self, obj) -> str | None:
         """Get acceptance report CDN URL.
@@ -185,21 +143,20 @@ class ExecutionRoundDetailSerializer(serializers.ModelSerializer):
         return None
 
     def _get_usage_stats(self, obj):
-        """Get usage stats from records explicitly scoped to this round.
+        """Get usage stats from UsageRecord as fallback.
 
-        Stored round fields remain authoritative when non-zero.  For a zero
-        field, scoped records provide a best-effort fallback; unscoped legacy
-        project records intentionally produce zero because their round cannot
-        be identified safely.
+        Fallback to UsageRecord when model fields are 0.
         """
         if not hasattr(self, '_usage_stats_cache'):
             self._usage_stats_cache = {}
 
         if obj.id not in self._usage_stats_cache:
             stats = {}
-            if obj.project_id and obj.tenant_id:
+            if obj.project_id:
                 try:
-                    stats = round_usage_records(obj).aggregate(
+                    stats = UsageRecord.objects.filter(
+                        project_id=str(obj.project_id),
+                    ).aggregate(
                         total_tokens=Sum('total_tokens'),
                         total_cost=Sum('cost_usd'),
                         total_calls=Count('id'),
@@ -699,54 +656,3 @@ class AvatarGenerationResponseSerializer(serializers.Serializer):
     )
     success_count = serializers.IntegerField(help_text='Number of successful generations')
     error_count = serializers.IntegerField(help_text='Number of failed generations')
-
-
-class ScheduledRoundSerializer(serializers.ModelSerializer):
-    """Serializer for :class:`execution.models.ScheduledRound` CRUD.
-
-    ``next_run_at`` is optional on create (defaults to now, so the next
-    Beat tick may fire immediately); dispatch bookkeeping fields are
-    read-only. ``project`` must belong to the request tenant — enforced
-    in :meth:`validate_project` to block cross-tenant scheduling.
-    """
-
-    next_run_at = serializers.DateTimeField(required=False)
-
-    class Meta:
-        from .models import ScheduledRound as _SR
-        model = _SR
-        fields = [
-            'id', 'project', 'name', 'requirement_template', 'options',
-            'interval_minutes', 'enabled', 'next_run_at',
-            'last_round_id', 'consecutive_failures',
-            'max_consecutive_failures', 'bundle_version',
-            'created_at', 'updated_at',
-        ]
-        read_only_fields = [
-            'id', 'last_round_id', 'consecutive_failures',
-            'bundle_version', 'created_at', 'updated_at',
-        ]
-
-    def validate_interval_minutes(self, value):
-        """Floor the firing interval at 30 minutes (Beat runs every 5)."""
-        if value < 30:
-            raise serializers.ValidationError(
-                'interval_minutes must be at least 30',
-            )
-        return value
-
-    def validate_project(self, project):
-        """Reject projects outside the request tenant."""
-        request = self.context.get('request')
-        tenant = getattr(request, 'tenant', None) if request else None
-        if tenant is not None and project.tenant_id != tenant.id:
-            raise serializers.ValidationError(
-                'project does not belong to the current tenant',
-            )
-        return project
-
-    def create(self, validated_data):
-        """Default ``next_run_at`` to now when the client omits it."""
-        from django.utils import timezone
-        validated_data.setdefault('next_run_at', timezone.now())
-        return super().create(validated_data)

@@ -184,13 +184,6 @@ class ECIAgentLauncher:
 
         env_pairs: list[tuple[str, str]] = [
             ("AGENT_ROLE", role),
-            # P3 user-gate: claude_runner._build_mcp_config registers the
-            # user-gate MCP server (request_confirmation) only when
-            # AGENT_ID is present. Without it the sidecar agent has no
-            # confirmation tool at all — project 800 r1-r4 could never
-            # call it and the plan critic was factually right when it
-            # said the tool did not exist.
-            ("AGENT_ID", agent_id),
             ("AGENT_SYSTEM_PROMPT", system_prompt),
             ("AGENT_SKILLS_JSON", skills_json),
             ("CLAUDE_CODE_MAX_TURNS", str(max_turns)),
