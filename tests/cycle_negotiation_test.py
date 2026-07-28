@@ -123,6 +123,12 @@ def test_negotiation_tool_schema():
     assert tool["name"] == "submit_negotiation"
     enum = tool["input_schema"]["properties"]["exit"]["enum"]
     assert enum == ["contract-first", "split", "accept"]
+    new_subtask = tool["input_schema"]["properties"]["new_subtasks"][
+        "items"
+    ]
+    assert {"target_service", "deployment_effect"}.issubset(
+        set(new_subtask["required"]),
+    )
 
 
 def test_build_prompt_contains_edges():

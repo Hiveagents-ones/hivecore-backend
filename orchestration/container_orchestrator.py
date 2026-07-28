@@ -211,10 +211,11 @@ except Exception as _v121b_exc:  # noqa: BLE001
 
 
 # Agent templates that imply an independent deployment unit. Distinct
-# categories normally map to distinct repos, but a locked historical
-# monorepo may keep them together when services.json gives every category
-# its own current runner and port. Non-deployable templates (design,
-# research, qa) share repos with the deployable team members.
+# categories normally map to distinct repos. A locked historical repository
+# may also remain shared when services.json proves either one real deployment
+# with cross-specialty collaborators or one isolated runner/port per category.
+# Non-deployable templates (design, research, qa) share repos with the
+# deployable team members.
 # Update this set when adding new deployable agent categories.
 _DEPLOYABLE_TEMPLATES = frozenset({
     "code-frontend", "code-backend", "code-mobile",
@@ -596,7 +597,33 @@ def _make_cycle_negotiation_tool() -> dict:
                 },
                 "new_subtasks": {
                     "type": "array",
-                    "items": {"type": "object"},
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "description": {"type": "string"},
+                            "parent_requirements": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "files": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "target_service": {"type": "string"},
+                            "deployment_effect": {
+                                "type": "string",
+                                "enum": [
+                                    "none", "modify_existing", "add_service",
+                                ],
+                            },
+                        },
+                        "required": [
+                            "id", "description", "parent_requirements",
+                            "files", "target_service",
+                            "deployment_effect",
+                        ],
+                    },
                     "description": (
                         "split 时,拆分后的新子任务数组"
                         "(每个含 id/description/parent_requirements)"
@@ -1826,7 +1853,10 @@ def _verify_delivery_repos_by_agent(
     return result
 
 
-def _build_verify_delivery_description(repo_names: list[str]) -> str:
+def _build_verify_delivery_description(
+    repo_names: list[str],
+    agent_id: str = "your-agent-id",
+) -> str:
     """Build a repository-scoped, service-manager-only verify task."""
     scope = ", ".join(repo_names)
     return (
@@ -1836,9 +1866,11 @@ def _build_verify_delivery_description(repo_names: list[str]) -> str:
         "创建项目文件。\n\n"
         "1. 逐个进入上述仓库，读取现有代码、package.json/pyproject 等"
         "真实定义；不得猜测启动命令。\n"
-        "2. 在各自仓库根目录写或修正 `startup_manifest.json`，使用"
+        "2. 只写或修正 `/workspace/shared/startup_"
+        f"{agent_id}.json`，使用"
         " `{\"services\":[...]}` 结构，并为每个服务声明 name/type/slug/"
         "label/cwd/install/build/start/port/health。\n"
+        "禁止写 `startup_manifest.json` 或其他 Agent 的启动清单。\n"
         "3. 只在上述仓库中执行 manifest 声明的 install 和 build。\n"
         "4. 从 `/workspace/shared/services.json` 读取分配给你的 service"
         " name、port 和 cwd，只能用 `svc-start <name> <port> <cwd> "
@@ -1886,10 +1918,21 @@ def _inject_integration_verify_subtask(
         for s in existing
     ):
         return plan  # idempotent: already injected
+    inherited_target_service = next(
+        (
+            str(subtask.get("target_service") or "")
+            for subtask in existing
+            if isinstance(subtask, dict)
+            and subtask.get("target_service")
+        ),
+        "",
+    )
     new_subtasks = list(existing) + [
         {
             "id": verify_id,
             "description": _INTEGRATION_VERIFY_TEMPLATES[template],
+            "target_service": inherited_target_service,
+            "deployment_effect": "none",
         },
     ]
     return {**plan, "subtasks": new_subtasks}
@@ -2684,6 +2727,16 @@ def _collect_declared_backend_ports(
                 )
 
     return ports
+
+
+def _realpath_within(root: str, candidate: str) -> bool:
+    """Return whether candidate resolves inside root, including symlinks."""
+    try:
+        real_root = os.path.realpath(root)
+        real_candidate = os.path.realpath(candidate)
+        return os.path.commonpath([real_root, real_candidate]) == real_root
+    except (OSError, ValueError):
+        return False
 
 
 def _parse_manifest_services(manifest_files: list[str]) -> list[dict]:
@@ -6344,6 +6397,25 @@ def _make_submit_plan_tool() -> dict:
                                 "items": {"type": "string"},
                                 "description": "涉及的文件路径",
                             },
+                            "target_service": {
+                                "type": "string",
+                                "description": (
+                                    "此子任务修改的 services.json 服务名；"
+                                    "若文件尚未生成，使用 consensus repo name"
+                                ),
+                            },
+                            "deployment_effect": {
+                                "type": "string",
+                                "enum": [
+                                    "none",
+                                    "modify_existing",
+                                    "add_service",
+                                ],
+                                "description": (
+                                    "是否改变部署拓扑；新增服务、端口或"
+                                    "独立进程必须选择 add_service"
+                                ),
+                            },
                             "depends_on": {
                                 "type": "array",
                                 "items": {"type": "string"},
@@ -6353,6 +6425,7 @@ def _make_submit_plan_tool() -> dict:
                         "required": [
                             "id", "description",
                             "parent_requirements", "files",
+                            "target_service", "deployment_effect",
                         ],
                     },
                 },
@@ -10842,6 +10915,11 @@ class ContainerOrchestrator:
                 round_result["agent_usage"] = list(self.executor._agent_usage)
                 return round_result
 
+        # Locked topology is an execution invariant, not an acceptance
+        # feature.  Validate it even when callers intentionally skip the
+        # acceptance phase.
+        self._validate_locked_runtime_artifacts()
+
         # Phase E: Acceptance
         if self.skip_acceptance:
             acceptance = {"status": "skipped", "score": 1.0, "recommendations": []}
@@ -10912,6 +10990,10 @@ class ContainerOrchestrator:
                 self._last_accept_prior_failures = list(self._task_failures)
                 self._task_failures = []
 
+        # Pre-acceptance repair hooks may have touched delivery artifacts.
+        # Recheck immediately before anything is uploaded.
+        self._validate_locked_runtime_artifacts()
+
         self.sse.on_topology_update("accept-main", "completed")
         self._merge_port_mismatch_into_acceptance(acceptance)
         round_result["acceptance"] = acceptance
@@ -10927,6 +11009,7 @@ class ContainerOrchestrator:
         # Try to build frontend project for static delivery
         upload_dir = self.workspace.repo_dir
         build_dir = self._build_frontend_if_needed(upload_dir)
+        self._validate_locked_runtime_artifacts()
 
         if self._use_delivery_repo:
             files = self.workspace.list_files(upload_dir)
@@ -11538,9 +11621,11 @@ class ContainerOrchestrator:
                     "description": (
                         "修复完成后，执行以下验证和交付步骤：\n\n"
                         "## Step 1: 更新 startup manifest\n\n"
-                        "更新仓库根目录的 `startup_manifest.json`"
+                        f"只更新 `/workspace/shared/startup_{aid}.json`"
                         "（格式：`{\"services\": [{\"name\",\"install\","
                         "\"start\",\"port\",\"health\"}]}`）。\n\n"
+                        "禁止写 `startup_manifest.json` 或其他 Agent 的"
+                        "启动清单。\n\n"
                         "## Step 2: 重新构建并启动服务\n\n"
                         "```bash\n"
                         "fuser -k {port}/tcp 2>/dev/null || true\n"
@@ -11833,6 +11918,9 @@ class ContainerOrchestrator:
             if not self.skip_acceptance:
                 service_url = await self._collect_agent_service_urls()
 
+        # Fix rounds obey the same invariant regardless of acceptance mode.
+        self._validate_locked_runtime_artifacts()
+
         # --- Step 6: Re-run acceptance ---
         if self.skip_acceptance:
             acceptance = {
@@ -11918,6 +12006,10 @@ class ContainerOrchestrator:
                 self._last_accept_prior_failures = list(self._task_failures)
                 self._task_failures = []
 
+        # Scope guards and micro-fixes run after merge; prohibit either from
+        # mutating the locked deployment boundary before upload.
+        self._validate_locked_runtime_artifacts()
+
         self.sse.on_topology_update("accept-main", "completed")
         self._merge_port_mismatch_into_acceptance(acceptance)
         round_result["acceptance"] = acceptance
@@ -11932,6 +12024,7 @@ class ContainerOrchestrator:
 
         upload_dir = self.workspace.repo_dir
         build_dir = self._build_frontend_if_needed(upload_dir)
+        self._validate_locked_runtime_artifacts()
 
         if self._use_delivery_repo:
             files = self.workspace.list_files(upload_dir)
@@ -13063,6 +13156,15 @@ class ContainerOrchestrator:
             return
         plan = agent_plans_data.setdefault(target_aid, {})
         subtasks = plan.setdefault("subtasks", [])
+        inherited_target_service = next(
+            (
+                str(subtask.get("target_service") or "")
+                for subtask in subtasks
+                if isinstance(subtask, dict)
+                and subtask.get("target_service")
+            ),
+            "",
+        )
         for gap in gaps:
             rid = gap.get("req_id", "unknown")
             subtasks.append({
@@ -13074,6 +13176,8 @@ class ContainerOrchestrator:
                 "files": [f"shared/prototypes/supplement_{rid}.md"],
                 "parent_requirements": [rid] if rid != "unknown" else [],
                 "parent_prototypes": [gap.get("page_name", "")],
+                "target_service": inherited_target_service,
+                "deployment_effect": "none",
             })
         logger.info(
             "[v113-F] Injected %d supplement subtask(s) into agent %s plan",
@@ -13209,6 +13313,7 @@ class ContainerOrchestrator:
         """
         if not self._use_delivery_repo:
             return
+
         repos = getattr(self.workspace, "_delivery_repos", {}) or {}
         if not repos:
             return
@@ -14275,6 +14380,12 @@ class ContainerOrchestrator:
                             "parent_requirements": _str_join(
                                 _st.get("parent_requirements", []),
                             ),
+                            "target_service": str(
+                                _st.get("target_service") or "",
+                            ),
+                            "deployment_effect": str(
+                                _st.get("deployment_effect") or "",
+                            ),
                         },
                     )
                     _ap_board.add_task(_ap_task)
@@ -14494,7 +14605,7 @@ class ContainerOrchestrator:
             task_list.append({
                 "task_id": f"{aid}/task-verify-deliver",
                 "description": _build_verify_delivery_description(
-                    repo_names,
+                    repo_names, aid,
                 ),
                 "status": "pending",
             })
@@ -15214,6 +15325,23 @@ class ContainerOrchestrator:
         if not self._use_delivery_repo:
             return
 
+        locked_snapshot = self.config.get("_locked_services_snapshot")
+        locked_service_map = (
+            locked_snapshot.get("services", {})
+            if isinstance(locked_snapshot, dict)
+            else {}
+        )
+        locked_runners = {
+            str(runner)
+            for service in locked_service_map.values()
+            if isinstance(service, dict)
+            for runner in (service.get("service_runners") or [])
+        }
+        if isinstance(locked_snapshot, dict):
+            board_agents = [
+                aid for aid in board_agents if aid in locked_runners
+            ]
+
         # Build map: agent_id -> list of repo dirs it owns
         agent_repos: dict[str, list[str]] = {}
         for aid in board_agents:
@@ -15233,6 +15361,15 @@ class ContainerOrchestrator:
         for aid in board_agents:
             repos = agent_repos.get(aid, [])
             has_manifest = False
+
+            if isinstance(locked_snapshot, dict):
+                exact_fragment = os.path.join(
+                    self._shared_dir, f"startup_{aid}.json",
+                )
+                if os.path.isfile(exact_fragment):
+                    continue
+                agents_missing_manifest.append(aid)
+                continue
 
             # Check in agent workspace. Do NOT rely solely on
             # ``_repo_layout``: in single-repo mode it is None, so
@@ -15310,7 +15447,7 @@ class ContainerOrchestrator:
             repos = agent_repos.get(aid, ["(unknown)"])
             verify_prompt = (
                 "⚠️ 你缺少启动清单，请完成一次安全的仓库范围验证。\n\n"
-                + _build_verify_delivery_description(repos)
+                + _build_verify_delivery_description(repos, aid)
             )
 
             # Use the same timeout as the agent's task timeout so we
@@ -17155,6 +17292,27 @@ class ContainerOrchestrator:
                     len(_mem_spec.get("repos", [])),
                 )
 
+        # Fix rounds lock the same on-disk service topology, so load it
+        # before Manager prompting and R4.5 validation. Previously this was
+        # loaded only while writing outputs, after both decisions had already
+        # been made.
+        if is_fix_round and _locked_services is None:
+            _fix_services_path = os.path.join(
+                self._shared_dir,
+                "services.json",
+            )
+            try:
+                with open(_fix_services_path, encoding="utf-8") as _f:
+                    _fix_services = json.load(_f)
+                if isinstance(_fix_services, dict):
+                    _locked_services = _fix_services
+            except (OSError, json.JSONDecodeError):
+                logger.debug(
+                    "Fix round: no valid services.json available before "
+                    "consensus prompting",
+                    exc_info=True,
+                )
+
         async def _call_llm(
             prompt: str, system: str = "", max_tokens: int = 4096,
         ) -> str:
@@ -17259,12 +17417,13 @@ class ContainerOrchestrator:
             # v106.1 F2: still write services.json so the lone agent has
             # a port contract.  Without it the agent falls back to
             # framework defaults which drift (vite 5173 -> 5186).
-            try:
-                self._write_single_agent_services_json(unique_agents)
-            except Exception as exc:
-                logger.warning(
-                    "single-agent services.json write failed: %s", exc,
-                )
+            if not self.config.get("_consensus_locked_from_memory"):
+                try:
+                    self._write_single_agent_services_json(unique_agents)
+                except Exception as exc:
+                    logger.warning(
+                        "single-agent services.json write failed: %s", exc,
+                    )
             # Synthesise the bits of state R4 expects so we can fall
             # through into the existing Round 4 code path without
             # duplicating it. ``round1_results`` is consulted by R4's
@@ -17779,20 +17938,53 @@ class ContainerOrchestrator:
         _team_constraint = ""
         if len(_deployable_cats) >= 2:
             _cats_list = "、".join(_deployable_cats)
-            _locked_monorepo = bool(
+            _locked_architecture = bool(
                 self.config.get("_consensus_locked_from_memory")
-                and len(
-                    (
-                        self.config.get("_original_consensus") or {}
-                    ).get("repos", [])
-                ) == 1
-                and _has_independent_service_runners(
+                or (
+                    is_fix_round
+                    and self.config.get("_incremental_round", False)
+                )
+            )
+            _locked_topology = ""
+            _locked_repo_count = len(
+                (
+                    self.config.get("_original_consensus") or {}
+                ).get("repos", [])
+            )
+            if (
+                _locked_architecture
+                and _locked_repo_count == 1
+            ):
+                _locked_topology = _locked_service_topology_kind(
                     _locked_services,
                     _deployable_cats,
                     config_map,
                 )
-            )
-            if _locked_monorepo:
+                if not _locked_topology:
+                    raise RuntimeError(
+                        "Locked single-repo service topology is invalid; "
+                        "refusing to replan around authoritative "
+                        "services.json"
+                    )
+            if _locked_topology == "single_service":
+                _locked_service_name = str(next(iter(
+                    (_locked_services or {}).get("services", {}),
+                )))
+                _team_constraint = (
+                    "**已锁定的单仓库单服务约束（MUST）**：\n"
+                    f"- 团队包含 {len(_deployable_cats)} 种工程专长"
+                    f"（{_cats_list}），但历史架构只有一个实际部署服务\n"
+                    "- 保留现有单仓库、单服务、port 和 service_runner；"
+                    "不同专长只协作修改同一部署产物\n"
+                    "- 禁止因为存在 backend/frontend specialist 而新增"
+                    "仓库、服务、端口、服务进程或服务间 API contract\n"
+                    "- 非 service_runner 只能规划该仓内的数据、文档或"
+                    "现有部署所需文件，不得创建第二套运行时代码\n"
+                    f"- 每个 subtask 的 target_service 必须是 "
+                    f"{_locked_service_name}，deployment_effect 只能是 "
+                    "none 或 modify_existing；add_service 将被硬拒绝\n\n"
+                )
+            elif _locked_topology == "independent_services":
                 _team_constraint = (
                     "**已锁定的单仓库多服务约束（MUST）**：\n"
                     f"- 团队包含 {len(_deployable_cats)} 种部署模板"
@@ -18834,6 +19026,14 @@ class ContainerOrchestrator:
                             isinstance(sts, list)
                             and all(isinstance(s, dict) for s in sts)
                             and len(sts) > 0
+                            and all(
+                                isinstance(s.get("target_service"), str)
+                                and bool(s.get("target_service", "").strip())
+                                and s.get("deployment_effect") in {
+                                    "none", "modify_existing", "add_service",
+                                }
+                                for s in sts
+                            )
                         )
                         if valid:
                             return submit_plan_data
@@ -19311,6 +19511,48 @@ class ContainerOrchestrator:
                         "[Consensus] %s retry still DROPPED", aid,
                     )
 
+        # A persisted/fix-round topology is authoritative even when an LLM
+        # plan is malformed.  Never fall back to unstructured work nodes for
+        # a subset of the locked team, and establish the runtime snapshot
+        # independently of whether any plan survived parsing.
+        _locked_architecture_context = bool(
+            self.config.get("_consensus_locked_from_memory")
+            or (
+                is_fix_round
+                and self.config.get("_incremental_round", False)
+            )
+        )
+        if _locked_architecture_context and (
+            not isinstance(_locked_services, dict)
+            or not isinstance(_locked_services.get("services"), dict)
+            or not _locked_services.get("services")
+        ):
+            raise RuntimeError(
+                "Locked architecture is missing authoritative services"
+            )
+        _locked_plan_contract = (
+            _locked_architecture_context
+            and isinstance(_locked_services, dict)
+        )
+        if _locked_plan_contract:
+            self.config["_locked_services_snapshot"] = copy.deepcopy(
+                _locked_services,
+            )
+            _required_plan_agents = {
+                str(info.get("agent_id") or "")
+                for info in unique_agents
+                if info.get("agent_id")
+            }
+            _missing_plan_agents = sorted(
+                _required_plan_agents - set(agent_plans_data)
+            )
+            if _missing_plan_agents:
+                raise RuntimeError(
+                    "Locked architecture is missing required structured "
+                    "plans for agents: "
+                    + ", ".join(_missing_plan_agents)
+                )
+
         # ── Round 4.5a: Fast reject ────────────────────────────
         # Quick sanity check: boundary violations, interface breaks,
         # tech stack swaps.  Runs on all rounds.
@@ -19319,6 +19561,27 @@ class ContainerOrchestrator:
         # cross-agent reject loop entirely. (The LLM check would only
         # waste tokens; the code-level boundary check also no-ops
         # because deployable_cats < 2 for a single template.)
+        if agent_plans_data and is_single_agent:
+            _single_allow_locked_monorepo = bool(
+                self.config.get("_consensus_locked_from_memory")
+                or (
+                    is_fix_round
+                    and self.config.get("_incremental_round", False)
+                )
+            )
+            _single_code_issues = _fast_reject_check(
+                agent_plans_data,
+                consensus,
+                config_map,
+                services=_locked_services,
+                allow_locked_monorepo=_single_allow_locked_monorepo,
+            )
+            if _single_code_issues:
+                raise RuntimeError(
+                    "R4.5 single-agent authoritative plan validation "
+                    "failed: "
+                    + "; ".join(_single_code_issues[:3])
+                )
         if agent_plans_data and not is_single_agent:
             _allow_locked_monorepo = bool(
                 self.config.get("_consensus_locked_from_memory")
@@ -19412,12 +19675,25 @@ class ContainerOrchestrator:
                             "[Consensus R4.5a] %s", _lg,
                         )
                     agent_plans_data = rewritten_plans
+                    _code_issues = _fast_reject_check(
+                        agent_plans_data,
+                        consensus,
+                        config_map,
+                        services=_locked_services,
+                        allow_locked_monorepo=_allow_locked_monorepo,
+                    )
+                    if _code_issues:
+                        raise RuntimeError(
+                            "R4.5 authoritative plan validation failed "
+                            "after 3 attempts: "
+                            + "; ".join(_code_issues[:3])
+                        )
                     if not override_logs:
                         logger.warning(
                             "[Consensus R4.5a] conflict not "
                             "resolvable by known STACK_MAPPING "
-                            "entries; proceeding with ORIGINAL "
-                            "plans (may need new mapping entry).",
+                            "entries; authoritative code checks passed "
+                            "but LLM-only feedback remains.",
                         )
                     break
 
@@ -19695,6 +19971,20 @@ class ContainerOrchestrator:
                                             "type": "array",
                                             "items": {"type": "string"},
                                         },
+                                        "target_service": {
+                                            "type": "string",
+                                            "description": (
+                                                "修改的 services.json 服务名"
+                                            ),
+                                        },
+                                        "deployment_effect": {
+                                            "type": "string",
+                                            "enum": [
+                                                "none",
+                                                "modify_existing",
+                                                "add_service",
+                                            ],
+                                        },
                                         "depends_on": {
                                             "type": "array",
                                             "items": {"type": "string"},
@@ -19702,6 +19992,8 @@ class ContainerOrchestrator:
                                     },
                                     "required": [
                                         "id", "description", "files",
+                                        "target_service",
+                                        "deployment_effect",
                                     ],
                                 },
                             },
@@ -20599,6 +20891,41 @@ class ContainerOrchestrator:
                             )
                             plan["_fine_deps"] = cleaned
 
+        # Final authoritative gate after every plan mutation stage. R5.5,
+        # orphan rescue, prototype/integration injection, and cycle
+        # negotiation can all replace or append subtasks after the first R4.5
+        # check; none may bypass locked topology or repository boundaries.
+        if _locked_plan_contract:
+            _final_missing_plan_agents = sorted(
+                _required_plan_agents - set(agent_plans_data)
+            )
+            if _final_missing_plan_agents:
+                raise RuntimeError(
+                    "Locked architecture lost required structured plans "
+                    "for agents: "
+                    + ", ".join(_final_missing_plan_agents)
+                )
+        if agent_plans_data:
+            _final_allow_locked_monorepo = bool(
+                self.config.get("_consensus_locked_from_memory")
+                or (
+                    is_fix_round
+                    and self.config.get("_incremental_round", False)
+                )
+            )
+            _final_code_issues = _fast_reject_check(
+                agent_plans_data,
+                consensus,
+                config_map,
+                services=_locked_services,
+                allow_locked_monorepo=_final_allow_locked_monorepo,
+            )
+            if _final_code_issues:
+                raise RuntimeError(
+                    "Final authoritative plan validation failed: "
+                    + "; ".join(_final_code_issues[:3])
+                )
+
         logger.info(
             "Consensus+Planning complete: spec=%s, plans=%d",
             bool(consensus),
@@ -20985,6 +21312,10 @@ class ContainerOrchestrator:
                 payload = {
                     "description": desc[:500],
                     "status": "pending",
+                    "target_service": st.get("target_service", ""),
+                    "deployment_effect": st.get(
+                        "deployment_effect", "",
+                    ),
                 }
                 # Carry the subtask's stable id so the later sidecar
                 # start / complete artifacts upsert the same AgentTaskItem
@@ -23156,6 +23487,240 @@ class ContainerOrchestrator:
     # Phase D.5: Collect Agent Service URLs
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _service_topology_signature(services: dict) -> dict:
+        """Return the immutable name/port/runner projection."""
+        service_map = services.get("services") if isinstance(
+            services, dict
+        ) else None
+        if not isinstance(service_map, dict):
+            return {}
+        signature: dict[str, dict] = {}
+        for name, service in service_map.items():
+            if not isinstance(service, dict):
+                continue
+            runners = service.get("service_runners")
+            signature[str(name)] = {
+                "port": service.get("port"),
+                "service_runners": tuple(sorted(
+                    str(runner)
+                    for runner in runners
+                )) if isinstance(runners, list) else (),
+            }
+        return signature
+
+    def _validate_locked_runtime_topology(
+        self,
+        manifest_services: list[dict] | None = None,
+    ) -> None:
+        """Fail closed if execution changed a locked service topology."""
+        snapshot = self.config.get("_locked_services_snapshot")
+        if not isinstance(snapshot, dict):
+            return
+        expected = self._service_topology_signature(snapshot)
+        if not expected:
+            raise RuntimeError("Locked services snapshot is empty or invalid")
+
+        services_path = os.path.join(self._shared_dir, "services.json")
+        try:
+            with open(services_path, encoding="utf-8") as services_file:
+                current = json.load(services_file)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                "Locked services.json is missing or invalid after execution"
+            ) from exc
+        if self._service_topology_signature(current) != expected:
+            raise RuntimeError(
+                "Locked services.json topology changed during execution"
+            )
+
+        if manifest_services is None:
+            return
+        actual = {
+            (str(service.get("name") or ""), service.get("port"))
+            for service in manifest_services
+            if isinstance(service, dict)
+            and service.get("name")
+        }
+        expected_manifest = {
+            (name, topology.get("port"))
+            for name, topology in expected.items()
+        }
+        if actual != expected_manifest:
+            raise RuntimeError(
+                "Startup manifests do not match locked service names/ports: "
+                f"expected={sorted(expected_manifest)!r}, "
+                f"actual={sorted(actual)!r}"
+            )
+
+    def _validate_locked_runtime_artifacts(self) -> list[dict]:
+        """Strictly validate every manifest and the locked services file.
+
+        Parsing must fail closed per file.  Filtering malformed or legacy
+        manifests before comparing the aggregate would let an extra hidden
+        startup command coexist with one otherwise-correct manifest.
+        """
+        snapshot = self.config.get("_locked_services_snapshot")
+        if not isinstance(snapshot, dict):
+            return []
+
+        self._validate_locked_runtime_topology()
+        raw_manifests = self._collect_raw_manifests()
+        if not raw_manifests:
+            raise RuntimeError(
+                "Locked topology requires structured startup manifests"
+            )
+
+        service_map = snapshot.get("services")
+        runner_services: dict[str, set[str]] = {}
+        if not isinstance(service_map, dict):
+            raise RuntimeError("Locked services snapshot is invalid")
+        for service_name, service in service_map.items():
+            runners = service.get("service_runners") if isinstance(
+                service, dict
+            ) else None
+            if not isinstance(runners, list) or not runners:
+                raise RuntimeError(
+                    "Locked service is missing an authoritative runner: "
+                    f"{service_name}"
+                )
+            for runner in runners:
+                runner_services.setdefault(str(runner), set()).add(
+                    str(service_name),
+                )
+
+        services: list[dict] = []
+        seen_runner_content: dict[str, str] = {}
+        for manifest in raw_manifests:
+            path = str(manifest.get("path") or "<unknown>")
+            content = manifest.get("content")
+            basename = os.path.basename(path)
+            runner = next((
+                runner_id
+                for runner_id in runner_services
+                if basename == f"startup_{runner_id}.json"
+            ), "")
+            if not runner:
+                raise RuntimeError(
+                    "Locked startup manifest has no authoritative runner "
+                    f"provenance: {path}"
+                )
+            previous_content = seen_runner_content.get(runner)
+            if previous_content is not None:
+                if previous_content != content:
+                    raise RuntimeError(
+                        "Locked service runner produced conflicting "
+                        f"startup manifests: {runner}"
+                    )
+                continue
+            if not isinstance(content, str):
+                raise RuntimeError(
+                    f"Locked startup manifest content is invalid: {path}"
+                )
+            seen_runner_content[runner] = content
+            try:
+                data = json.loads(content)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"Locked startup manifest is invalid JSON: {path}"
+                ) from exc
+            manifest_services = data.get("services") if isinstance(
+                data, dict
+            ) else None
+            if (
+                not isinstance(manifest_services, list)
+                or not manifest_services
+            ):
+                raise RuntimeError(
+                    "Locked startup manifest must contain a non-empty "
+                    f"structured services list: {path}"
+                )
+            manifest_service_names: set[str] = set()
+            for service in manifest_services:
+                port = service.get("port") if isinstance(
+                    service, dict
+                ) else None
+                if (
+                    not isinstance(service, dict)
+                    or not str(service.get("name") or "").strip()
+                    or not isinstance(port, int)
+                    or isinstance(port, bool)
+                    or port <= 0
+                ):
+                    raise RuntimeError(
+                        "Locked startup manifest contains an invalid "
+                        f"service entry: {path}"
+                    )
+                service_name = str(service.get("name"))
+                manifest_service_names.add(service_name)
+                cwd = service.get("cwd", ".")
+                cwd_parts = str(cwd).replace("\\", "/").split("/")
+                if (
+                    not isinstance(cwd, str)
+                    or not cwd.strip()
+                    or os.path.isabs(cwd)
+                    or ".." in cwd_parts
+                ):
+                    raise RuntimeError(
+                        "Locked startup manifest cwd escapes its runner "
+                        f"workspace: {path}"
+                    )
+                runner_workspace = f"/workspace/agent-{runner}"
+                if (
+                    os.path.isdir(runner_workspace)
+                    and not _realpath_within(
+                        runner_workspace,
+                        os.path.join(runner_workspace, cwd),
+                    )
+                ):
+                    raise RuntimeError(
+                        "Locked startup manifest cwd resolves outside its "
+                        f"runner workspace: {path}"
+                    )
+                for command_key in ("install", "build", "start"):
+                    command = service.get(command_key)
+                    if command is None or command == "":
+                        continue
+                    if not isinstance(command, str) or any(
+                        token in command
+                        for token in (
+                            "&&", "||", ";", "\n", "\r",
+                            "`", "$(", "&", "|",
+                        )
+                    ):
+                        raise RuntimeError(
+                            "Locked startup manifest contains a compound "
+                            f"{command_key} command: {path}"
+                        )
+                    runner_workspace = f"/workspace/agent-{runner}/"
+                    if (
+                        "/workspace/agent-" in command
+                        and runner_workspace not in command
+                    ):
+                        raise RuntimeError(
+                            "Locked startup manifest command references "
+                            f"another agent workspace: {path}"
+                        )
+                services.append(service)
+
+            if manifest_service_names != runner_services[runner]:
+                raise RuntimeError(
+                    "Locked startup manifest declares services outside "
+                    f"runner ownership: {path}"
+                )
+
+        missing_runners = sorted(
+            set(runner_services) - set(seen_runner_content)
+        )
+        if missing_runners:
+            raise RuntimeError(
+                "Locked topology is missing runner startup manifests: "
+                + ", ".join(missing_runners)
+            )
+
+        self._validate_locked_runtime_topology(services)
+        return services
+
     def _collect_raw_manifests(self) -> list[dict]:
         """Find and read all startup manifest files without parsing structure.
 
@@ -23255,6 +23820,8 @@ class ContainerOrchestrator:
         """
         import glob as _glob
 
+        self._validate_locked_runtime_artifacts()
+
         logger.info(
             "[CollectURLs] sidecar_mode=%s shared_dir=%s exists=%s symlink=%s",
             self._sidecar_mode,
@@ -23312,6 +23879,8 @@ class ContainerOrchestrator:
             )
             all_services = _parse_manifest_services(alt_results)
 
+        self._validate_locked_runtime_topology(all_services)
+
         # Port scan fallback: if still no services, probe common ports
         if not all_services:
             logger.warning(
@@ -23355,6 +23924,9 @@ class ContainerOrchestrator:
         # died after push/clone).
         primary_url = None
         healthy: list[dict] = []
+        locked_runtime = isinstance(
+            self.config.get("_locked_services_snapshot"), dict,
+        )
         for svc in all_services:
             name = svc.get("name", "service")
             port = svc.get("port", 0)
@@ -23379,7 +23951,7 @@ class ContainerOrchestrator:
             # If not alive, try to start from manifest.
             # Use the agent workspace (where deps are installed),
             # NOT /workspace/delivery (bare clone without deps).
-            if not alive and start_cmd:
+            if not alive and start_cmd and not locked_runtime:
                 base_dir = svc.get(
                     "_source_dir", "/workspace/delivery",
                 )
@@ -23467,6 +24039,13 @@ class ContainerOrchestrator:
                         name, exc,
                     )
 
+            if not alive and locked_runtime:
+                logger.warning(
+                    "[CollectURLs] Locked service %s is not alive; "
+                    "refusing to execute manifest commands",
+                    name,
+                )
+
             if alive:
                 logger.info(
                     "[CollectURLs] %s alive at port %d", name, port,
@@ -23518,6 +24097,8 @@ class ContainerOrchestrator:
             empty on success.
         """
         import glob as _glob
+
+        self._validate_locked_runtime_artifacts()
 
         # Collect manifests from: delivery dir, shared dir, agent fragments
         all_services: list[dict] = []
@@ -23594,6 +24175,10 @@ class ContainerOrchestrator:
                             seen_ports.add(port)
                 # Backward-compat: flat format
                 if not data.get("services") and data.get("service_url"):
+                    # A flat legacy manifest does not identify the locked
+                    # service name/port, so it cannot prove that execution
+                    # preserved an authoritative topology.
+                    self._validate_locked_runtime_topology([])
                     logger.info(
                         "Flat manifest %s: returning service_url %s",
                         os.path.basename(fpath), data["service_url"],
@@ -23606,8 +24191,11 @@ class ContainerOrchestrator:
                 )
 
         if not all_services:
+            self._validate_locked_runtime_topology(all_services)
             logger.info("No services found in any startup manifest")
             return None, "No startup manifest files with services found"
+
+        self._validate_locked_runtime_topology(all_services)
 
         logger.info(
             "Merged %d service(s) from %d manifest(s): %s",
@@ -23615,19 +24203,59 @@ class ContainerOrchestrator:
             [s.get("name") for s in all_services],
         )
 
-        # Write merged manifest for reference
-        merged = {"services": all_services}
-        try:
-            with open(manifest_path, "w", encoding="utf-8") as f:
-                json.dump(merged, f, indent=2)
-        except OSError:
-            pass
+        # Only unlocked legacy rounds write a generic merged manifest.
+        # Locked rounds retain the runner-owned fragments as the sole
+        # command source.
+        if not isinstance(
+            self.config.get("_locked_services_snapshot"), dict,
+        ):
+            merged = {"services": all_services}
+            try:
+                with open(manifest_path, "w", encoding="utf-8") as f:
+                    json.dump(merged, f, indent=2)
+            except OSError:
+                pass
 
         services = all_services
 
         delivery_dir = self.workspace.repo_dir
         primary_url = None
         healthy_services: list[dict] = []  # all healthy {name, url}
+        if isinstance(
+            self.config.get("_locked_services_snapshot"), dict,
+        ):
+            for svc in services:
+                name = str(svc.get("name") or "service")
+                port = svc.get("port", 0)
+                health = str(svc.get("health") or "/")
+                url = f"http://localhost:{port}{health}"
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        "curl", "-sf", "--max-time", "3", url,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    await asyncio.wait_for(proc.communicate(), timeout=10)
+                    alive = proc.returncode == 0
+                except Exception:
+                    alive = False
+                if alive:
+                    service_url = f"http://localhost:{port}"
+                    healthy_services.append({
+                        "name": name,
+                        "url": service_url,
+                        "port": port,
+                    })
+                    primary_url = primary_url or service_url
+            self._healthy_services = healthy_services
+            if primary_url:
+                return primary_url, ""
+            return (
+                None,
+                "Locked services are not alive; manifest commands are "
+                "not executable by the orchestrator",
+            )
+
         env = {
             **os.environ,
             "NPM_CONFIG_REGISTRY": "https://registry.npmmirror.com",
@@ -25285,6 +25913,19 @@ class ContainerOrchestrator:
         """
         import glob as _glob
 
+        locked_snapshot = self.config.get("_locked_services_snapshot")
+        locked_service_map = (
+            locked_snapshot.get("services", {})
+            if isinstance(locked_snapshot, dict)
+            else {}
+        )
+        locked_runners = sorted({
+            str(runner)
+            for service in locked_service_map.values()
+            if isinstance(service, dict)
+            for runner in (service.get("service_runners") or [])
+        })
+
         # ── Step 1: Read startup manifests to find build info ──
         # Manifests contain cwd and build commands — use them to
         # locate the correct workspace and infer build output.
@@ -25318,12 +25959,32 @@ class ContainerOrchestrator:
                         base = os.path.basename(manifest_path)
                         agent_id = base.replace("startup_", "").replace(".json", "")
                         workspace = f"/workspace/agent-{agent_id}"
-                        if not os.path.isdir(workspace):
+                        if (
+                            isinstance(locked_snapshot, dict)
+                            and agent_id not in locked_runners
+                        ):
+                            continue
+                        if (
+                            not isinstance(locked_snapshot, dict)
+                            and not os.path.isdir(workspace)
+                        ):
                             workspace = f"/workspace/{agent_id}"
                         abs_cwd = os.path.join(workspace, cwd)
                     elif cwd:
+                        if isinstance(locked_snapshot, dict):
+                            continue
                         abs_cwd = cwd
                     else:
+                        continue
+                    if (
+                        isinstance(locked_snapshot, dict)
+                        and not _realpath_within(workspace, abs_cwd)
+                    ):
+                        logger.warning(
+                            "Skipping build cwd outside locked runner "
+                            "workspace: %s",
+                            abs_cwd,
+                        )
                         continue
                     # Check for build output in that directory
                     for out_dir in [
@@ -25331,6 +25992,11 @@ class ContainerOrchestrator:
                         "public", "_site", "storybook-static",
                     ]:
                         candidate = os.path.join(abs_cwd, out_dir)
+                        if (
+                            isinstance(locked_snapshot, dict)
+                            and not _realpath_within(workspace, candidate)
+                        ):
+                            continue
                         if os.path.isdir(candidate):
                             logger.info(
                                 "Found agent build output at %s "
@@ -25345,13 +26011,32 @@ class ContainerOrchestrator:
         # ── Step 2: Fallback — scan all agent workspaces ──────
         # If manifests didn't help, glob for common output dirs.
         for out_dir in ["dist", "build", "out"]:
-            matches = sorted(_glob.glob(
-                f"/workspace/agent-*/**/{out_dir}",
-                recursive=True,
-            ))
+            patterns = (
+                [
+                    f"/workspace/agent-{runner}/**/{out_dir}"
+                    for runner in locked_runners
+                ]
+                if isinstance(locked_snapshot, dict)
+                else [f"/workspace/agent-*/**/{out_dir}"]
+            )
+            matches = sorted({
+                match
+                for pattern in patterns
+                for match in _glob.glob(pattern, recursive=True)
+            })
             # Filter to directories that look like build output
             # (contain index.html or assets/)
             for m in reversed(matches):
+                if (
+                    isinstance(locked_snapshot, dict)
+                    and not any(
+                        _realpath_within(
+                            f"/workspace/agent-{runner}", m,
+                        )
+                        for runner in locked_runners
+                    )
+                ):
+                    continue
                 if not os.path.isdir(m):
                     continue
                 has_index = os.path.isfile(os.path.join(m, "index.html"))
@@ -25836,17 +26521,32 @@ def _has_independent_service_runners(
         runner_template = str(
             (config_map.get(runner) or {}).get("template") or ""
         )
+        port = service.get("port")
+        if (
+            inferred_category in _DEPLOYABLE_TEMPLATES
+            and runner_template in _DEPLOYABLE_TEMPLATES
+            and inferred_category != runner_template
+        ):
+            return False
         category = (
             runner_template
             if runner_template in _DEPLOYABLE_TEMPLATES
             else inferred_category
         )
         if category not in expected and inferred_category not in expected:
+            if (
+                runner
+                or (
+                    isinstance(port, int)
+                    and not isinstance(port, bool)
+                    and port > 0
+                )
+            ):
+                return False
             continue
 
         # Every service that looks deployable must be complete. Do not
         # silently skip a malformed sibling and accept the remaining one.
-        port = service.get("port")
         if (
             not runner
             or runner_template != category
@@ -25866,6 +26566,82 @@ def _has_independent_service_runners(
     return len(runners) == len(expected) and len(ports) == len(expected)
 
 
+def _locked_service_topology_kind(
+    services: dict | None,
+    deployable_categories: list[str],
+    config_map: dict[str, dict],
+) -> str:
+    """Classify the persisted topology that may justify one locked repo.
+
+    Agent templates describe specialties, not necessarily runtime processes.
+    A locked repository can therefore be safe in either of two shapes:
+
+    * every deployable specialty owns an isolated service; or
+    * exactly one deployable service has one matching current runner and a
+      valid port, while other specialists collaborate on that same artifact.
+
+    The second case covers static API/data work inside a frontend deployment
+    without treating the backend specialist as a phantom backend service.
+    """
+    if not isinstance(services, dict):
+        return ""
+    service_map = services.get("services")
+    if not isinstance(service_map, dict):
+        return ""
+
+    if len(service_map) != 1:
+        if _has_independent_service_runners(
+            services,
+            deployable_categories,
+            config_map,
+        ):
+            return "independent_services"
+        return ""
+
+    expected = set(deployable_categories)
+    service_name, service = next(iter(service_map.items()))
+    if not isinstance(service, dict):
+        return ""
+    inferred_category = _infer_repo_category({
+        "name": service_name,
+        "framework": service.get("framework", ""),
+        "type": service.get("type", ""),
+    })
+    runners = service.get("service_runners")
+    runner = (
+        str(runners[0] or "")
+        if isinstance(runners, list) and len(runners) == 1
+        else ""
+    )
+    runner_template = str(
+        (config_map.get(runner) or {}).get("template") or ""
+    )
+    port = service.get("port")
+    if (
+        not runner
+        or runner_template not in expected
+        or inferred_category != runner_template
+        or not isinstance(port, int)
+        or isinstance(port, bool)
+        or port <= 0
+    ):
+        return ""
+    return "single_service"
+
+
+def _has_safe_locked_service_topology(
+    services: dict | None,
+    deployable_categories: list[str],
+    config_map: dict[str, dict],
+) -> bool:
+    """Return whether persisted services safely justify one locked repo."""
+    return bool(_locked_service_topology_kind(
+        services,
+        deployable_categories,
+        config_map,
+    ))
+
+
 def _fast_reject_check(
     agent_plans: dict[str, dict],
     consensus: dict,
@@ -25880,23 +26656,25 @@ def _fast_reject_check(
     issues: list[str] = []
     repos = consensus.get("repos", [])
 
-    # Structural check: each deployable template category normally has
-    # its own repo. A locked historical monorepo is equivalent only when
-    # services.json proves category-specific runner and port isolation.
+    # Structural check: each deployable template category normally has its
+    # own repo. A locked historical repo is also valid when services.json
+    # proves either a single real deployment or category-specific isolation.
+    # Validate against the full current team, not only plans that survived
+    # LLM parsing/retries. Otherwise a dropped service-runner plan erases its
+    # category and lets a remaining collaborator bypass locked topology.
     _templates = {
-        (config_map.get(aid) or {}).get("template", "")
-        for aid in agent_plans.keys()
+        (config or {}).get("template", "")
+        for config in config_map.values()
     }
     _deployable_cats = sorted(_templates & _DEPLOYABLE_TEMPLATES)
-    _safe_monorepo = (
-        allow_locked_monorepo
-        and len(repos) == 1
-        and _has_independent_service_runners(
+    _locked_topology = ""
+    if allow_locked_monorepo and len(repos) == 1:
+        _locked_topology = _locked_service_topology_kind(
             services,
             _deployable_cats,
             config_map,
         )
-    )
+    _safe_monorepo = bool(_locked_topology)
     if (
         len(_deployable_cats) >= 2
         and len(repos) < len(_deployable_cats)
@@ -25918,6 +26696,162 @@ def _fast_reject_check(
             agent_repos.setdefault(aid, set()).add(repo.get("name", ""))
 
     all_repo_names = {r.get("name", "") for r in repos if r.get("name")}
+
+    # A single persisted service permits cross-specialty collaboration, not
+    # creation of a hidden second runtime. Static data and documentation are
+    # safe collaboration artifacts; code explicitly shaped like another
+    # deployable category is rejected for replanning.
+    if _locked_topology == "single_service":
+        service_map = services.get("services", {})
+        service_name, service = next(iter(service_map.items()))
+        service_name = str(service_name)
+        service_category = _infer_repo_category({
+            "name": service_name,
+            "framework": service.get("framework", ""),
+            "type": service.get("type", ""),
+        })
+        locked_runners = {
+            str(runner)
+            for runner in (service.get("service_runners") or [])
+        }
+        static_suffixes = {
+            ".csv", ".json", ".md", ".png", ".svg", ".txt",
+            ".webp",
+        }
+        runtime_manifests = {
+            "dockerfile", "package.json", "package-lock.json",
+            "procfile", "pyproject.toml", "tsconfig.json",
+        }
+        sole_repo_name = str((repos[0] or {}).get("name") or "")
+        for aid, plan in agent_plans.items():
+            agent_template = str(
+                (config_map.get(aid) or {}).get("template") or ""
+            )
+            for subtask in plan.get("subtasks", []):
+                if not isinstance(subtask, dict):
+                    continue
+                target_service = str(
+                    subtask.get("target_service") or ""
+                )
+                deployment_effect = str(
+                    subtask.get("deployment_effect") or ""
+                )
+                if (
+                    target_service != service_name
+                    or deployment_effect not in {
+                        "none", "modify_existing",
+                    }
+                ):
+                    role = config_map.get(aid, {}).get("role", aid)
+                    issues.append(
+                        f"{role} ({aid}) 的 locked single-service 子任务"
+                        f"缺少合法部署声明：target_service 必须是 "
+                        f"{service_name}，deployment_effect 只能是 none "
+                        "或 modify_existing；禁止 add_service"
+                    )
+                    continue
+                for filepath in subtask.get("files", []):
+                    if not isinstance(filepath, str):
+                        continue
+                    is_absolute = filepath.startswith("/")
+                    normalized = filepath.strip("/")
+                    parts = normalized.split("/")
+                    invalid_path = any(
+                        part in ("", ".", "..") for part in parts
+                    ) or is_absolute
+                    raw_basename = os.path.basename(normalized).lower()
+                    raw_suffix = os.path.splitext(normalized.lower())[1]
+                    raw_runtime_manifest = (
+                        raw_basename in runtime_manifests
+                        or raw_basename.startswith("requirements")
+                        or raw_basename.startswith("docker-compose.")
+                        or raw_basename.endswith(".lock")
+                    )
+                    is_startup_manifest = (
+                        raw_basename in {
+                            "startup.json", "startup_manifest.json",
+                        }
+                        or (
+                            raw_basename.startswith("startup_")
+                            and raw_basename.endswith(".json")
+                        )
+                    )
+                    if is_startup_manifest:
+                        expected_startup_path = (
+                            f"shared/startup_{aid}.json"
+                        )
+                        if (
+                            aid not in locked_runners
+                            or invalid_path
+                            or normalized != expected_startup_path
+                        ):
+                            role = config_map.get(aid, {}).get("role", aid)
+                            issues.append(
+                                f"{role} ({aid}) 无权规划启动清单 "
+                                f"{filepath}；只有 service_runner 可写 "
+                                f"{expected_startup_path}"
+                            )
+                        continue
+                    if normalized == "shared/services.json":
+                        role = config_map.get(aid, {}).get("role", aid)
+                        issues.append(
+                            f"{role} ({aid}) 试图修改锁定的权威端口契约 "
+                            "shared/services.json；该文件在执行阶段不可变"
+                        )
+                        continue
+                    if (
+                        not invalid_path
+                        and parts[0] == "shared"
+                        and deployment_effect == "none"
+                        and raw_suffix in static_suffixes
+                        and not raw_runtime_manifest
+                    ):
+                        continue
+                    repo_position = (
+                        0
+                        if parts and parts[0] == sole_repo_name
+                        else -1
+                    )
+                    service_position = (
+                        parts.index(service_name)
+                        if service_name in parts
+                        else -1
+                    )
+                    if sole_repo_name == service_name:
+                        roots_in_order = repo_position >= 0
+                        artifact_position = repo_position
+                    else:
+                        roots_in_order = (
+                            repo_position >= 0
+                            and service_position > repo_position
+                        )
+                        artifact_position = service_position
+                    if invalid_path or not roots_in_order:
+                        role = config_map.get(aid, {}).get("role", aid)
+                        issues.append(
+                            f"{role} ({aid}) 在已锁定单服务中规划了"
+                            f"新增独立部署代码 {filepath}；文件必须位于"
+                            f"现有 {sole_repo_name or service_name} 仓库的 "
+                            f"{service_name} 服务内"
+                        )
+                        continue
+                    normalized = "/".join(parts[artifact_position + 1:])
+                    suffix = raw_suffix
+                    is_runtime_manifest = raw_runtime_manifest
+                    is_static_artifact = (
+                        suffix in static_suffixes
+                        and not is_runtime_manifest
+                    )
+                    if agent_template == service_category:
+                        continue
+                    if is_static_artifact:
+                        continue
+                    role = config_map.get(aid, {}).get("role", aid)
+                    issues.append(
+                        f"{role} ({aid}) 在已锁定单服务中规划了"
+                        f"新增独立部署代码 {filepath}；只能协作现有 "
+                        f"{service_name} 服务的静态数据或文档"
+                    )
 
     def _file_belongs_to(filepath: str, repo_names: set[str]) -> bool:
         """Check if filepath belongs to any of the given repos."""

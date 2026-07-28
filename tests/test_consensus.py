@@ -284,6 +284,8 @@ class TestRunConsensus:
                             "description": "实现单代理需求",
                             "parent_requirements": ["req-frontend"],
                             "files": ["src/App.tsx"],
+                            "target_service": "frontend",
+                            "deployment_effect": "modify_existing",
                         }],
                         "estimated_files": ["src/App.tsx"],
                     },
@@ -355,7 +357,9 @@ class TestRunConsensus:
                         input={
                             "subtasks": [{"id": "sub-1", "description": "setup",
                                           "parent_requirements": ["req-frontend"],
-                                          "files": ["src/App.tsx"]}],
+                                          "files": ["src/App.tsx"],
+                                          "target_service": "frontend",
+                                          "deployment_effect": "modify_existing"}],
                             "estimated_files": ["src/App.tsx"],
                         },
                     )
@@ -459,6 +463,8 @@ class TestRunConsensus:
                                 "description": "增量修改",
                                 "parent_requirements": ["req-frontend"],
                                 "files": ["src/App.tsx"],
+                                "target_service": "frontend",
+                                "deployment_effect": "modify_existing",
                             }],
                             "estimated_files": ["src/App.tsx"],
                         },
@@ -545,9 +551,11 @@ class TestRunConsensus:
             "shared_env": {},
         }
         plan_calls = 0
+        prompts: list[str] = []
 
         async def mock_create(**kwargs):
             nonlocal plan_calls
+            prompts.append(str(kwargs.get("messages", [])))
             tool_names = {
                 tool.get("name", "")
                 for tool in kwargs.get("tools", [])
@@ -565,6 +573,8 @@ class TestRunConsensus:
                             "description": "实现当前服务",
                             "parent_requirements": ["req-frontend"],
                             "files": ["main/src/app.py"],
+                            "target_service": "frontend",
+                            "deployment_effect": "modify_existing",
                         }],
                         "estimated_files": ["main/src/app.py"],
                     },
@@ -603,6 +613,434 @@ class TestRunConsensus:
 
         assert [repo["name"] for repo in spec["repos"]] == ["main"]
         assert plan_calls == 2
+        assert any("已锁定的单仓库多服务约束" in p for p in prompts)
+        assert all("必须拆成 ≥2 个不同仓库" not in p for p in prompts)
+
+    def test_locked_single_service_memory_guides_manager_and_r45(
+        self,
+        orch,
+    ):
+        """Persisted one-service topology remains one collaborative repo."""
+        config_map = {
+            "agent-fe": {
+                "agent_id": "agent-fe",
+                "role": "前端工程师",
+                "template": "code-frontend",
+                "system_prompt": "你是前端工程师",
+            },
+            "agent-be": {
+                "agent_id": "agent-be",
+                "role": "后端工程师",
+                "template": "code-backend",
+                "system_prompt": "你是后端工程师",
+            },
+        }
+        memory = {
+            "project_spec": {
+                "repos": [{
+                    "name": "frontend",
+                    "framework": "",
+                    "port": 3000,
+                }],
+                "api_contracts": [],
+                "shared_env": {},
+            },
+            "services": {
+                "services": {
+                    "frontend": {
+                        "framework": "code-frontend",
+                        "port": 5173,
+                    },
+                },
+                "api_contracts": [],
+            },
+            "contracts": [],
+        }
+        proposed = {
+            "repos": [
+                {"name": "frontend", "framework": "React + Vite"},
+                {"name": "backend", "framework": "FastAPI"},
+            ],
+            "api_contracts": [],
+            "shared_env": {},
+        }
+        plan_calls = 0
+        prompts: list[str] = []
+
+        async def mock_create(**kwargs):
+            nonlocal plan_calls
+            prompts.append(str(kwargs.get("messages", [])))
+            tool_names = {
+                tool.get("name", "")
+                for tool in kwargs.get("tools", [])
+                if isinstance(tool, dict)
+            }
+            if "submit_plan" in tool_names:
+                plan_calls += 1
+                return SimpleNamespace(content=[SimpleNamespace(
+                    type="tool_use",
+                    name="submit_plan",
+                    id=f"single-plan-{plan_calls}",
+                    input={
+                        "subtasks": [{
+                            "id": "sub-1",
+                            "description": "协作维护同一部署产物",
+                            "parent_requirements": ["req-frontend"],
+                            "files": ["frontend/public/api/beans.json"],
+                            "target_service": "frontend",
+                            "deployment_effect": "modify_existing",
+                        }],
+                        "estimated_files": [
+                            "frontend/public/api/beans.json",
+                        ],
+                    },
+                )])
+            if "submit_consensus" in tool_names:
+                return self._make_tool_response({
+                    "has_conflicts": False,
+                    "consensus": proposed,
+                })
+            prompt = kwargs.get("messages", [{}])[-1].get("content", "")
+            if "检查 2 类致命问题" in str(prompt):
+                return self._make_response('{"pass": true}')
+            return self._make_response("同意保留当前架构")
+
+        with (
+            patch(
+                "orchestration._consensus_memory.load_consensus_decisions",
+                return_value=memory,
+            ),
+            patch(
+                "orchestration._consensus_memory.save_consensus_decisions",
+                return_value=True,
+            ),
+            patch("anthropic.AsyncAnthropic") as mock_client,
+        ):
+            instance = mock_client.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+            spec, _plans = asyncio.get_event_loop().run_until_complete(
+                orch._run_consensus(
+                    _work_nodes_2agents(),
+                    config_map,
+                    _LLM_CONFIG,
+                ),
+            )
+
+        assert [repo["name"] for repo in spec["repos"]] == ["frontend"]
+        assert plan_calls == 2
+        assert any("已锁定的单仓库单服务约束" in p for p in prompts)
+        assert all("必须拆成 ≥2 个不同仓库" not in p for p in prompts)
+
+    def test_locked_architecture_hard_stops_when_agent_plan_drops(
+        self,
+        orch,
+    ):
+        """A missing R4 plan cannot fall back to raw requirement nodes."""
+        config_map = {
+            "agent-fe": {
+                "agent_id": "agent-fe",
+                "role": "前端工程师",
+                "template": "code-frontend",
+                "system_prompt": "你是前端工程师",
+            },
+            "agent-be": {
+                "agent_id": "agent-be",
+                "role": "后端工程师",
+                "template": "code-backend",
+                "system_prompt": "你是后端工程师",
+            },
+        }
+        memory = {
+            "project_spec": {
+                "repos": [{"name": "frontend", "port": 3000}],
+                "api_contracts": [],
+                "shared_env": {},
+            },
+            "services": {
+                "services": {
+                    "frontend": {
+                        "framework": "code-frontend",
+                        "port": 5173,
+                    },
+                },
+                "api_contracts": [],
+            },
+            "contracts": [],
+        }
+        proposed = {
+            "repos": [
+                {"name": "frontend", "framework": "React + Vite"},
+                {"name": "backend", "framework": "FastAPI"},
+            ],
+            "api_contracts": [],
+            "shared_env": {},
+        }
+
+        async def mock_create(**kwargs):
+            tool_names = {
+                tool.get("name", "")
+                for tool in kwargs.get("tools", [])
+                if isinstance(tool, dict)
+            }
+            if "submit_plan" in tool_names:
+                system = str(kwargs.get("system") or "")
+                if "后端工程师" in system:
+                    return self._make_response("未提交结构化计划")
+                return SimpleNamespace(content=[SimpleNamespace(
+                    type="tool_use",
+                    name="submit_plan",
+                    id="frontend-plan",
+                    input={
+                        "subtasks": [{
+                            "id": "sub-1",
+                            "description": "维护前端服务",
+                            "parent_requirements": ["req-frontend"],
+                            "files": ["frontend/src/App.tsx"],
+                            "target_service": "frontend",
+                            "deployment_effect": "modify_existing",
+                        }],
+                        "estimated_files": ["frontend/src/App.tsx"],
+                    },
+                )])
+            if "submit_consensus" in tool_names:
+                return self._make_tool_response({
+                    "has_conflicts": False,
+                    "consensus": proposed,
+                })
+            return self._make_response("同意保留当前架构")
+
+        with (
+            patch(
+                "orchestration._consensus_memory.load_consensus_decisions",
+                return_value=memory,
+            ),
+            patch("anthropic.AsyncAnthropic") as mock_client,
+        ):
+            instance = mock_client.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+            with pytest.raises(
+                RuntimeError,
+                match=(
+                    "missing required structured plans for agents: "
+                    "agent-be"
+                ),
+            ):
+                asyncio.get_event_loop().run_until_complete(
+                    orch._run_consensus(
+                        _work_nodes_2agents(),
+                        config_map,
+                        _LLM_CONFIG,
+                    ),
+                )
+
+        assert "_locked_services_snapshot" in orch.config
+
+    def test_locked_architecture_requires_authoritative_services(self, orch):
+        """Locked memory cannot silently disable its runtime snapshot."""
+        config_map = {
+            "agent-fe": {
+                "agent_id": "agent-fe",
+                "role": "前端工程师",
+                "template": "code-frontend",
+                "system_prompt": "你是前端工程师",
+            },
+        }
+        memory = {
+            "project_spec": {
+                "repos": [{"name": "frontend", "port": 5173}],
+                "api_contracts": [],
+                "shared_env": {},
+            },
+            "services": {},
+            "contracts": [],
+        }
+
+        async def mock_create(**kwargs):
+            tool_names = {
+                tool.get("name", "")
+                for tool in kwargs.get("tools", [])
+                if isinstance(tool, dict)
+            }
+            if "submit_plan" in tool_names:
+                return SimpleNamespace(content=[SimpleNamespace(
+                    type="tool_use",
+                    name="submit_plan",
+                    id="frontend-plan",
+                    input={
+                        "subtasks": [{
+                            "id": "sub-1",
+                            "description": "维护前端服务",
+                            "parent_requirements": ["req-frontend"],
+                            "files": ["frontend/src/App.tsx"],
+                            "target_service": "frontend",
+                            "deployment_effect": "modify_existing",
+                        }],
+                        "estimated_files": ["frontend/src/App.tsx"],
+                    },
+                )])
+            if "submit_consensus" in tool_names:
+                return self._make_tool_response({
+                    "has_conflicts": False,
+                    "consensus": memory["project_spec"],
+                })
+            return self._make_response("同意")
+
+        with (
+            patch(
+                "orchestration._consensus_memory.load_consensus_decisions",
+                return_value=memory,
+            ),
+            patch("anthropic.AsyncAnthropic") as mock_client,
+        ):
+            instance = mock_client.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+            with pytest.raises(
+                RuntimeError,
+                match="missing authoritative services",
+            ):
+                asyncio.get_event_loop().run_until_complete(
+                    orch._run_consensus(
+                        [_work_nodes_2agents()[0]],
+                        config_map,
+                        _LLM_CONFIG,
+                    ),
+                )
+
+    def test_invalid_locked_service_topology_hard_stops(self, orch):
+        """A corrupt authoritative topology cannot be planned around."""
+        config_map = {
+            "agent-fe": {
+                "agent_id": "agent-fe",
+                "role": "前端工程师",
+                "template": "code-frontend",
+                "system_prompt": "你是前端工程师",
+            },
+            "agent-be": {
+                "agent_id": "agent-be",
+                "role": "后端工程师",
+                "template": "code-backend",
+                "system_prompt": "你是后端工程师",
+            },
+        }
+        memory = {
+            "project_spec": {
+                "repos": [{"name": "frontend", "port": 3000}],
+                "api_contracts": [],
+            },
+            "services": {
+                "services": {
+                    "frontend": {
+                        "framework": "code-frontend",
+                        "port": 5173,
+                    },
+                    "worker": {
+                        "framework": "custom-runtime",
+                        "port": 9000,
+                    },
+                },
+            },
+            "contracts": [],
+        }
+
+        async def mock_create(**_kwargs):
+            return self._make_response("同意保留历史架构")
+
+        with (
+            patch(
+                "orchestration._consensus_memory.load_consensus_decisions",
+                return_value=memory,
+            ),
+            patch("anthropic.AsyncAnthropic") as mock_client,
+        ):
+            instance = mock_client.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+            with pytest.raises(
+                RuntimeError,
+                match="Locked single-repo service topology is invalid",
+            ):
+                asyncio.get_event_loop().run_until_complete(
+                    orch._run_consensus(
+                        _work_nodes_2agents(),
+                        config_map,
+                        _LLM_CONFIG,
+                    ),
+                )
+
+    def test_persistent_authoritative_r45_issue_hard_stops(self, orch):
+        """Three rejected plans must not fall through to execution."""
+        config_map = _config_map_2agents()
+        proposed = {
+            "repos": [
+                {"name": "frontend", "framework": "React + Vite"},
+                {"name": "backend", "framework": "FastAPI"},
+            ],
+            "api_contracts": [],
+            "shared_env": {},
+        }
+        plan_calls = 0
+
+        async def mock_create(**kwargs):
+            nonlocal plan_calls
+            tool_names = {
+                tool.get("name", "")
+                for tool in kwargs.get("tools", [])
+                if isinstance(tool, dict)
+            }
+            if "submit_plan" in tool_names:
+                plan_calls += 1
+                return SimpleNamespace(content=[SimpleNamespace(
+                    type="tool_use",
+                    name="submit_plan",
+                    id=f"rejected-plan-{plan_calls}",
+                    input={
+                        "subtasks": [{
+                            "id": "sub-1",
+                            "description": "仍然不合法",
+                            "parent_requirements": ["req-frontend"],
+                            "files": ["frontend/src/App.tsx"],
+                            "target_service": "frontend",
+                            "deployment_effect": "modify_existing",
+                        }],
+                        "estimated_files": ["frontend/src/App.tsx"],
+                    },
+                )])
+            if "submit_consensus" in tool_names:
+                return self._make_tool_response({
+                    "has_conflicts": False,
+                    "consensus": proposed,
+                })
+            prompt = kwargs.get("messages", [{}])[-1].get("content", "")
+            if "检查 2 类致命问题" in str(prompt):
+                return self._make_response('{"pass": true}')
+            return self._make_response("同意")
+
+        with (
+            patch("anthropic.AsyncAnthropic") as mock_client,
+            patch(
+                "orchestration.container_orchestrator._fast_reject_check",
+                return_value=["authoritative boundary violation"],
+            ),
+        ):
+            instance = mock_client.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+            with pytest.raises(
+                RuntimeError,
+                match="R4.5 authoritative plan validation failed",
+            ):
+                asyncio.get_event_loop().run_until_complete(
+                    orch._run_consensus(
+                        _work_nodes_2agents(),
+                        config_map,
+                        _LLM_CONFIG,
+                    ),
+                )
+
+        assert plan_calls == 6
 
     def test_fix_round_locked_monorepo_does_not_trigger_r45_replanning(
         self,
@@ -666,9 +1104,11 @@ class TestRunConsensus:
             "shared_env": {},
         }
         plan_calls = 0
+        prompts: list[str] = []
 
         async def mock_create(**kwargs):
             nonlocal plan_calls
+            prompts.append(str(kwargs.get("messages", [])))
             tool_names = {
                 tool.get("name", "")
                 for tool in kwargs.get("tools", [])
@@ -686,6 +1126,8 @@ class TestRunConsensus:
                             "description": "修复当前服务",
                             "parent_requirements": ["req-frontend"],
                             "files": ["main/src/app.py"],
+                            "target_service": "frontend",
+                            "deployment_effect": "modify_existing",
                         }],
                         "estimated_files": ["main/src/app.py"],
                     },
@@ -715,6 +1157,8 @@ class TestRunConsensus:
 
         assert [repo["name"] for repo in spec["repos"]] == ["main"]
         assert plan_calls == 2
+        assert any("已锁定的单仓库多服务约束" in p for p in prompts)
+        assert all("必须拆成 ≥2 个不同仓库" not in p for p in prompts)
 
     def test_conflict_flow(self, orch):
         """Round 1 + Round 2 (conflict) + Round 3 + Round 4 (plans) → consensus."""
@@ -751,7 +1195,9 @@ class TestRunConsensus:
                     input={
                         "subtasks": [{"id": "sub-1", "description": "task",
                                       "parent_requirements": ["req-1"],
-                                      "files": ["src/app.js"]}],
+                                      "files": ["src/app.js"],
+                                      "target_service": "app",
+                                      "deployment_effect": "modify_existing"}],
                         "estimated_files": ["src/app.js"],
                     },
                 )

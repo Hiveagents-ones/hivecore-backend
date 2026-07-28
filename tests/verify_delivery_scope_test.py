@@ -36,11 +36,15 @@ def test_shared_repo_only_assigns_verify_to_scaffold_agent():
 
 
 def test_verify_prompt_is_repo_scoped_and_uses_service_manager():
-    prompt = _build_verify_delivery_description(["frontend"])
+    prompt = _build_verify_delivery_description(
+        ["frontend"], "frontend-a",
+    )
 
     assert "你是以下仓库的唯一交付验证者：frontend" in prompt
     assert "禁止创建、修改或启动其他仓库" in prompt
     assert "svc-start" in prompt
+    assert "startup_frontend-a.json" in prompt
+    assert "禁止写 `startup_manifest.json`" in prompt
     assert "fuser -k" not in prompt
     assert "nohup" not in prompt
 
