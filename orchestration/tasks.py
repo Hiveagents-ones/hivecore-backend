@@ -3299,24 +3299,25 @@ def _reset_requirements_for_round(project, requirement_model, round_model):
         `int`:
             Number of requirement rows re-activated.
     """
+    from execution.requirement_scope import requirement_scope_statuses
+
     is_continuation = round_model.objects.filter(
-        project=project, status="completed",
+        project=project,
+        status="completed",
     ).exists()
-    statuses = ["failed"] if is_continuation else ["passed", "failed"]
+    scope_statuses = requirement_scope_statuses(
+        project,
+        requirement_model,
+        round_model,
+    )
     rows = requirement_model.objects.filter(
         conversation_id=project.main_conversation_id,
     )
-    reset = rows.filter(status__in=statuses).update(status="active")
+    reset = rows.filter(status__in=scope_statuses).exclude(
+        status="active",
+    ).update(status="active")
 
-    # Empty-work-set guard: an iteration that only edits an
-    # already-delivered feature may create no new requirement row and
-    # leave nothing failed, which would hand the container an empty
-    # backlog. Fall back to the legacy full reset rather than burn a
-    # round on nothing.
-    if is_continuation and not rows.filter(status="active").exists():
-        reset = rows.filter(status__in=["passed", "failed"]).update(
-            status="active",
-        )
+    if is_continuation and "passed" in scope_statuses:
         logger.warning(
             "[requirements] continuation work set was empty for project "
             "%s — fell back to full reset (%d rows)", project.id, reset,
@@ -3324,7 +3325,11 @@ def _reset_requirements_for_round(project, requirement_model, round_model):
     else:
         logger.info(
             "[requirements] reset scope=%s (continuation=%s) for project "
-            "%s — %d rows", statuses, is_continuation, project.id, reset,
+            "%s — %d rows",
+            scope_statuses,
+            is_continuation,
+            project.id,
+            reset,
         )
     return reset
 

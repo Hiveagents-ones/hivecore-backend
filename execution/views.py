@@ -858,6 +858,54 @@ class ProjectExecuteView(APIView):
 
     permission_classes = [IsAuthenticatedOrAPIKey]
 
+    @staticmethod
+    def _structured_requirement_text(project, fallback: str) -> str:
+        """Build execution scope from the rows the worker will activate.
+
+        The browser conversation contains every historical iteration, often
+        including mutually exclusive copy changes.  Once extraction has
+        produced structured requirements, the rows selected by the shared
+        first-round/continuation policy and their
+        delivery standards are the authoritative scope.  The submitted text
+        remains a fallback for conversations without extracted requirements.
+        """
+        if not project.main_conversation_id:
+            return fallback
+
+        from api.models import Requirement
+        from execution.requirement_scope import requirements_for_round
+
+        requirements = list(
+            requirements_for_round(project, Requirement, ExecutionRound)
+            .select_for_update()
+            .prefetch_related("delivery_standards")
+            .order_by("created_at", "id")
+        )
+        if not requirements:
+            return fallback
+
+        type_labels = {
+            Requirement.RequirementType.CONSTRAINT: "约束",
+            Requirement.RequirementType.PREFERENCE: "偏好",
+            Requirement.RequirementType.DELIVERY_STANDARD: "交付标准",
+        }
+        lines = ["当前待执行的结构化需求："]
+        for index, requirement in enumerate(requirements, start=1):
+            type_label = type_labels.get(requirement.type)
+            if type_label:
+                lines.append(f"[{type_label}] {requirement.content}")
+            else:
+                lines.append(f"{index}. {requirement.content}")
+            if requirement.role:
+                lines.append(f"   负责人领域：{requirement.role}")
+            standards = list(requirement.delivery_standards.all())
+            if standards:
+                lines.append("   验收标准：")
+                lines.extend(
+                    f"   - {standard.content}" for standard in standards
+                )
+        return "\n".join(lines)
+
     def post(self, request, project_id):
         from api.models import Project
 
@@ -940,17 +988,22 @@ class ProjectExecuteView(APIView):
         # Persist the round, its progress, and the lifecycle pointer as one
         # unit before any worker can observe or start the new execution.
         with transaction.atomic():
+            requirement_text = self._structured_requirement_text(
+                project,
+                data['requirement'],
+            )
             execution_round = ExecutionRound.objects.create(
                 tenant=tenant,
                 project=project,
                 round_number=next_round_number,
-                requirement_text=data['requirement'],
+                requirement_text=requirement_text,
                 options={
                     'max_rounds': data['max_rounds'],
                     'parallel': data['parallel'],
                     'pr_mode': data['pr_mode'],
                     'skip_validation': data['skip_validation'],
                     'edit_mode': data['edit_mode'],
+                    'submitted_requirement': data['requirement'],
                 },
                 status='pending',
             )

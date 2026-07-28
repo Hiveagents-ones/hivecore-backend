@@ -9,6 +9,7 @@ import logging
 import time
 
 from celery import shared_task
+from django.db import transaction
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,7 @@ def _run_async_in_celery(coro):
         loop.close()
 
 
+@transaction.atomic
 def _save_single_requirement(conversation, req_data):
     """Save or update a single requirement to DB and return its serialised form.
 
@@ -78,7 +80,10 @@ def _save_single_requirement(conversation, req_data):
             if not req_id:
                 return None
             try:
-                requirement = Requirement.objects.get(id=req_id, conversation=conversation)
+                requirement = Requirement.objects.select_for_update().get(
+                    id=req_id,
+                    conversation=conversation,
+                )
                 requirement.status = 'cancelled'
                 requirement.save(update_fields=['status'])
                 return {
@@ -103,9 +108,13 @@ def _save_single_requirement(conversation, req_data):
         # Handle update action
         if action == 'update' and req_id:
             try:
-                requirement = Requirement.objects.get(id=req_id, conversation=conversation)
+                requirement = Requirement.objects.select_for_update().get(
+                    id=req_id,
+                    conversation=conversation,
+                )
                 requirement.content = content
                 requirement.type = req_type
+                requirement.status = 'active'
                 requirement.role = role
                 requirement.technologies = technologies
                 requirement.is_implicit = is_implicit
@@ -120,7 +129,7 @@ def _save_single_requirement(conversation, req_data):
         # Handle create action (or fallback from invalid update)
         if action == 'create':
             # Dedup: if an active requirement with the same content exists, update it instead
-            existing = Requirement.objects.filter(
+            existing = Requirement.objects.select_for_update().filter(
                 conversation=conversation,
                 content=content,
                 status='active',
@@ -169,6 +178,7 @@ def _save_single_requirement(conversation, req_data):
             '_action': db_action,
         }
     except Exception:
+        transaction.set_rollback(True)
         logger.warning("[chat_task] Failed to save requirement: %s", (content or '')[:60], exc_info=True)
         return None
 

@@ -250,7 +250,8 @@ def test_confirm_team_reestimates_when_requirement_role_changes_with_same_id():
 
     project, conv, req1, req2 = _make_project_with_requirements()
     req1.role = "前端工程师"
-    req1.save(update_fields=["role"])
+    req1.status = "passed"
+    req1.save(update_fields=["role", "status"])
     req2.role = "UI设计师"
     req2.save(update_fields=["role"])
     _set_team_plan(project, [
@@ -274,6 +275,8 @@ def test_confirm_team_reestimates_when_requirement_role_changes_with_same_id():
     })
     assert saved is not None
     assert str(saved["id"]) == str(req1.id)
+    req1.refresh_from_db()
+    assert req1.status == "active"
 
     refreshed_plan = [
         {

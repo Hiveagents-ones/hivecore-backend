@@ -10,7 +10,7 @@ from django.db import connection
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from api.models import Project
+from api.models import Conversation, DeliveryStandard, Project, Requirement
 from api.views import ProjectViewSetExtended
 from execution.models import ExecutionRound, ScheduledRound
 from execution.scheduled_rounds import dispatch_scheduled_rounds
@@ -99,6 +99,187 @@ def test_execute_post_pins_continuation_before_enqueue_and_202():
     assert lifecycle.data["stage"] == "execute"
     assert lifecycle.data["round"]["id"] == new_round_id
     assert lifecycle.data["round"]["round_number"] == 2
+
+
+@pytest.mark.django_db
+def test_execute_uses_active_structured_requirements_not_chat_history():
+    """Contradictory historical messages must not become the round scope."""
+    tenant = _make_tenant("execute-structured-requirements")
+    user = get_user_model().objects.create(username="execute-structured")
+    conversation = Conversation.objects.create()
+    project = Project.objects.create(
+        tenant=tenant,
+        name="structured",
+        phase=Project.Phase.WORKING,
+        main_conversation=conversation,
+    )
+    ExecutionRound.objects.create(
+        tenant=tenant,
+        project=project,
+        round_number=1,
+        status="completed",
+    )
+    Requirement.objects.create(
+        conversation=conversation,
+        content="旧公告文案 A",
+        status=Requirement.RequirementStatus.PASSED,
+    )
+    active = Requirement.objects.create(
+        conversation=conversation,
+        content="今日豆单前端展示模块",
+        status=Requirement.RequirementStatus.ACTIVE,
+        role="前端开发",
+    )
+    DeliveryStandard.objects.create(
+        requirement=active,
+        content="页面显示唯一标记 P0P4-R15-0728",
+        order=0,
+    )
+
+    factory = APIRequestFactory()
+    raw = factory.post(
+        f"/api/v1/projects/{project.id}/execute/",
+        {
+            "requirement": "旧公告文案 A\n旧公告文案 B\n当前豆单需求",
+            "max_rounds": 1,
+        },
+        format="json",
+    )
+    raw.tenant = tenant
+    force_authenticate(raw, user=user)
+    celery_task = mock.Mock(id="structured-task")
+
+    with mock.patch("redis.from_url") as redis_from_url, mock.patch(
+        _APPLY_ASYNC,
+        return_value=celery_task,
+    ), mock.patch.object(
+        ProjectExecuteView,
+        "_ensure_team_members",
+    ):
+        redis_from_url.return_value.ping.return_value = True
+        response = ProjectExecuteView.as_view()(raw, project_id=project.id)
+
+    assert response.status_code == 202
+    execution_round = ExecutionRound.objects.get(
+        id=response.data["execution_round_id"],
+    )
+    assert "今日豆单前端展示模块" in execution_round.requirement_text
+    assert "负责人领域：前端开发" in execution_round.requirement_text
+    assert "页面显示唯一标记 P0P4-R15-0728" in execution_round.requirement_text
+    assert "旧公告文案 A" not in execution_round.requirement_text
+    assert "旧公告文案 B" not in execution_round.requirement_text
+    assert execution_round.options["submitted_requirement"] == (
+        "旧公告文案 A\n旧公告文案 B\n当前豆单需求"
+    )
+
+
+@pytest.mark.django_db
+def test_execute_scope_matches_continuation_requirement_reset():
+    """The round snapshot must include failed work but exclude delivered work."""
+    tenant = _make_tenant("execute-continuation-scope")
+    user = get_user_model().objects.create(username="execute-continuation")
+    conversation = Conversation.objects.create()
+    project = Project.objects.create(
+        tenant=tenant,
+        name="continuation",
+        phase=Project.Phase.WORKING,
+        main_conversation=conversation,
+    )
+    ExecutionRound.objects.create(
+        tenant=tenant,
+        project=project,
+        round_number=1,
+        status="completed",
+    )
+    Requirement.objects.create(
+        conversation=conversation,
+        content="已交付的旧功能",
+        status=Requirement.RequirementStatus.PASSED,
+    )
+    Requirement.objects.create(
+        conversation=conversation,
+        content="上轮验收失败功能",
+        status=Requirement.RequirementStatus.FAILED,
+    )
+    Requirement.objects.create(
+        conversation=conversation,
+        content="本轮新需求",
+        status=Requirement.RequirementStatus.ACTIVE,
+    )
+
+    factory = APIRequestFactory()
+    raw = factory.post(
+        f"/api/v1/projects/{project.id}/execute/",
+        {"requirement": "含有历史的客户端文本", "max_rounds": 1},
+        format="json",
+    )
+    raw.tenant = tenant
+    force_authenticate(raw, user=user)
+
+    with mock.patch("redis.from_url") as redis_from_url, mock.patch(
+        _APPLY_ASYNC,
+        return_value=mock.Mock(id="continuation-task"),
+    ), mock.patch.object(ProjectExecuteView, "_ensure_team_members"):
+        redis_from_url.return_value.ping.return_value = True
+        response = ProjectExecuteView.as_view()(raw, project_id=project.id)
+
+    assert response.status_code == 202
+    execution_round = ExecutionRound.objects.get(
+        id=response.data["execution_round_id"],
+    )
+    assert "本轮新需求" in execution_round.requirement_text
+    assert "上轮验收失败功能" in execution_round.requirement_text
+    assert "已交付的旧功能" not in execution_round.requirement_text
+    assert "含有历史的客户端文本" not in execution_round.requirement_text
+
+
+@pytest.mark.django_db
+def test_execute_empty_continuation_scope_uses_structured_passed_rows():
+    """The reset fallback must never fall back to contradictory chat text."""
+    tenant = _make_tenant("execute-empty-continuation")
+    user = get_user_model().objects.create(username="execute-empty")
+    conversation = Conversation.objects.create()
+    project = Project.objects.create(
+        tenant=tenant,
+        name="empty-continuation",
+        phase=Project.Phase.WORKING,
+        main_conversation=conversation,
+    )
+    ExecutionRound.objects.create(
+        tenant=tenant,
+        project=project,
+        round_number=1,
+        status="completed",
+    )
+    Requirement.objects.create(
+        conversation=conversation,
+        content="已交付结构化需求",
+        status=Requirement.RequirementStatus.PASSED,
+        type=Requirement.RequirementType.CONSTRAINT,
+    )
+
+    factory = APIRequestFactory()
+    raw = factory.post(
+        f"/api/v1/projects/{project.id}/execute/",
+        {"requirement": "已作废历史聊天", "max_rounds": 1},
+        format="json",
+    )
+    raw.tenant = tenant
+    force_authenticate(raw, user=user)
+
+    with mock.patch("redis.from_url") as redis_from_url, mock.patch(
+        _APPLY_ASYNC,
+        return_value=mock.Mock(id="empty-task"),
+    ), mock.patch.object(ProjectExecuteView, "_ensure_team_members"):
+        redis_from_url.return_value.ping.return_value = True
+        response = ProjectExecuteView.as_view()(raw, project_id=project.id)
+
+    assert response.status_code == 202
+    execution_round = ExecutionRound.objects.get(
+        id=response.data["execution_round_id"],
+    )
+    assert "[约束] 已交付结构化需求" in execution_round.requirement_text
+    assert "已作废历史聊天" not in execution_round.requirement_text
 
 
 @pytest.mark.django_db(transaction=True)
