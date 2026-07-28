@@ -45,6 +45,9 @@ def test_verify_prompt_is_repo_scoped_and_uses_service_manager():
     assert "svc-start" in prompt
     assert "startup_frontend-a.json" in prompt
     assert "禁止写 `startup_manifest.json`" in prompt
+    assert "runner 工作区" in prompt
+    assert "/workspace" in prompt
+    assert "绝对路径" in prompt
     assert "fuser -k" not in prompt
     assert "nohup" not in prompt
 

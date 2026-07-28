@@ -11,6 +11,7 @@ Verifies the mechanism-layer contract:
   subtask's metadata.completion_gate, and only for code roles.
 """
 import http.server
+import json
 import shutil
 import socket
 import subprocess
@@ -20,6 +21,7 @@ import pytest
 
 from orchestration.agent_templates import (
     get_completion_gate,
+    get_plan_guidance,
     list_templates,
 )
 
@@ -88,6 +90,14 @@ def test_frontend_gate_has_domain_checks():
     gate = get_completion_gate("code-frontend")
     assert "MY_SERVICE_PORT" in gate
     assert "npm run build" in gate or "curl" in gate
+
+
+@pytest.mark.parametrize("template", ["code-backend", "code-frontend"])
+def test_code_plan_guidance_requires_runner_relative_startup_cwd(template):
+    guidance = get_plan_guidance(template)
+    assert "runner 工作区" in guidance
+    assert "/workspace" in guidance
+    assert "绝对路径" in guidance
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")
@@ -172,6 +182,137 @@ def test_frontend_gate_no_build_script_degrades(tmp_path):
     assert "no build script" in proc.stdout
     assert "WARNING" in proc.stdout
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")
+@pytest.mark.parametrize("template", ["code-backend", "code-frontend"])
+def test_code_gate_rejects_absolute_cwd_from_exact_agent_manifest(
+    tmp_path, template,
+):
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    (shared_dir / "startup_agent-1.json").write_text(
+        json.dumps({
+            "services": [{
+                "name": template,
+                "cwd": "/workspace",
+            }],
+        }),
+        encoding="utf-8",
+    )
+    port, srv = _serving_port()
+    try:
+        proc = _run_gate(
+            template,
+            tmp_path,
+            {
+                "AGENT_ID": "agent-1",
+                "HIVECORE_SHARED_DIR": str(shared_dir),
+                "MY_SERVICE_PORT": str(port),
+            },
+        )
+    finally:
+        srv.shutdown()
+
+    assert "cwd" in (proc.stdout + proc.stderr).lower()
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")
+@pytest.mark.parametrize("template", ["code-backend", "code-frontend"])
+def test_code_gate_accepts_dot_cwd_from_exact_agent_manifest(
+    tmp_path, template,
+):
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    (shared_dir / "startup_agent-1.json").write_text(
+        json.dumps({
+            "services": [{
+                "name": template,
+                "cwd": ".",
+            }],
+        }),
+        encoding="utf-8",
+    )
+    port, srv = _serving_port()
+    try:
+        proc = _run_gate(
+            template,
+            tmp_path,
+            {
+                "AGENT_ID": "agent-1",
+                "HIVECORE_SHARED_DIR": str(shared_dir),
+                "MY_SERVICE_PORT": str(port),
+            },
+        )
+    finally:
+        srv.shutdown()
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")
+@pytest.mark.parametrize("template", ["code-backend", "code-frontend"])
+def test_code_gate_defaults_missing_startup_cwd_to_dot(tmp_path, template):
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    (shared_dir / "startup_agent-1.json").write_text(
+        json.dumps({
+            "services": [{
+                "name": template,
+            }],
+        }),
+        encoding="utf-8",
+    )
+    port, srv = _serving_port()
+    try:
+        proc = _run_gate(
+            template,
+            tmp_path,
+            {
+                "AGENT_ID": "agent-1",
+                "HIVECORE_SHARED_DIR": str(shared_dir),
+                "MY_SERVICE_PORT": str(port),
+            },
+        )
+    finally:
+        srv.shutdown()
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash unavailable")
+@pytest.mark.parametrize("template", ["code-backend", "code-frontend"])
+@pytest.mark.parametrize("invalid_cwd", ["", "../sibling", "app/../backend"])
+def test_code_gate_rejects_empty_or_parent_startup_cwd(
+    tmp_path, template, invalid_cwd,
+):
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    (shared_dir / "startup_agent-1.json").write_text(
+        json.dumps({
+            "services": [{
+                "name": template,
+                "cwd": invalid_cwd,
+            }],
+        }),
+        encoding="utf-8",
+    )
+    port, srv = _serving_port()
+    try:
+        proc = _run_gate(
+            template,
+            tmp_path,
+            {
+                "AGENT_ID": "agent-1",
+                "HIVECORE_SHARED_DIR": str(shared_dir),
+                "MY_SERVICE_PORT": str(port),
+            },
+        )
+    finally:
+        srv.shutdown()
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
 
 
 def test_orchestrator_injection_present_in_source():

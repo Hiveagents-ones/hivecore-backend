@@ -2039,6 +2039,8 @@ def _build_verify_delivery_description(
         f"{agent_id}.json`，使用"
         " `{\"services\":[...]}` 结构，并为每个服务声明 name/type/slug/"
         "label/cwd/install/build/start/port/health。\n"
+        "每个 service 的 cwd 必须是相对 runner 工作区的非空路径；"
+        "禁止 /workspace 绝对路径和包含 `..` 的路径。\n"
         "禁止写 `startup_manifest.json` 或其他 Agent 的启动清单。\n"
         "3. 只在上述仓库中执行 manifest 声明的 install 和 build。\n"
         "4. 从 `/workspace/shared/services.json` 读取分配给你的 service"
@@ -2056,6 +2058,7 @@ def _build_verify_delivery_task(
     agent_id: str,
     work_tasks: list[dict],
     completed: set[str],
+    template: str = "",
 ) -> tuple[dict, set[str]]:
     """Build a verify task that cannot overtake unfinished agent work."""
     completed_keys = {str(item or "").lower() for item in completed}
@@ -2071,8 +2074,69 @@ def _build_verify_delivery_task(
             repo_names, agent_id,
         ),
         "status": "blocked" if dependencies else "pending",
+        "metadata": _completion_gate_metadata(template),
     }
     return task, dependencies
+
+
+def _completion_gate_metadata(template: str) -> dict[str, str]:
+    """Return task metadata for a template-declared completion gate."""
+    if not template:
+        return {}
+    from orchestration.agent_templates import get_completion_gate
+
+    gate = get_completion_gate(template)
+    return {"completion_gate": gate} if gate else {}
+
+
+def _build_fix_verify_delivery_task(
+    agent_id: str,
+    template: str,
+) -> dict:
+    """Build the fix-round verify task for one configured agent."""
+    return {
+        "task_id": f"{agent_id}/fix-verify-deliver",
+        "description": (
+            "修复完成后，执行以下验证和交付步骤：\n\n"
+            "## Step 1: 更新 startup manifest\n\n"
+            f"只更新 `/workspace/shared/startup_{agent_id}.json`"
+            "（格式：`{\"services\": [{\"name\",\"cwd\",\"install\","
+            "\"build\",\"start\",\"port\",\"health\"}]}`）。\n"
+            "每个 service 的 cwd 必须是相对 runner 工作区的非空路径；"
+            "禁止 /workspace 绝对路径和包含 `..` 的路径。\n\n"
+            "禁止写 `startup_manifest.json` 或其他 Agent 的"
+            "启动清单。\n\n"
+            "## Step 2: 重新构建并启动服务\n\n"
+            "执行 manifest 声明的 install + build（如果有），然后只用"
+            "服务管理命令启动：\n\n"
+            "```bash\n"
+            "svc-start <name> <port> <cwd> <start_cmd>\n"
+            "curl -sf --max-time 8 http://localhost:<port><health>\n"
+            "```\n"
+            "**验证通过后保持服务运行。**\n\n"
+            "## Step 2.5: 端点完整性检查\n\n"
+            "读取 `/workspace/shared/contracts/api_spec.json` "
+            "（如存在），对你实现的每个端点跑 curl。"
+            "返回 200/400/401 都算 OK，**404 或 connection "
+            "refused 必须修复再提交**。前端则 "
+            "`curl --max-time 8 http://localhost:<port>/` 验证 HTML 返回"
+            "含预期关键词。\n\n"
+            "## Step 2.6: 本轮改动波及面复核\n\n"
+            "所有被本轮修改影响的页面资源（图片实际加载 "
+            "naturalWidth>0、链接可达、数据完整）必须逐一"
+            "复核；上一轮验收已通过的功能不得被本轮改动"
+            "破坏，发现回归立即修复后再交付。\n\n"
+            "## Step 3: 提交并推送代码\n\n"
+            "```bash\n"
+            "git add -A && git commit -m 'fix: 修复验收问题'\n"
+            "git pull --no-rebase origin main\n"
+            "git push origin main\n"
+            "```\n"
+            "push 失败则 pull 后重试，最多 3 次。"
+        ),
+        "status": "pending",
+        "metadata": _completion_gate_metadata(template),
+    }
 
 
 def _inject_integration_verify_subtask(
@@ -2818,6 +2882,34 @@ def _is_frontend_service(name: str, framework: str) -> bool:
     return False
 
 
+def _is_authoritative_frontend_service(
+    name: str,
+    framework: str,
+) -> bool:
+    """Conservatively classify frontend declarations for self-proxy checks.
+
+    Framework metadata is an explicit service-type signal, while names are
+    accepted only at token boundaries.  This intentionally avoids reusing the
+    broader substring name heuristic in ``_is_frontend_service``: short tokens
+    such as ``ui`` also occur inside backend names like ``build-api``.
+    """
+    framework_tokens = set(
+        re.findall(r"[a-z0-9]+", (framework or "").lower()),
+    )
+    if framework_tokens & (
+        set(_FRONTEND_FRAMEWORK_TOKENS) | {"frontend"}
+    ):
+        return True
+
+    name_tokens = re.findall(r"[a-z0-9]+", (name or "").lower())
+    if set(name_tokens) & {"frontend", "web", "client", "ui"}:
+        return True
+    return any(
+        name_tokens[index:index + 2] == ["front", "end"]
+        for index in range(len(name_tokens) - 1)
+    )
+
+
 def _collect_declared_backend_ports(
     shared_dir: str | None,
     delivery_dir: str | None,
@@ -2922,6 +3014,61 @@ def _collect_declared_backend_ports(
     return ports
 
 
+def _collect_declared_frontend_ports(
+    shared_dir: str | None,
+    consensus: dict | None,
+) -> set[int]:
+    """Collect frontend ports declared by consensus or services.json.
+
+    Unlike backend-port collection, startup manifests are intentionally
+    excluded: this set only identifies a proxy target that loops back to an
+    authoritative frontend service declaration.  An unknown target remains
+    outside the no-backend port-contract check.
+    """
+    ports: set[int] = set()
+
+    def _add(name: str, framework: str, port: object) -> None:
+        if (
+            not isinstance(port, bool)
+            and isinstance(port, int)
+            and port > 0
+            and _is_authoritative_frontend_service(name, framework)
+        ):
+            ports.add(port)
+
+    for repo in (consensus or {}).get("repos", []) or []:
+        if isinstance(repo, dict):
+            _add(
+                repo.get("name", ""),
+                repo.get("framework", ""),
+                repo.get("port", 0),
+            )
+
+    if shared_dir:
+        svc_path = os.path.join(shared_dir, "services.json")
+        if os.path.isfile(svc_path):
+            try:
+                with open(svc_path, encoding="utf-8") as f:
+                    svc_data = json.load(f)
+                services = (
+                    svc_data.get("services", {})
+                    if isinstance(svc_data, dict)
+                    else {}
+                )
+                if isinstance(services, dict):
+                    for name, meta in services.items():
+                        if isinstance(meta, dict):
+                            _add(
+                                name,
+                                meta.get("framework", ""),
+                                meta.get("port", 0),
+                            )
+            except (OSError, ValueError):
+                pass
+
+    return ports
+
+
 def _realpath_within(root: str, candidate: str) -> bool:
     """Return whether candidate resolves inside root, including symlinks."""
     try:
@@ -3002,9 +3149,9 @@ def _check_port_contract(
     Parses (via regex, without executing JS) every ``vite.config.*``
     and CRA-style ``package.json`` proxy under ``delivery_dir``, and
     flags any proxy target port that is not in the declared backend
-    port set.  Pure frontend / documentation projects (no declared
-    backend port) and projects with no proxy configuration are skipped
-    with zero output.
+    port set.  When no backend is declared, a target matching a declared
+    frontend port is flagged as a self-proxy; unknown external ports and
+    projects with no proxy configuration are still skipped.
 
     Args:
         shared_dir (`str | None`):
@@ -3021,7 +3168,8 @@ def _check_port_contract(
             (matched source line), ``proxy_port``, ``expected_ports``,
             ``expected_port`` (single port when unambiguous, else
             ``None``), and ``message`` (one-line fix instruction).
-            Empty when consistent, no backend declared, or no proxy.
+            Empty when consistent, no proxy, or no-backend proxy target
+            does not match a declared frontend port.
     """
     if not delivery_dir or not os.path.isdir(delivery_dir):
         return []
@@ -3029,8 +3177,10 @@ def _check_port_contract(
     backend_ports = _collect_declared_backend_ports(
         shared_dir, delivery_dir, consensus,
     )
-    if not backend_ports:
-        # Pure frontend / doc project — nothing to validate against.
+    frontend_ports = _collect_declared_frontend_ports(
+        shared_dir, consensus,
+    )
+    if not backend_ports and not frontend_ports:
         return []
 
     sorted_ports = sorted(backend_ports)
@@ -3075,6 +3225,8 @@ def _check_port_contract(
                         continue
                     if proxy_port in backend_ports:
                         continue
+                    if not backend_ports and proxy_port not in frontend_ports:
+                        continue
                     # Recover the full source line for the report.
                     line_start = text.rfind("\n", 0, m.start()) + 1
                     line_end = text.find("\n", m.start())
@@ -3085,6 +3237,21 @@ def _check_port_contract(
                     if dedup_key in seen:
                         continue
                     seen.add(dedup_key)
+                    if not backend_ports:
+                        issues.append({
+                            "type": "self_proxy",
+                            "file": rel,
+                            "line": line_text,
+                            "proxy_port": proxy_port,
+                            "expected_ports": [],
+                            "expected_port": None,
+                            "message": (
+                                f"{rel} proxy target {proxy_port} 指向 "
+                                "frontend 自身监听端口，形成 self-proxy；"
+                                "请移除该 proxy 或声明独立 backend 端口"
+                            ),
+                        })
+                        continue
                     if single_port is not None:
                         fix = (
                             f"{rel} proxy target {proxy_port} 应改为 "
@@ -11970,48 +12137,12 @@ class ContainerOrchestrator:
         # key steps so the agent executes them directly.
         for aid, task_list in agent_tasks_map.items():
             if task_list:
-                task_list.append({
-                    "task_id": f"{aid}/fix-verify-deliver",
-                    "description": (
-                        "修复完成后，执行以下验证和交付步骤：\n\n"
-                        "## Step 1: 更新 startup manifest\n\n"
-                        f"只更新 `/workspace/shared/startup_{aid}.json`"
-                        "（格式：`{\"services\": [{\"name\",\"install\","
-                        "\"start\",\"port\",\"health\"}]}`）。\n\n"
-                        "禁止写 `startup_manifest.json` 或其他 Agent 的"
-                        "启动清单。\n\n"
-                        "## Step 2: 重新构建并启动服务\n\n"
-                        "```bash\n"
-                        "fuser -k {port}/tcp 2>/dev/null || true\n"
-                        "sleep 1\n"
-                        "# 执行 install + build（如果有）\n"
-                        "stdbuf -oL -eL nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
-                        "sleep 3\n"
-                        "curl -sf http://localhost:{port}{health}\n"
-                        "```\n"
-                        "**验证通过后保持服务运行。**\n\n"
-                        "## Step 2.5: 端点完整性检查\n\n"
-                        "读取 `/workspace/shared/contracts/api_spec.json` "
-                        "（如存在），对你实现的每个端点跑 curl。"
-                        "返回 200/400/401 都算 OK，**404 或 connection "
-                        "refused 必须修复再提交**。前端则 "
-                        "`curl http://localhost:{port}/` 验证 HTML 返回"
-                        "含预期关键词。\n\n"
-                        "## Step 2.6: 本轮改动波及面复核\n\n"
-                        "所有被本轮修改影响的页面资源（图片实际加载 "
-                        "naturalWidth>0、链接可达、数据完整）必须逐一"
-                        "复核；上一轮验收已通过的功能不得被本轮改动"
-                        "破坏，发现回归立即修复后再交付。\n\n"
-                        "## Step 3: 提交并推送代码\n\n"
-                        "```bash\n"
-                        "git add -A && git commit -m 'fix: 修复验收问题'\n"
-                        "git pull --no-rebase origin main\n"
-                        "git push origin main\n"
-                        "```\n"
-                        "push 失败则 pull 后重试，最多 3 次。"
-                    ),
-                    "status": "pending",
-                })
+                template = str(
+                    (config_map.get(aid, {}) or {}).get("template") or ""
+                )
+                task_list.append(
+                    _build_fix_verify_delivery_task(aid, template)
+                )
 
         # A gated fix round is part of the same execution round, not a new
         # board-local confirmation.  Reuse the persisted central approval
@@ -14974,7 +15105,13 @@ class ContainerOrchestrator:
             if not repo_names:
                 continue
             verify_task, verify_deps = _build_verify_delivery_task(
-                repo_names, aid, _all_work_tasks, completed,
+                repo_names,
+                aid,
+                _all_work_tasks,
+                completed,
+                template=str(
+                    (config_map.get(aid, {}) or {}).get("template") or ""
+                ),
             )
             verify_id = verify_task["task_id"]
             task_list.append(verify_task)
@@ -26097,8 +26234,8 @@ class ContainerOrchestrator:
         (which seeds the next round's ``acceptance_feedback``) and adds
         the offending file to ``acceptance['fatal_files']`` so it takes
         part in selective-revert protection.  No-op when there are no
-        mismatches, guaranteeing zero side effects for consistent /
-        backend-less projects.
+        mismatches, guaranteeing zero side effects for consistent projects
+        and backend-less projects without a detected self-proxy.
 
         Args:
             acceptance (`dict`):

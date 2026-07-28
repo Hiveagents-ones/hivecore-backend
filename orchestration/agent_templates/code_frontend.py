@@ -24,6 +24,8 @@ PLAN_GUIDANCE = """\
 - 保持组件文件职责单一，方便其他人修改
 - dependencies_on_others: 如果需要后端 API，声明非阻塞依赖（blocking=false），
   先用 mock 数据开发
+- startup manifest 中每个 service 的 cwd 必须是相对 runner 工作区的
+  非空路径；禁止 /workspace 绝对路径和包含 `..` 的路径
 
 ## 容器环境约束
 
@@ -45,6 +47,7 @@ from ._base import (
     SECTION_REFLECTION,
     SECTION_SERVICE_MGMT,
     SECTION_WORKFLOW,
+    STARTUP_MANIFEST_CWD_GATE,
 )
 
 # Subtask completion gate (see _base.COMPLETION_GATE). Frontend build
@@ -54,8 +57,7 @@ from ._base import (
 # under the 120s ceiling (a full `vite build` can blow past it). When
 # no server is up yet, fall back to a one-shot production build so a
 # broken build still trips the gate.
-COMPLETION_GATE = r"""
-set -u
+COMPLETION_GATE = STARTUP_MANIFEST_CWD_GATE + r"""
 echo "[completion-gate:code-frontend] start (port=${MY_SERVICE_PORT:-unset})"
 PORT="${MY_SERVICE_PORT:-}"
 if [ -n "$PORT" ]; then

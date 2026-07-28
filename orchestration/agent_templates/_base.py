@@ -21,6 +21,53 @@
 # getter defaults to the empty string (no gate).
 COMPLETION_GATE: str = ""
 
+STARTUP_MANIFEST_CWD_GATE = r"""
+set -u
+SHARED_DIR="${HIVECORE_SHARED_DIR:-/workspace/shared}"
+STARTUP_MANIFEST=""
+if [ -n "${AGENT_ID:-}" ]; then
+  STARTUP_MANIFEST="$SHARED_DIR/startup_${AGENT_ID}.json"
+fi
+if [ -n "$STARTUP_MANIFEST" ] && [ -f "$STARTUP_MANIFEST" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "COMPLETION-GATE FAILED: python3 required to validate startup cwd"
+    exit 1
+  fi
+  if ! python3 - "$STARTUP_MANIFEST" <<'PY'
+import json
+import posixpath
+import sys
+
+manifest_path = sys.argv[1]
+with open(manifest_path, encoding="utf-8") as manifest_file:
+    manifest = json.load(manifest_file)
+services = manifest.get("services") if isinstance(manifest, dict) else None
+if not isinstance(services, list):
+    print("GATE FAIL: startup manifest services must be a list", file=sys.stderr)
+    raise SystemExit(1)
+for index, service in enumerate(services):
+    cwd = service.get("cwd", ".") if isinstance(service, dict) else None
+    normalized = cwd.replace("\\", "/") if isinstance(cwd, str) else ""
+    if (
+        not isinstance(cwd, str)
+        or not cwd.strip()
+        or posixpath.isabs(normalized)
+        or ".." in normalized.split("/")
+    ):
+        print(
+            f"GATE FAIL: startup service[{index}] cwd must be a non-empty "
+            "relative path without '..'",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+PY
+  then
+    echo "COMPLETION-GATE FAILED: invalid startup manifest cwd"
+    exit 1
+  fi
+fi
+"""
+
 SECTION_NETWORK = """\
 ## 网络环境
 

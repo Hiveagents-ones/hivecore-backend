@@ -227,6 +227,79 @@ def test_no_backend_declaration_skips(tmp_path):
     assert _check_port_contract(shared, delivery, {}) == []
 
 
+def test_frontend_proxy_to_its_own_declared_port_detected(tmp_path):
+    """Catch a pure frontend dev server proxying back into itself."""
+    delivery = str(tmp_path / "delivery")
+    shared = str(tmp_path / "shared")
+    _services_json(shared, {
+        "frontend": {"port": 5173, "framework": "vite-react"},
+    })
+    _write(
+        os.path.join(delivery, "vite.config.ts"),
+        _VITE.format(port=5173),
+    )
+
+    issues = _check_port_contract(shared, delivery, {})
+
+    assert len(issues) == 1
+    assert issues[0]["type"] == "self_proxy"
+    assert issues[0]["file"] == "vite.config.ts"
+    assert issues[0]["proxy_port"] == 5173
+    assert issues[0]["expected_ports"] == []
+    assert issues[0]["expected_port"] is None
+    assert "5173" in issues[0]["message"]
+
+
+def test_frontend_proxy_to_consensus_port_detected(tmp_path):
+    delivery = str(tmp_path / "delivery")
+    consensus = {"repos": [{
+        "name": "frontend",
+        "framework": "vite-react",
+        "port": 5173,
+    }]}
+    _write(
+        os.path.join(delivery, "package.json"),
+        json.dumps({
+            "name": "frontend",
+            "proxy": "http://localhost:5173",
+        }),
+    )
+
+    issues = _check_port_contract(None, delivery, consensus)
+
+    assert len(issues) == 1
+    assert issues[0]["type"] == "self_proxy"
+    assert issues[0]["proxy_port"] == 5173
+
+
+def test_backend_name_containing_ui_is_not_frontend_self_proxy(tmp_path):
+    delivery = str(tmp_path / "delivery")
+    shared = str(tmp_path / "shared")
+    _services_json(shared, {
+        "build-api": {"port": 5173, "framework": "fastapi"},
+    })
+    _write(
+        os.path.join(delivery, "vite.config.ts"),
+        _VITE.format(port=5173),
+    )
+
+    assert _check_port_contract(shared, delivery, {}) == []
+
+
+def test_frontend_static_public_files_without_proxy_skips(tmp_path):
+    delivery = str(tmp_path / "delivery")
+    shared = str(tmp_path / "shared")
+    _services_json(shared, {
+        "frontend": {"port": 5173, "framework": "vite-react"},
+    })
+    _write(
+        os.path.join(delivery, "public", "api", "beans.json"),
+        json.dumps([{"name": "Ethiopia"}]),
+    )
+
+    assert _check_port_contract(shared, delivery, {}) == []
+
+
 def test_no_vite_config_skips(tmp_path):
     delivery = str(tmp_path / "delivery")
     shared = str(tmp_path / "shared")
@@ -323,6 +396,31 @@ def test_merge_prepends_feedback_and_fatal_files():
     assert acceptance["fatal_files"][0] == "frontend/vite.config.ts"
     assert "src/other.py" in acceptance["fatal_files"]
     # Consumed once.
+    assert orch._pending_precheck_port_mismatch == []
+
+
+def test_merge_self_proxy_preserves_structured_feedback_and_fatal_file():
+    orch = _bare_orch()
+    orch._pending_precheck_port_mismatch = [{
+        "type": "self_proxy",
+        "file": "vite.config.ts",
+        "line": "target: 'http://localhost:5173'",
+        "proxy_port": 5173,
+        "expected_ports": [],
+        "expected_port": None,
+        "message": "vite.config.ts proxy target 5173 points to frontend itself",
+    }]
+    acceptance = {"recommendations": [], "fatal_files": []}
+
+    orch._merge_port_mismatch_into_acceptance(acceptance)
+
+    assert acceptance == {
+        "recommendations": [
+            "[端口契约] vite.config.ts proxy target 5173 "
+            "points to frontend itself",
+        ],
+        "fatal_files": ["vite.config.ts"],
+    }
     assert orch._pending_precheck_port_mismatch == []
 
 
