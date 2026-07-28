@@ -3,7 +3,7 @@ from django.db import migrations, models
 
 class Migration(migrations.Migration):
     dependencies = [
-        ('tenants', '0009_drop_legacy_tier_fields'),
+        ('tenants', '0010_merge_20260509_0921'),
     ]
 
     operations = [
