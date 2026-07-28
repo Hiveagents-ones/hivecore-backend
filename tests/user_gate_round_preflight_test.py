@@ -1218,13 +1218,19 @@ async def test_runtime_insert_after_round_approval_inherits_preflight_token():
     executor = co._A2AExecutor(_SSE(), execution_round_id="round-a")
     executor.confirmation_notice = "用户确认要求（平台强制）"
     executor.confirmation_question = question
-    executor.confirmation_approval = {
+    gate = {
         "execution_round_id": "round-a",
         "request_id": "req-a",
         "question_digest": digest,
         "answer": "yes",
         "state": "approved",
     }
+    orchestrator = _orchestrator()
+    orchestrator.executor = executor
+    orchestrator._attach_round_preflight_approval(
+        {"agent-a": [{"task_id": "initial-task"}]},
+        gate,
+    )
     posted = {}
 
     class _Response:
