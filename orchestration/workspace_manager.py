@@ -506,6 +506,7 @@ class WorkspaceManager:
         bare_path = os.path.join(repos_dir, f"{name}.git")
 
         if os.path.isdir(bare_path):
+            self._configure_delivery_repo_guards(bare_path)
             logger.info("Delivery repo '%s' already exists at %s", name, bare_path)
             self._delivery_repos[name] = bare_path
             if not self.delivery_repo:
@@ -523,6 +524,7 @@ class WorkspaceManager:
             cwd=bare_path,
             capture_output=True, text=True, check=True, timeout=10,
         )
+        self._configure_delivery_repo_guards(bare_path)
 
         self._delivery_repos[name] = bare_path
         # Backward compat: first repo created becomes the default
@@ -539,6 +541,19 @@ class WorkspaceManager:
 
         logger.info("Delivery repo '%s' created at %s", name, bare_path)
         return bare_path
+
+    @staticmethod
+    def _configure_delivery_repo_guards(bare_path: str) -> None:
+        """Reject history-rewriting pushes to a shared delivery repo."""
+        for key in ("receive.denyNonFastForwards", "receive.denyDeletes"):
+            subprocess.run(
+                ["git", "config", key, "true"],
+                cwd=bare_path,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
 
     def start_git_daemon(self) -> None:
         """Start ``git daemon`` to serve bare repos over the git protocol.
@@ -939,7 +954,7 @@ class WorkspaceManager:
             return [root_dir]
         return []
 
-    def ensure_all_pushed(self) -> None:
+    def ensure_all_pushed(self) -> bool:
         """Push unpushed agent commits to their bare repos.
 
         For each agent clone, checks every sub-repo for local commits
@@ -948,7 +963,13 @@ class WorkspaceManager:
 
         This keeps the bare repos as the single source of truth so that
         ``clone_for_acceptance`` always produces complete code without
-        needing post-merge fallbacks.
+        needing post-merge fallbacks. Content conflicts fail closed;
+        they are never auto-resolved by selecting one agent's version.
+
+        Returns:
+            ``bool``:
+                True when every pending commit was pushed or no push was
+                needed, False when any repo could not be integrated.
         """
         logger.info(
             "[EnsurePush] Start: %d clones, delivery_repos=%s",
@@ -957,9 +978,10 @@ class WorkspaceManager:
         )
         if not self._clones:
             logger.info("[EnsurePush] No clones, skipping")
-            return
+            return True
 
         pushed = 0
+        failed = False
         for agent_id, clone_root in self._clones.items():
             # Only push repos that this agent was assigned to.
             # Agents can clone/modify any repo in their workspace,
@@ -1066,42 +1088,23 @@ class WorkspaceManager:
                                 cwd=repo_dir,
                                 capture_output=True, timeout=10,
                             )
-                            # Merge with -X ours: auto-resolve all
-                            # conflicts in favour of THIS agent's
-                            # version.  Guarantees the merge always
-                            # succeeds (no leftover MERGING state).
-                            merge = subprocess.run(
-                                ["git", "pull", "--no-rebase",
-                                 "--no-edit", "-X", "ours",
-                                 "origin", "main",
-                                 "--allow-unrelated-histories"],
-                                cwd=repo_dir,
-                                capture_output=True, text=True,
-                                timeout=30,
+                            failed = True
+                            logger.error(
+                                "[EnsurePush] %s/%s has a content "
+                                "conflict; refusing automatic merge: %s",
+                                agent_id[:12], repo_name,
+                                rebase.stderr.strip()[:200],
                             )
-                            if merge.returncode != 0:
-                                # Even -X ours failed (e.g. unrelated
-                                # histories edge case).  Abort merge
-                                # to clean up MERGING state so next
-                                # attempt starts fresh.
-                                subprocess.run(
-                                    ["git", "merge", "--abort"],
-                                    cwd=repo_dir,
-                                    capture_output=True, timeout=10,
-                                )
-                                logger.warning(
-                                    "[EnsurePush] %s/%s merge -X ours "
-                                    "failed: %s",
-                                    agent_id[:12], repo_name,
-                                    merge.stderr.strip()[:200],
-                                )
+                            break
                     else:
+                        failed = True
                         logger.warning(
                             "[EnsurePush] %s/%s failed after 3 "
                             "attempts",
                             agent_id[:12], repo_name,
                         )
                 except Exception as exc:
+                    failed = True
                     logger.warning(
                         "[EnsurePush] %s error: %s",
                         agent_id[:12], exc,
@@ -1112,6 +1115,7 @@ class WorkspaceManager:
                 "[EnsurePush] Pushed %d repo(s) from %d agent(s)",
                 pushed, len(self._clones),
             )
+        return not failed
 
     def _fix_remote_url(self, repo_dir: str, repo_name: str) -> None:
         """Ensure origin remote points to the correct bare repo.

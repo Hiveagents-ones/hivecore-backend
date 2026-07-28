@@ -8946,6 +8946,46 @@ const {{ chromium }} = require('playwright');
             if isinstance(i, dict)
             and str(i.get("kind", "")).lower() == "validator"
         ]
+        _runtime_report_blockers: list[str] = []
+        _runtime_scan_report = ux_report or ""
+        _runtime_scan_report = re.sub(
+            r"(?:不是|并非|没有(?:出现)?|未(?:出现|发现))\s*"
+            r"(?:白屏|blank\s+page)",
+            "",
+            _runtime_scan_report,
+            flags=re.IGNORECASE,
+        )
+        _runtime_scan_report = re.sub(
+            r"(?:不是|并非|没有)\s*"
+            r"(?:无可交互(?:问题|元素)?|no\s+interactive(?:\s+elements?)?)",
+            "",
+            _runtime_scan_report,
+            flags=re.IGNORECASE,
+        )
+        if re.search(
+            r"(?:Uncaught\s+)?(?:TypeError|ReferenceError)\s*:[^\n]{0,180}"
+            r"(?:is not a function|Cannot read|undefined|null)",
+            _runtime_scan_report,
+            flags=re.IGNORECASE,
+        ):
+            _runtime_report_blockers.append(
+                "UX report captured a product runtime exception",
+            )
+        if (
+            re.search(
+                r"白屏|blank\s+page",
+                _runtime_scan_report,
+                re.IGNORECASE,
+            )
+            and re.search(
+                r"无可交互|no\s+interactive|zero\s+interactive",
+                _runtime_scan_report,
+                re.IGNORECASE,
+            )
+        ):
+            _runtime_report_blockers.append(
+                "UX report captured a blank page with no interaction",
+            )
 
         def _issue_label(i: dict) -> str:
             return (
@@ -8959,8 +8999,15 @@ const {{ chromium }} = require('playwright');
         ux_blockers: list[str] = []
         if _verdict.get("blocking") and _product_issues:
             ux_blockers = [_issue_label(i) for i in _product_issues]
+        if not ux_blockers and _runtime_report_blockers:
+            ux_blockers = _runtime_report_blockers
+            acceptance["ux_blocker_source"] = "runtime_report"
         if ux_blockers:
             ux_score = min(ux_score, 0.40)
+            raw_score = acceptance.get("score")
+            blocker_cap = 0.40
+            if isinstance(raw_score, (int, float)):
+                blocker_cap = min(blocker_cap, float(raw_score))
             # Recompute overall with the clamped ux_score
             if has_api_score and have_ux:
                 overall = (
@@ -8970,6 +9017,7 @@ const {{ chromium }} = require('playwright');
                 )
             elif have_ux:
                 overall = 0.6 * ux_score + 0.4 * req_avg
+            overall = min(overall, blocker_cap)
             acceptance["ux_blocking_issues"] = ux_blockers
         if _validator_issues:
             # Annotate (do not clamp) so downstream knows the UX score is

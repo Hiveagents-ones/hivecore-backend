@@ -292,6 +292,17 @@ class WalletTransaction(models.Model):
         blank=True,
         verbose_name='Transaction source'
     )
+    idempotency_key = models.CharField(
+        max_length=160,
+        unique=True,
+        null=True,
+        blank=True,
+        verbose_name='Idempotency key',
+        help_text=(
+            'Unique key for exactly-once financial operations. '
+            'Null for legacy and repeatable transactions.'
+        ),
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

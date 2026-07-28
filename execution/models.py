@@ -5,7 +5,7 @@ import uuid
 from decimal import Decimal
 
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
 from tenants.mixins import TenantModelMixin
@@ -26,6 +26,7 @@ class ExecutionRound(TenantModelMixin):
         ('failed', 'Failed'),
         ('cancelled', 'Cancelled'),
     ]
+    TERMINAL_STATUSES = ('completed', 'failed', 'cancelled')
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     project = models.ForeignKey(
@@ -175,33 +176,62 @@ class ExecutionRound(TenantModelMixin):
         self._sync_project_snapshot()
 
     def complete(self, summary=''):
-        """Mark the round as completed."""
-        was_terminal = self.status in ('completed', 'failed', 'cancelled')
-        self.status = 'completed'
-        self.completed_at = timezone.now()
-        self.summary = summary
-        self.save(update_fields=['status', 'completed_at', 'summary', 'updated_at'])
+        """Mark a non-terminal round as completed exactly once."""
+        with transaction.atomic():
+            current = type(self).objects.select_for_update().get(pk=self.pk)
+            if current.status in self.TERMINAL_STATUSES:
+                self.refresh_from_db()
+                return False
+            current.status = 'completed'
+            current.completed_at = timezone.now()
+            current.summary = summary
+            current.save(update_fields=[
+                'status', 'completed_at', 'summary', 'updated_at',
+            ])
+        self.refresh_from_db()
         self._sync_project_snapshot()
-        if not was_terminal:
-            self._queue_status_sms('已交付')
+        self._queue_status_sms('已交付')
+        return True
 
     def fail(self, error_message):
-        """Mark the round as failed."""
-        was_terminal = self.status in ('completed', 'failed', 'cancelled')
-        self.status = 'failed'
-        self.completed_at = timezone.now()
-        self.error_message = error_message
-        self.save(update_fields=['status', 'completed_at', 'error_message', 'updated_at'])
+        """Mark a non-terminal round as failed exactly once."""
+        with transaction.atomic():
+            current = type(self).objects.select_for_update().get(pk=self.pk)
+            if current.status in self.TERMINAL_STATUSES:
+                self.refresh_from_db()
+                return False
+            current.status = 'failed'
+            current.completed_at = timezone.now()
+            current.error_message = error_message
+            current.save(update_fields=[
+                'status', 'completed_at', 'error_message', 'updated_at',
+            ])
+        self.refresh_from_db()
         self._sync_project_snapshot()
-        if not was_terminal:
-            self._queue_status_sms('执行失败')
+        self._queue_status_sms('执行失败')
+        return True
 
     def cancel(self):
-        """Mark the round as cancelled."""
-        self.status = 'cancelled'
-        self.completed_at = timezone.now()
-        self.save(update_fields=['status', 'completed_at', 'updated_at'])
+        """Cancel without overwriting another terminal state."""
+        with transaction.atomic():
+            current = type(self).objects.select_for_update().get(pk=self.pk)
+            if current.status in self.TERMINAL_STATUSES:
+                self.refresh_from_db()
+                return False
+            current.status = 'cancelled'
+            current.completed_at = timezone.now()
+            current.execution_phase = 'cancelled'
+            update_fields = [
+                'status', 'completed_at', 'execution_phase', 'updated_at',
+            ]
+            ctx = dict(current.ecs_context or {})
+            if ctx.pop('user_gate', None) is not None:
+                current.ecs_context = ctx
+                update_fields.append('ecs_context')
+            current.save(update_fields=update_fields)
+        self.refresh_from_db()
         self._sync_project_snapshot()
+        return True
 
     def mark_waiting_user(self, gate: dict | None = None):
         """Mark the round as waiting for a user decision (P3 user-gate).

@@ -245,6 +245,12 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
         if round_obj.status not in ['pending', 'running', 'waiting_user']:
             raise BusinessError(4070003, params={"current_status": round_obj.status})
 
+        if not round_obj.cancel():
+            raise BusinessError(
+                4070003,
+                params={"current_status": round_obj.status},
+            )
+
         # Cancel Celery task if running
         if round_obj.celery_task_id:
             try:
@@ -253,7 +259,38 @@ class ExecutionRoundViewSet(TenantQuerySetMixin, viewsets.ReadOnlyModelViewSet):
             except Exception:
                 pass  # Best effort cancellation
 
-        round_obj.cancel()
+        # Converge the DB polling fallback and Redis/Centrifugo stream to the
+        # same terminal state. Otherwise the execution page can keep showing
+        # stale retry agents as running after the ECI has been deleted.
+        try:
+            from .models import ExecutionProgress
+            from .tasks import _publish_progress, _publish_status_change
+
+            progress, _ = ExecutionProgress.objects.get_or_create(
+                execution_round=round_obj,
+            )
+            progress.current_phase = 'cancelled'
+            progress.current_agent = ''
+            progress.current_task = ''
+            progress.last_event = 'execution_cancelled'
+            progress.last_event_data = {'status': 'cancelled'}
+            progress.save(update_fields=[
+                'current_phase', 'current_agent', 'current_task',
+                'last_event', 'last_event_data', 'updated_at',
+            ])
+            _publish_progress(
+                round_obj, 'cancelled', 'Execution cancelled',
+                progress.progress_percent,
+            )
+            _publish_status_change(
+                round_obj, 'cancelled', 'Execution cancelled',
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to publish converged cancellation state for %s: %s",
+                round_obj.id,
+                exc,
+            )
 
         # Stop ECS container to avoid resource leak
         ecs_context = round_obj.ecs_context
@@ -2646,16 +2683,27 @@ class OrchestratorCallbackView(APIView):
 
         # Post-processing: update DB, create artifacts, etc.
         try:
-            _update_execution_round(execution_round, result)
+            update_applied = _update_execution_round(execution_round, result)
+            if not update_applied:
+                logger.info(
+                    "[OrchestratorCallback] Terminal transition lost to %s: %s",
+                    execution_round.status,
+                    execution_round_id,
+                )
+                return Response({
+                    "status": "ignored",
+                    "reason": execution_round.status,
+                })
         except Exception as exc:
             logger.exception(
                 "[OrchestratorCallback] _update_execution_round failed: %s",
                 exc,
             )
-            execution_round.status = "failed"
-            execution_round.error_message = str(exc)[:500]
-            execution_round.completed_at = timezone.now()
-            execution_round.save()
+            if not execution_round.fail(str(exc)[:500]):
+                return Response({
+                    "status": "ignored",
+                    "reason": execution_round.status,
+                })
 
         # Ingest observability data from container JSONL (best-effort)
         try:

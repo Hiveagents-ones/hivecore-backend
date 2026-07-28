@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import contextlib
 import hashlib
 import json
@@ -288,6 +289,15 @@ _TASK_RULES_RECAP = (
     "验收器会**机械执行** verify——登记不可验证的空话=该需求判 FAIL；"
     "不登记=动作类需求无证据同样判 FAIL。追加用 read-modify-write，"
     "不要覆盖其他任务的条目。\n"
+)
+
+
+_ROUND_PREFLIGHT_APPROVED_NOTICE = (
+    "\n\n---\n"
+    "✅ **本轮平台预检已由用户统一批准**：中央确认令牌已绑定到本任务。"
+    "不得再次调用 `mcp__user-gate__request_confirmation` 请求相同确认；"
+    "直接按已批准的需求执行。只有任务执行中出现了原需求之外、必须由用户"
+    "新决策的事项，才允许发起新的确认。\n"
 )
 
 
@@ -1771,6 +1781,75 @@ _INTEGRATION_VERIFY_TEMPLATES: dict[str, str] = {
         "修 handler\n"
     ),
 }
+
+
+def _verify_delivery_repos_by_agent(
+    project_spec: dict,
+    config_map: dict[str, dict],
+) -> dict[str, list[str]]:
+    """Return the one service verifier assigned to each delivery repo.
+
+    Repo collaborators are allowed to edit the same repository, but only its
+    scaffold agent owns service lifecycle and final delivery verification.
+    When no repo spec exists, retain a safe single-repo fallback for code
+    templates while excluding design, product, and other non-code roles.
+    """
+    active_agents = set(config_map)
+    repos = (
+        project_spec.get("repos", [])
+        if isinstance(project_spec, dict)
+        else []
+    )
+    result: dict[str, list[str]] = {}
+    if isinstance(repos, list) and repos:
+        for repo in repos:
+            if not isinstance(repo, dict):
+                continue
+            repo_name = str(repo.get("name") or "").strip()
+            if not repo_name:
+                continue
+            collaborators = [
+                str(agent_id)
+                for agent_id in (repo.get("agents") or [])
+                if str(agent_id) in active_agents
+            ]
+            verifier = str(repo.get("scaffold_agent") or "")
+            if verifier not in active_agents:
+                verifier = collaborators[0] if collaborators else ""
+            if verifier:
+                result.setdefault(verifier, []).append(repo_name)
+        return result
+
+    for agent_id, config in config_map.items():
+        template = str((config or {}).get("template") or "")
+        if template.startswith("code-"):
+            result[agent_id] = ["main"]
+            break
+    return result
+
+
+def _build_verify_delivery_description(repo_names: list[str]) -> str:
+    """Build a repository-scoped, service-manager-only verify task."""
+    scope = ", ".join(repo_names)
+    return (
+        "所有编码任务完成后，执行仓库范围内的验证和交付检查。\n\n"
+        f"你是以下仓库的唯一交付验证者：{scope}\n"
+        "禁止创建、修改或启动其他仓库，也禁止在 `/workspace` 根目录"
+        "创建项目文件。\n\n"
+        "1. 逐个进入上述仓库，读取现有代码、package.json/pyproject 等"
+        "真实定义；不得猜测启动命令。\n"
+        "2. 在各自仓库根目录写或修正 `startup_manifest.json`，使用"
+        " `{\"services\":[...]}` 结构，并为每个服务声明 name/type/slug/"
+        "label/cwd/install/build/start/port/health。\n"
+        "3. 只在上述仓库中执行 manifest 声明的 install 和 build。\n"
+        "4. 从 `/workspace/shared/services.json` 读取分配给你的 service"
+        " name、port 和 cwd，只能用 `svc-start <name> <port> <cwd> "
+        "<start_cmd>` 启动。禁止直接清端口、杀进程或后台启动。\n"
+        "5. curl 自己服务的 health 和 api_spec.json 中由自己实现的端点；"
+        "404、5xx 或连接失败时，只能修改上述仓库，最多修复重试两次。\n"
+        "6. 不要手工 force push，也不要覆盖其他 Agent 的提交；board"
+        " 收尾流程会统一提交并安全集成交付。\n"
+    )
 
 
 def _inject_integration_verify_subtask(
@@ -3388,6 +3467,108 @@ def _auto_partition_repos(unique_agents: list[dict]) -> list[dict]:
             "scaffold_agent": dep_aids[0],
         })
     return repos
+
+
+def _rebind_consensus_runtime_owners(
+    memory_spec: dict,
+    memory_services: dict | None,
+    config_map: dict[str, dict],
+) -> tuple[dict, dict | None]:
+    """Bind stable remembered architecture to the current agent roster."""
+    stable_spec = copy.deepcopy(memory_spec)
+    stable_services = copy.deepcopy(memory_services)
+    current_agents = [
+        {**(config or {}), "agent_id": agent_id}
+        for agent_id, config in config_map.items()
+    ]
+    current_repos = _auto_partition_repos(current_agents)
+    by_name = {
+        str(repo.get("name") or ""): repo for repo in current_repos
+    }
+    by_category = {
+        _infer_repo_category(repo): repo
+        for repo in current_repos
+        if _infer_repo_category(repo)
+    }
+    bindings: dict[str, dict] = {}
+
+    stable_repos = stable_spec.get("repos", []) or []
+    is_monorepo_rebind = (
+        len(stable_repos) == 1 and len(current_repos) > 1
+    )
+
+    for repo in stable_repos:
+        if not isinstance(repo, dict):
+            continue
+        name = str(repo.get("name") or "")
+        current = by_name.get(name) or by_category.get(
+            _infer_repo_category(repo),
+        )
+        for field in (
+            "agents",
+            "scaffold_agent",
+            "initializer_agent",
+            "service_runners",
+        ):
+            repo.pop(field, None)
+        if is_monorepo_rebind:
+            collaborators = []
+            for current_repo in current_repos:
+                for agent_id in current_repo.get("agents") or []:
+                    if agent_id not in collaborators:
+                        collaborators.append(agent_id)
+            initializer = str(
+                (current or current_repos[0]).get("scaffold_agent")
+                or ""
+            )
+        elif current:
+            collaborators = list(current.get("agents") or [])
+            initializer = str(current.get("scaffold_agent") or "")
+        else:
+            continue
+        repo["agents"] = collaborators
+        repo["scaffold_agent"] = initializer
+        repo["initializer_agent"] = initializer
+        repo["service_runners"] = [initializer] if initializer else []
+        bindings[name] = repo
+
+    if isinstance(stable_services, dict):
+        for service_name, service in (
+            stable_services.get("services") or {}
+        ).items():
+            if not isinstance(service, dict):
+                continue
+            binding = bindings.get(str(service_name))
+            probe = {
+                "name": service_name,
+                "framework": service.get("framework", ""),
+            }
+            category = _infer_repo_category(probe)
+            current_binding = by_name.get(str(service_name))
+            if current_binding is None and category:
+                current_binding = by_category.get(category)
+            for field in (
+                "agents",
+                "scaffold_agent",
+                "initializer_agent",
+                "service_runners",
+            ):
+                service.pop(field, None)
+            owner = current_binding or binding
+            if owner is None:
+                continue
+            initializer = str(
+                owner.get("initializer_agent")
+                or owner.get("scaffold_agent")
+                or ""
+            )
+            service["agents"] = list(owner.get("agents") or [])
+            service["initializer_agent"] = initializer
+            service["service_runners"] = (
+                [initializer] if initializer else []
+            )
+
+    return stable_spec, stable_services
 
 
 # -----------------------------------------------------------------------
@@ -10611,7 +10792,23 @@ class ContainerOrchestrator:
                 message=f"[Round {round_num}] Preparing delivery...",
             )
             # Ensure all agent commits are in bare repos before cloning
-            self.workspace.ensure_all_pushed()
+            if self.workspace.ensure_all_pushed() is False:
+                self.sse.on_topology_update("accept-main", "failed")
+                round_result["acceptance"] = {
+                    "status": "failed",
+                    "score": 0,
+                    "recommendations": [
+                        "Delivery integration conflict: agent commits "
+                        "could not be merged without overwriting work",
+                    ],
+                }
+                round_result["skill_install_report"] = (
+                    self._build_skill_install_report()
+                )
+                round_result["agent_usage"] = list(
+                    self.executor._agent_usage
+                )
+                return round_result
 
             delivery_dir = self.workspace.clone_for_acceptance(
                 "/workspace/delivery"
@@ -11614,7 +11811,20 @@ class ContainerOrchestrator:
                 phase="merging",
                 message=f"[Round {round_num}] Re-merging delivery...",
             )
-            self.workspace.ensure_all_pushed()
+            if self.workspace.ensure_all_pushed() is False:
+                self.sse.on_topology_update("accept-main", "failed")
+                round_result["acceptance"] = {
+                    "status": "failed",
+                    "score": 0,
+                    "recommendations": [
+                        "Delivery integration conflict: agent commits "
+                        "could not be merged without overwriting work",
+                    ],
+                }
+                round_result["skill_install_report"] = (
+                    self._build_skill_install_report()
+                )
+                return round_result
 
             delivery_dir = self.workspace.clone_for_acceptance(
                 "/workspace/delivery"
@@ -14263,9 +14473,13 @@ class ContainerOrchestrator:
                 time.monotonic() - _pc_t0,
             )
 
-        # Inject skill invocations into task lists:
-        # - First task: prepend /setup skill call
-        # - Append verify+deliver task at the end
+        # Inject skill invocations into task lists. Every collaborator runs
+        # setup, but only each repo's scaffold agent may verify service
+        # lifecycle and write its startup manifest.
+        _verify_repos = _verify_delivery_repos_by_agent(
+            self.config.get("_original_consensus") or {},
+            config_map,
+        )
         for aid, task_list in agent_tasks_map.items():
             if not task_list:
                 continue
@@ -14276,70 +14490,13 @@ class ContainerOrchestrator:
                 "然后再开始以下任务：\n\n"
                 + first["description"]
             )
-            # Append verify+deliver as final task — inline key steps
-            # so the agent executes them directly without relying on
-            # skill invocation.
+            repo_names = _verify_repos.get(aid)
+            if not repo_names:
+                continue
             task_list.append({
                 "task_id": f"{aid}/task-verify-deliver",
-                "description": (
-                    "所有编码任务完成后，执行以下验证和交付步骤：\n\n"
-                    "## Step 1: 写 startup manifest\n\n"
-                    "在你的**仓库根目录**写 `startup_manifest.json`，"
-                    "每个 service 必须声明 type / slug / label / port。\n"
-                    '```json\n'
-                    '{\n'
-                    '  "services": [{\n'
-                    '    "name": "服务名（唯一）",\n'
-                    '    "type": "frontend 或 backend",\n'
-                    '    "slug": "user / admin / merchant / api",\n'
-                    '    "label": "中文显示名（如 用户端 / 管理后台）",\n'
-                    '    "is_primary": true,   // 仅 frontend；一项目一个\n'
-                    '    "cwd": ".",\n'
-                    '    "install": "安装命令",\n'
-                    '    "build": "构建命令（可选）",\n'
-                    '    "start": "启动命令（必须绑定 0.0.0.0）",\n'
-                    '    "port": 端口号,\n'
-                    '    "health": "健康检查路径",\n'
-                    '    "credentials": [\n'
-                    '      {"role": "管理员", "username": "admin",\n'
-                    '       "password": "admin123",\n'
-                    '       "login_url": "/admin/login"}\n'
-                    '    ]\n'
-                    '  }]\n'
-                    '}\n'
-                    '```\n'
-                    "规则：`start` 用 `npx/node/python -m`，禁止裸命令；"
-                    "必须绑定 `0.0.0.0`；`health` 必须返回 2xx。\n"
-                    "多前端项目（用户端+管理后台）请每个前端一个 service，"
-                    "slug 不同，只有一个 `is_primary: true`。\n"
-                    "如果某服务需要登录，在 `credentials` 中列出测试账号。\n\n"
-                    "## Step 2: 安装依赖并构建\n\n"
-                    "执行 manifest 中的 install 和 build 命令。\n\n"
-                    "## Step 3: 启动服务并验证\n\n"
-                    "```bash\n"
-                    "fuser -k {port}/tcp 2>/dev/null || true\n"
-                    "sleep 1\n"
-                    "stdbuf -oL -eL nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
-                    "sleep 3\n"
-                    "curl -sf http://localhost:{port}{health}\n"
-                    "```\n"
-                    "健康检查失败则查看 `/tmp/svc-test.log`，修复后重试（最多 3 次）。\n"
-                    "**验证通过后保持服务运行，不要杀掉进程。**\n\n"
-                    "## Step 3.5: 端点完整性检查\n\n"
-                    "读取 `/workspace/shared/contracts/api_spec.json`（如存在），"
-                    "对你实现的每个端点跑 curl。**2xx/4xx 都算 OK，"
-                    "404/connection refused 必须修复再交付**。"
-                    "前端则 `curl http://localhost:{port}/` 验证 HTML 返回"
-                    "含预期关键词（如项目标题、主组件 class）。\n\n"
-                    "## Step 4: 提交并推送代码\n\n"
-                    "```bash\n"
-                    "git add -A && git commit -m 'feat: 完成开发'\n"
-                    "git pull --no-rebase origin main\n"
-                    "git push origin main\n"
-                    "```\n"
-                    "push 失败则 pull 后重试，最多 3 次。\n\n"
-                    "⚠️ 重要：验证命令失败时，必须先修改代码再重试。"
-                    "连续两次仍失败则跳过并标注原因。"
+                "description": _build_verify_delivery_description(
+                    repo_names,
                 ),
                 "status": "pending",
             })
@@ -14445,7 +14602,7 @@ class ContainerOrchestrator:
                     x.lower() for x in _verify_delivered
                 }
                 expected_lower = {
-                    b.lower() for b in board_agents
+                    b.lower() for b in _verify_repos
                 }
                 if (
                     expected_lower
@@ -14578,7 +14735,6 @@ class ContainerOrchestrator:
                 "usage": data.get("usage", {}),
                 "error": "",
             })
-            self._accumulate_usage(data.get("usage", {}))
 
         async def _on_board_task_failed(
             board_task_id: str, data: dict,
@@ -14657,7 +14813,6 @@ class ContainerOrchestrator:
                 "usage": data.get("usage", {}),
                 "error": str(data.get("error", ""))[:2000],
             })
-            self._accumulate_usage(data.get("usage", {}))
 
         # --- Execute: board mode per agent, concurrently ---
         board_coros = []
@@ -15032,7 +15187,8 @@ class ContainerOrchestrator:
             # during board execution.  For those, send a dedicated A2A
             # message with inline verify instructions.
             await self._post_board_verify_fallback(
-                board_agents, config_map,
+                [aid for aid in board_agents if aid in _verify_repos],
+                config_map,
             )
 
         return all_outputs
@@ -15154,51 +15310,9 @@ class ContainerOrchestrator:
                 continue
 
             repos = agent_repos.get(aid, ["(unknown)"])
-            repo_names = ", ".join(repos)
-
             verify_prompt = (
-                "⚠️ 你还没有完成服务验证。请立即执行以下步骤：\n\n"
-                f"你负责的仓库: {repo_names}\n\n"
-                "## Step 1: 写 startup_manifest.json\n\n"
-                f"在每个仓库根目录写 `startup_manifest.json`：\n"
-                '```json\n'
-                '{\n'
-                '  "services": [{\n'
-                '    "name": "服务名",\n'
-                '    "cwd": ".",\n'
-                '    "install": "npm install 或 pip install -r ...",\n'
-                '    "build": "构建命令（可选）",\n'
-                '    "start": "启动命令（必须绑定 0.0.0.0）",\n'
-                '    "port": 端口号,\n'
-                '    "health": "/health 或 /"\n'
-                '  }]\n'
-                '}\n'
-                '```\n\n'
-                "## Step 2: 安装、构建、启动\n\n"
-                "```bash\n"
-                "# 安装依赖\n"
-                "{install_cmd}\n"
-                "# 构建（如果需要）\n"
-                "{build_cmd}\n"
-                "# 杀掉旧进程，启动服务\n"
-                "fuser -k {port}/tcp 2>/dev/null || true\n"
-                "sleep 1\n"
-                "stdbuf -oL -eL nohup {start_cmd} > /tmp/svc-test.log 2>&1 &\n"
-                "sleep 3\n"
-                "curl -sf http://localhost:{port}{health}\n"
-                "```\n\n"
-                "## Step 2.5: 端点完整性检查\n\n"
-                "读 `/workspace/shared/contracts/api_spec.json`（如有），"
-                "对每个端点跑 curl。**2xx/4xx 都算 OK，404/connection "
-                "refused 必须修复**。前端则 `curl http://localhost:{port}/` "
-                "验证 HTML 含预期关键词。\n\n"
-                "## Step 3: 提交并推送\n\n"
-                "```bash\n"
-                "git add -A && git commit -m 'feat: add startup manifest'\n"
-                "git pull --no-rebase origin main\n"
-                "git push origin main\n"
-                "```\n\n"
-                "**这是最高优先级任务。验证通过后保持服务运行。**"
+                "⚠️ 你缺少启动清单，请完成一次安全的仓库范围验证。\n\n"
+                + _build_verify_delivery_description(repos)
             )
 
             # Use the same timeout as the agent's task timeout so we
@@ -15940,6 +16054,11 @@ class ContainerOrchestrator:
                     'user_gate_preflight_approved': 'true',
                 })
                 task['metadata'] = metadata
+                description = str(task.get('description') or '')
+                if "本轮平台预检已由用户统一批准" not in description:
+                    task['description'] = (
+                        description + _ROUND_PREFLIGHT_APPROVED_NOTICE
+                    )
 
     async def _dispatch_after_round_preflight(
         self,
@@ -16955,6 +17074,13 @@ class ContainerOrchestrator:
                 )
             _mem_spec = (_mem or {}).get("project_spec") or {}
             if isinstance(_mem_spec, dict) and _mem_spec.get("repos"):
+                _mem_spec, _mem_services = (
+                    _rebind_consensus_runtime_owners(
+                        _mem_spec,
+                        (_mem or {}).get("services"),
+                        config_map,
+                    )
+                )
                 self.config["_original_consensus"] = _mem_spec
                 self.config["_consensus_locked_from_memory"] = True
                 try:
@@ -16974,7 +17100,6 @@ class ContainerOrchestrator:
                                 _mem_contracts, _f,
                                 ensure_ascii=False, indent=2,
                             )
-                    _mem_services = (_mem or {}).get("services")
                     if _mem_services is not None:
                         with open(
                             os.path.join(
@@ -18240,8 +18365,6 @@ class ContainerOrchestrator:
                 else "project_spec.json"
             )
             spec_path = os.path.join(self._shared_dir, spec_name)
-            with open(spec_path, "w", encoding="utf-8") as f:
-                json.dump(consensus, f, ensure_ascii=False, indent=2)
 
             # In fix rounds, lock repos/contracts/services from the
             # best checkpoint.  Don't let LLM re-negotiate architecture.
@@ -18260,6 +18383,11 @@ class ContainerOrchestrator:
                         "(%d repos)",
                         len(_orig["repos"]),
                     )
+            # Persist only after the architecture lock is applied. Repo
+            # initialization consumes this file, so an earlier write would
+            # reintroduce the transient auto-partitioned topology.
+            with open(spec_path, "w", encoding="utf-8") as f:
+                json.dump(consensus, f, ensure_ascii=False, indent=2)
             contract_path = os.path.join(
                 self._shared_dir, "contracts", "api_spec.json",
             )
@@ -18328,6 +18456,9 @@ class ContainerOrchestrator:
                                 "framework": tmpl,
                                 "port": port,
                                 "agents": [aid] if aid else [],
+                                "scaffold_agent": aid,
+                                "initializer_agent": aid,
+                                "service_runners": [aid] if aid else [],
                             })
                     if synth:
                         repos = synth
@@ -18345,10 +18476,20 @@ class ContainerOrchestrator:
                         name = repo.get("name", "")
                         if not name:
                             continue
+                        collaborators = list(repo.get("agents") or [])
+                        initializer = str(
+                            repo.get("initializer_agent")
+                            or repo.get("scaffold_agent")
+                            or (collaborators[0] if collaborators else "")
+                        )
                         svc_map[name] = {
                             "port": repo.get("port", 0),
                             "framework": repo.get("framework", ""),
-                            "agents": repo.get("agents", []),
+                            "agents": collaborators,
+                            "initializer_agent": initializer,
+                            "service_runners": (
+                                [initializer] if initializer else []
+                            ),
                         }
                     # v115-1a: force B3 port pattern (3000-3099) to avoid
                     # privileged-port bind failures (agent runs as node
@@ -21812,6 +21953,12 @@ class ContainerOrchestrator:
                             sorted(_agent_canon_map.values())[:5],
                         )
                         continue
+                    if my_global == dep_global:
+                        logger.warning(
+                            "Fine dep dropped (self dependency): %s",
+                            my_global,
+                        )
+                        continue
                     existing = expanded_deps.setdefault(my_global, [])
                     if dep_global not in existing:
                         existing.append(dep_global)
@@ -21882,6 +22029,82 @@ class ContainerOrchestrator:
                             if dep_last not in existing:
                                 existing.append(dep_last)
 
+        # A repo's designated scaffold agent is the only initializer.
+        # This barrier is framework-owned and therefore applies even when
+        # Round 5 fine dependencies are present (which bypass the coarse
+        # dependency branch above).
+        _spec = self.config.get("_original_consensus") or {}
+        _actual_agents = {
+            _canonicalize_agent_id(aid): aid
+            for aid in agent_plans
+        }
+        _initializer_deps = 0
+        for _repo in _spec.get("repos", []):
+            if not isinstance(_repo, dict):
+                continue
+            _repo_agents = _repo.get("agents", []) or []
+            if len(_repo_agents) < 2:
+                continue
+            _initializer_raw = (
+                _repo.get("scaffold_agent") or _repo_agents[0]
+            )
+            _initializer = _actual_agents.get(
+                _canonicalize_agent_id(_initializer_raw),
+                _initializer_raw,
+            )
+            _initializer_firsts = agent_first_subtasks.get(
+                _initializer,
+                [],
+            )
+            _initializer_task = (
+                _initializer_firsts[0] if _initializer_firsts else ""
+            )
+            if not _initializer_task:
+                continue
+            for _secondary_raw in _repo_agents:
+                _secondary = _actual_agents.get(
+                    _canonicalize_agent_id(_secondary_raw),
+                    _secondary_raw,
+                )
+                if _secondary == _initializer:
+                    continue
+                for _first in agent_first_subtasks.get(_secondary, []):
+                    if _first == _initializer_task:
+                        continue
+
+                    # Edges point from task -> dependency. Adding
+                    # secondary -> initializer creates a cycle when the
+                    # initializer already reaches that secondary.
+                    _pending = [_initializer_task]
+                    _seen: set[str] = set()
+                    _would_cycle = False
+                    while _pending:
+                        _node = _pending.pop()
+                        if _node == _first:
+                            _would_cycle = True
+                            break
+                        if _node in _seen:
+                            continue
+                        _seen.add(_node)
+                        _pending.extend(expanded_deps.get(_node, []))
+                    if _would_cycle:
+                        logger.warning(
+                            "Skipped initializer barrier %s -> %s "
+                            "because it would create a cycle",
+                            _first,
+                            _initializer_task,
+                        )
+                        continue
+                    _deps = expanded_deps.setdefault(_first, [])
+                    if _initializer_task not in _deps:
+                        _deps.append(_initializer_task)
+                        _initializer_deps += 1
+        if _initializer_deps:
+            logger.info(
+                "Injected %d repo initializer barrier(s)",
+                _initializer_deps,
+            )
+
         # Merge scaffold node (unchanged) back into expanded graph
         scaffold_nodes = [
             n for n in graph_data.get("nodes", [])
@@ -21923,6 +22146,43 @@ class ContainerOrchestrator:
             orig = original_deps.get(sid, [])
             if orig:
                 expanded_deps.setdefault(sid, list(orig))
+
+        # Final DAG safety net. Initializer/scaffold edges are injected
+        # after R5 negotiation, so validate the actual expanded graph and
+        # remove both directions of any remaining cycle before execution.
+        _final_color: dict[str, int] = defaultdict(int)
+        _final_back_edges: list[tuple[str, str]] = []
+
+        def _visit_final_dep(_node: str) -> None:
+            _final_color[_node] = 1
+            for _dependency in expanded_deps.get(_node, []):
+                if _final_color[_dependency] == 1:
+                    _final_back_edges.append((_node, _dependency))
+                elif _final_color[_dependency] == 0:
+                    _visit_final_dep(_dependency)
+            _final_color[_node] = 2
+
+        _final_nodes = set(expanded_deps)
+        for _dependencies in expanded_deps.values():
+            _final_nodes.update(_dependencies)
+        for _node in _final_nodes:
+            if _final_color[_node] == 0:
+                _visit_final_dep(_node)
+        if _final_back_edges:
+            _final_cuts = _bidirectional_back_edges(_final_back_edges)
+            for _source, _dependencies in list(expanded_deps.items()):
+                _safe_dependencies = [
+                    _dependency for _dependency in _dependencies
+                    if (_source, _dependency) not in _final_cuts
+                ]
+                if _safe_dependencies:
+                    expanded_deps[_source] = _safe_dependencies
+                else:
+                    expanded_deps.pop(_source, None)
+            logger.warning(
+                "Final dependency validation removed %d cyclic edge(s)",
+                len(_final_cuts),
+            )
 
         expanded_graph = {
             "nodes": all_nodes,
@@ -24707,7 +24967,11 @@ class ContainerOrchestrator:
                 agent_instances=self._agent_instances,
                 executor=self.executor,
                 consensus=consensus,
-                current_inner_round=self._current_round,
+                current_inner_round=getattr(
+                    self,
+                    "_current_round",
+                    cfg.get("_current_round", 1),
+                ),
             )
             result = await validator.run(llm_config)
 

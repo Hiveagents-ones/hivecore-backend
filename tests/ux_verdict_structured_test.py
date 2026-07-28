@@ -410,3 +410,41 @@ def test_recalc_missing_ux_warns_and_caps(_acceptance_logs):
         )
     assert acceptance["score"] <= 0.70
     assert any("ux-score-missing" in r.message for r in _acceptance_logs.records)
+
+
+def test_runtime_white_screen_cannot_be_upgraded_to_partial():
+    v = _score_validator()
+    acceptance = {
+        "score": 0.25,
+        "per_requirement": {
+            "r1": {"score": 1.0, "passed": True},
+            "r2": {"score": 1.0, "passed": True},
+        },
+    }
+    ux_report = (
+        "6 个路径均白屏，无可交互元素。控制台报错："
+        "TypeError: e.map is not a function"
+    )
+
+    v._recalculate_score(acceptance, ux_report=ux_report, api_report="")
+
+    assert acceptance["score"] <= 0.40
+    assert acceptance["status"] == "failed"
+    assert acceptance["ux_blocking_issues"]
+
+
+def test_runtime_white_screen_fallback_ignores_negated_findings():
+    v = _score_validator()
+    acceptance = {
+        "score": 0.90,
+        "user_experience": {"score": 90},
+        "per_requirement": {
+            "r1": {"score": 1.0, "passed": True},
+        },
+    }
+    ux_report = "页面不是白屏，也没有无可交互问题，主要操作均可完成。"
+
+    v._recalculate_score(acceptance, ux_report=ux_report, api_report="")
+
+    assert acceptance["score"] > 0.40
+    assert not acceptance.get("ux_blocking_issues")

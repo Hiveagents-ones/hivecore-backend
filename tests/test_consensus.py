@@ -262,14 +262,50 @@ class TestRunConsensus:
         )
         return SimpleNamespace(content=[block])
 
-    def test_skips_single_agent(self, orch):
-        """Consensus is skipped when only one agent."""
+    def test_single_agent_runs_structured_planning(self, orch):
+        """A lone agent skips discussion but still submits its R4 plan."""
         nodes = [_work_nodes_2agents()[0]]  # Only 1 node
-        spec, plans = asyncio.get_event_loop().run_until_complete(
-            orch._run_consensus(nodes, _config_map_2agents(), _LLM_CONFIG),
-        )
-        assert spec is None
-        assert plans is None
+        config_map = {"agent-fe": _config_map_2agents()["agent-fe"]}
+
+        async def mock_create(**kwargs):
+            tool_names = {
+                tool.get("name", "")
+                for tool in kwargs.get("tools", [])
+                if isinstance(tool, dict)
+            }
+            if "submit_plan" in tool_names:
+                return SimpleNamespace(content=[SimpleNamespace(
+                    type="tool_use",
+                    name="submit_plan",
+                    id="single-plan",
+                    input={
+                        "subtasks": [{
+                            "id": "implement",
+                            "description": "实现单代理需求",
+                            "parent_requirements": ["req-frontend"],
+                            "files": ["src/App.tsx"],
+                        }],
+                        "estimated_files": ["src/App.tsx"],
+                    },
+                )])
+            return self._make_response("")
+
+        with patch("anthropic.AsyncAnthropic") as mock_client:
+            instance = mock_client.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+            try:
+                event_loop = asyncio.get_event_loop()
+            except RuntimeError:
+                event_loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(event_loop)
+            spec, plans = event_loop.run_until_complete(
+                orch._run_consensus(nodes, config_map, _LLM_CONFIG),
+            )
+
+        assert spec is not None
+        assert plans is not None
+        assert plans["agent-fe"]["subtasks"][0]["id"] == "implement"
 
     def test_raises_on_incomplete_llm_config(self, orch):
         """v105 P5.14: incomplete LLM config must HARD_STOP the round.
@@ -308,8 +344,12 @@ class TestRunConsensus:
         async def mock_create(**kwargs):
             tools = kwargs.get("tools", [])
             if tools:
-                tool_name = tools[0].get("name", "") if isinstance(tools[0], dict) else ""
-                if tool_name == "submit_plan":
+                tool_names = {
+                    tool.get("name", "")
+                    for tool in tools
+                    if isinstance(tool, dict)
+                }
+                if "submit_plan" in tool_names:
                     block = SimpleNamespace(
                         type="tool_use", name="submit_plan",
                         input={
@@ -366,6 +406,95 @@ class TestRunConsensus:
         assert len(plans) == 2  # 2 agents
         for aid, plan in plans.items():
             assert len(plan["subtasks"]) >= 1
+
+    def test_incremental_round_persists_locked_repo_topology(self, orch):
+        """The file consumed by repo init must contain the locked topology."""
+        orch.config.update({
+            "_incremental_round": True,
+            "_original_consensus": {
+                "repos": [
+                    {
+                        "name": "main",
+                        "framework": "React + Vite",
+                        "language": "TypeScript",
+                        "port": 5173,
+                        "agents": ["agent-fe", "agent-be"],
+                    },
+                ],
+            },
+            "reset_consensus": True,
+        })
+        proposed_consensus = {
+            "repos": [
+                {
+                    "name": "frontend",
+                    "framework": "React + Vite",
+                    "language": "TypeScript",
+                    "port": 5173,
+                    "agents": ["agent-fe"],
+                },
+                {
+                    "name": "backend",
+                    "framework": "Express",
+                    "language": "JavaScript",
+                    "port": 3000,
+                    "agents": ["agent-be"],
+                },
+            ],
+            "api_contracts": [],
+            "shared_env": {},
+        }
+
+        async def mock_create(**kwargs):
+            tools = kwargs.get("tools", [])
+            if tools:
+                tool_name = tools[0].get("name", "")
+                if tool_name == "submit_plan":
+                    return SimpleNamespace(content=[SimpleNamespace(
+                        type="tool_use",
+                        name="submit_plan",
+                        input={
+                            "subtasks": [{
+                                "id": "sub-1",
+                                "description": "增量修改",
+                                "parent_requirements": ["req-frontend"],
+                                "files": ["src/App.tsx"],
+                            }],
+                            "estimated_files": ["src/App.tsx"],
+                        },
+                    )])
+                return self._make_tool_response({
+                    "has_conflicts": False,
+                    "consensus": proposed_consensus,
+                })
+            return self._make_response("同意增量方案")
+
+        with patch("anthropic.AsyncAnthropic") as mock_client:
+            instance = mock_client.return_value
+            instance.messages = MagicMock()
+            instance.messages.create = mock_create
+
+            try:
+                event_loop = asyncio.get_event_loop()
+            except RuntimeError:
+                event_loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(event_loop)
+            spec, _ = event_loop.run_until_complete(
+                orch._run_consensus(
+                    _work_nodes_2agents(),
+                    _config_map_2agents(),
+                    _LLM_CONFIG,
+                ),
+            )
+
+        assert spec is not None
+        assert [repo["name"] for repo in spec["repos"]] == ["main"]
+        with open(
+            os.path.join(orch._shared_dir, "project_spec.json"),
+            encoding="utf-8",
+        ) as saved_file:
+            saved = json.load(saved_file)
+        assert [repo["name"] for repo in saved["repos"]] == ["main"]
 
     def test_conflict_flow(self, orch):
         """Round 1 + Round 2 (conflict) + Round 3 + Round 4 (plans) → consensus."""

@@ -16,6 +16,7 @@ domain knowledge stays in the role templates and the orchestrator.
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -24,6 +25,32 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _KEY_TEMPLATE = "consensus/{tenant}/{project}/decisions.json"
+_RUNTIME_OWNER_FIELDS = {
+    "agents",
+    "scaffold_agent",
+    "initializer_agent",
+    "service_runners",
+}
+
+
+def _strip_runtime_ownership(
+    project_spec: dict[str, Any],
+    services: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Remove per-execution agent IDs before architecture persistence."""
+    stable_spec = copy.deepcopy(project_spec)
+    for repo in stable_spec.get("repos", []) or []:
+        if isinstance(repo, dict):
+            for field in _RUNTIME_OWNER_FIELDS:
+                repo.pop(field, None)
+
+    stable_services = copy.deepcopy(services)
+    if isinstance(stable_services, dict):
+        for service in (stable_services.get("services") or {}).values():
+            if isinstance(service, dict):
+                for field in _RUNTIME_OWNER_FIELDS:
+                    service.pop(field, None)
+    return stable_spec, stable_services
 
 
 def _decisions_key(tenant: str, project: str) -> str:
@@ -149,9 +176,13 @@ def save_consensus_decisions(
     """
     if not consensus or not isinstance(consensus, dict):
         return False
+    stable_spec, stable_services = _strip_runtime_ownership(
+        consensus,
+        _read_json(os.path.join(shared_dir, "services.json")),
+    )
     payload = {
-        "project_spec": consensus,
-        "services": _read_json(os.path.join(shared_dir, "services.json")),
+        "project_spec": stable_spec,
+        "services": stable_services,
         "contracts": _read_json(
             os.path.join(shared_dir, "contracts", "api_spec.json"),
         ),

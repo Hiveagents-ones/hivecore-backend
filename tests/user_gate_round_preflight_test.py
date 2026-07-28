@@ -971,6 +971,8 @@ def test_round_preflight_approval_token_binds_every_board_task():
             assert metadata["user_gate_preflight_request_id"] == "req-a"
             assert metadata["user_gate_preflight_question_digest"] == "digest-a"
             assert metadata["user_gate_preflight_approved"] == "true"
+            assert "本轮平台预检已由用户统一批准" in item["description"]
+            assert "不得再次调用" in item["description"]
 
 
 @pytest.mark.asyncio

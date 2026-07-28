@@ -106,3 +106,103 @@ def test_update_repo_access_writes_lowercase():
         with open(allowed_path) as f:
             content = f.read().strip()
         assert content == "agent-x-capshash", f"got: {content!r}"
+
+
+def test_delivery_repo_rejects_force_push_over_newer_main():
+    """One agent cannot erase another agent's accepted main commit."""
+    from orchestration.workspace_manager import WorkspaceManager
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = WorkspaceManager(
+            repo_dir=os.path.join(tmpdir, "legacy"),
+            worktree_base=tmpdir,
+        )
+        bare = manager.init_delivery_repo("frontend")
+        clone_a = os.path.join(tmpdir, "clone-a")
+        clone_b = os.path.join(tmpdir, "clone-b")
+
+        subprocess.run(
+            ["git", "clone", bare, clone_a],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(["git", "checkout", "-b", "main"], cwd=clone_a, check=True)
+        subprocess.run(["git", "config", "user.name", "Agent A"], cwd=clone_a, check=True)
+        subprocess.run(["git", "config", "user.email", "agent-a@hivecore"], cwd=clone_a, check=True)
+        with open(os.path.join(clone_a, "app.txt"), "w") as output:
+            output.write("base\n")
+        subprocess.run(["git", "add", "app.txt"], cwd=clone_a, check=True)
+        subprocess.run(["git", "commit", "-m", "base"], cwd=clone_a, check=True)
+        subprocess.run(["git", "push", "origin", "main"], cwd=clone_a, check=True)
+
+        subprocess.run(
+            ["git", "clone", bare, clone_b],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(["git", "config", "user.name", "Agent B"], cwd=clone_b, check=True)
+        subprocess.run(["git", "config", "user.email", "agent-b@hivecore"], cwd=clone_b, check=True)
+
+        with open(os.path.join(clone_a, "app.txt"), "w") as output:
+            output.write("newer-a\n")
+        subprocess.run(["git", "commit", "-am", "newer a"], cwd=clone_a, check=True)
+        subprocess.run(["git", "push", "origin", "main"], cwd=clone_a, check=True)
+
+        with open(os.path.join(clone_b, "app.txt"), "w") as output:
+            output.write("stale-b\n")
+        subprocess.run(["git", "commit", "-am", "stale b"], cwd=clone_b, check=True)
+        forced = subprocess.run(
+            ["git", "push", "--force", "origin", "main"],
+            cwd=clone_b,
+            capture_output=True,
+            text=True,
+        )
+
+        assert forced.returncode != 0
+
+
+def test_ensure_all_pushed_fails_closed_on_content_conflict():
+    """Fallback delivery must not silently choose one agent's content."""
+    from orchestration.workspace_manager import WorkspaceManager
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = WorkspaceManager(
+            repo_dir=os.path.join(tmpdir, "legacy"),
+            worktree_base=tmpdir,
+        )
+        manager.init_delivery_repo("frontend")
+        clone_a = manager.create_agent_clone(
+            "agent-a", "frontend", repos=["frontend"],
+        )
+
+        with open(os.path.join(clone_a, "app.txt"), "w") as output:
+            output.write("base\n")
+        subprocess.run(["git", "add", "app.txt"], cwd=clone_a, check=True)
+        subprocess.run(["git", "commit", "-m", "base"], cwd=clone_a, check=True)
+        subprocess.run(["git", "push", "origin", "main"], cwd=clone_a, check=True)
+
+        clone_b = manager.create_agent_clone(
+            "agent-b", "frontend", repos=["frontend"],
+        )
+        with open(os.path.join(clone_a, "app.txt"), "w") as output:
+            output.write("newer-a\n")
+        subprocess.run(["git", "commit", "-am", "newer a"], cwd=clone_a, check=True)
+        subprocess.run(["git", "push", "origin", "main"], cwd=clone_a, check=True)
+
+        with open(os.path.join(clone_b, "app.txt"), "w") as output:
+            output.write("stale-b\n")
+        subprocess.run(["git", "commit", "-am", "stale b"], cwd=clone_b, check=True)
+
+        assert manager.ensure_all_pushed() is False
+
+        accepted = os.path.join(tmpdir, "accepted")
+        subprocess.run(
+            ["git", "clone", manager.delivery_repo, accepted],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        with open(os.path.join(accepted, "app.txt")) as current:
+            assert current.read() == "newer-a\n"

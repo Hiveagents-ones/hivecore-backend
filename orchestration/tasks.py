@@ -423,16 +423,19 @@ def check_stale_executions() -> dict:
         )
 
         try:
-            _update_execution_round(execution_round, result)
+            update_applied = _update_execution_round(
+                execution_round,
+                result,
+            )
+            if not update_applied:
+                continue
         except Exception as exc:
             logger.error(
                 "[StaleExecution] Failed to update round %s: %s",
                 execution_round_id, exc,
             )
-            execution_round.status = "failed"
-            execution_round.error_message = str(exc)[:500]
-            execution_round.completed_at = timezone.now()
-            execution_round.save()
+            if not execution_round.fail(str(exc)[:500]):
+                continue
 
         # Send SSE
         sse = SSEBridge(
@@ -517,34 +520,34 @@ def check_stale_executions() -> dict:
                 execution_round_id,
             )
             try:
-                _update_execution_round(execution_round, result)
+                update_applied = _update_execution_round(
+                    execution_round,
+                    result,
+                )
+                if not update_applied:
+                    continue
             except Exception as exc:
                 logger.error(
                     "[OrphanSweep] Update failed for %s: %s",
                     execution_round_id, exc,
                 )
-                execution_round.status = "failed"
-                execution_round.error_message = (
-                    f"Orphan recovery failed: {exc}"
-                )[:500]
-                execution_round.completed_at = timezone.now()
-                execution_round.save()
+                if not execution_round.fail(
+                    f"Orphan recovery failed: {exc}"[:500],
+                ):
+                    continue
         else:
             logger.warning(
                 "[OrphanSweep] No OSS result for %s — marking failed "
                 "(celery task orphaned)",
                 execution_round_id,
             )
-            execution_round.status = "failed"
-            execution_round.error_message = (
+            error_message = (
                 "Celery task orphaned: round ran >3h with no updates "
                 "and no OSS final_result.json. Worker likely killed "
                 "mid-poll (SIGKILL during systemd restart)."
             )
-            execution_round.completed_at = timezone.now()
-            execution_round.save(update_fields=[
-                "status", "error_message", "completed_at", "updated_at",
-            ])
+            if not execution_round.fail(error_message):
+                continue
 
         orphaned += 1
 
@@ -2874,7 +2877,34 @@ def _v116_archive_orchestrator_log(
         return False
 
 
-def _update_execution_round(execution_round, result: dict) -> None:
+def _update_execution_round(execution_round, result: dict) -> bool:
+    """Apply a container result only if the round is still non-terminal.
+
+    The row lock serializes this completion path with ``ExecutionRound.cancel``
+    and keeps settlement and artifact side effects behind the same terminal
+    state decision. A stale callback therefore cannot resurrect a cancelled
+    round or continue billing it.
+    """
+    from django.db import transaction
+
+    from execution.models import ExecutionRound
+
+    with transaction.atomic():
+        current = (
+            ExecutionRound.objects.select_for_update()
+            .select_related("project", "tenant")
+            .get(pk=execution_round.pk)
+        )
+        if current.status in ExecutionRound.TERMINAL_STATUSES:
+            execution_round.refresh_from_db()
+            return False
+        _apply_execution_round_result(current, result)
+
+    execution_round.refresh_from_db()
+    return True
+
+
+def _apply_execution_round_result(execution_round, result: dict) -> None:
     """Update ExecutionRound and Project with the container's result.
 
     Handles:

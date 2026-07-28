@@ -26,7 +26,7 @@ def _json_request(raw):
     return Request(raw, parsers=[JSONParser()])
 
 from core._exceptions import BusinessError
-from execution.models import ExecutionRound
+from execution.models import ExecutionProgress, ExecutionRound
 from execution.views import ExecutionRoundViewSet, MarkWaitingUserView
 
 
@@ -163,12 +163,31 @@ def test_user_gate_reply_requires_answer():
 @pytest.mark.django_db
 def test_cancel_allows_waiting_user():
     _t, _p, er = _make_round("ug-cancel", status="waiting_user")
+    progress = ExecutionProgress.objects.create(
+        execution_round=er,
+        current_phase="ecs_started",
+        current_agent="frontend",
+        current_task="task-2",
+    )
     view, drf_request = _viewset_for(er, _t)
 
-    resp = view.cancel(drf_request, pk=str(er.id))
+    with mock.patch(
+        "execution.tasks._publish_progress",
+    ) as publish_progress, mock.patch(
+        "execution.tasks._publish_status_change",
+    ) as publish_status:
+        resp = view.cancel(drf_request, pk=str(er.id))
     assert resp.status_code == 200
     er.refresh_from_db()
+    progress.refresh_from_db()
     assert er.status == "cancelled"
+    assert er.execution_phase == "cancelled"
+    assert progress.current_phase == "cancelled"
+    assert progress.current_agent == ""
+    assert progress.current_task == ""
+    assert progress.last_event == "execution_cancelled"
+    publish_progress.assert_called_once()
+    publish_status.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

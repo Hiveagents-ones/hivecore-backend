@@ -263,70 +263,13 @@ class AssistantOrchestrator:
             logger.warning("[Intent] spawn_factory is None, returning None")
             return None
 
-        # Call spawn_factory with agent_spec passed via requirement metadata
-        # The spawn_factory should check for agent_spec in requirement
+        # Dynamic runtime creation is delegated to the configured factory.
+        # In container mode this deliberately maps the requirement to an
+        # already provisioned sidecar; other runtimes may create an agent.
         try:
-            from ..ones._modular_agent import spawn_modular_agent
-
-            # Get LLM and MCP clients from existing runtime agents if available
-            llm = None
-            mcp_clients = None
-            for agent in self._runtime_agents.values():
-                if hasattr(agent, "llm") and agent.llm:
-                    llm = agent.llm
-                if hasattr(agent, "_mcp_clients") and agent._mcp_clients:
-                    mcp_clients = agent._mcp_clients
-                if llm and mcp_clients:
-                    break
-
-            # Fallback: get LLM from team_selector if not found in runtime agents
-            # This is critical because load_from_registry only loads profiles,
-            # not agent instances, so _runtime_agents may be empty initially
-            if llm is None and hasattr(self, "team_selector"):
-                llm = getattr(self.team_selector, "_model", None)
-
-            # Get persist directory from workspace if available
-            # Use local_mirror_dir (host path) instead of base_workspace_dir (container path)
-            persist_dir = None
-            if hasattr(self, "_workspace") and self._workspace:
-                from pathlib import Path
-                # Prefer local_mirror_dir (host path) over base_workspace_dir (container path)
-                ws_dir = getattr(self._workspace, "local_mirror_dir", None)
-                if not ws_dir:
-                    ws_dir = getattr(self._workspace, "base_workspace_dir", None)
-                if ws_dir:
-                    # If ws_dir looks like a container path (starts with /workspace),
-                    # fall back to deliverables/agents
-                    ws_path = Path(ws_dir)
-                    if str(ws_path).startswith("/workspace"):
-                        persist_dir = "deliverables/agents"
-                    else:
-                        persist_dir = str(ws_path.parent / "agents")
-
-            profile, agent_instance = spawn_modular_agent(
-                requirement=requirement,
-                utterance=utterance,
-                llm=llm,
-                mcp_clients=mcp_clients,
-                with_file_tools=True,
-                agent_spec=agent_spec,
-                persist_to=persist_dir,
-                workspace_dir=self.workspace_dir,  # 传递 workspace_dir
-            )
-
-            # Debug: Log agent type and workspace_dir
-            logger.warning(
-                f"[Intent] SPAWNED_AGENT: agent_id={profile.agent_id}, "
-                f"type={type(agent_instance).__name__}, "
-                f"has_workspace_dir={hasattr(agent_instance, 'workspace_dir')}, "
-                f"workspace_dir={getattr(agent_instance, 'workspace_dir', 'N/A')}"
-            )
-
-            if profile.agent_id in self._runtime_agents:
-                return profile
-
-            self._runtime_agents[profile.agent_id] = agent_instance
-            self.register_candidates([profile])
+            profile = self._spawn_agent(requirement, utterance)
+            if profile is None:
+                return None
 
             # 旁路双写到 SkillRegistry（feature flag 不需要—— ephemeral 数据
             # 写在独立 JSON 文件里，不影响任何运行时路径）。
@@ -815,4 +758,3 @@ def _composer_dual_write_spawn(
         logger.warning(
             "[Composer] dual_write_spawn failed (non-fatal)", exc_info=True,
         )
-
